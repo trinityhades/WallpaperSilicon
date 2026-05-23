@@ -47,6 +47,8 @@ struct SceneRenderDebugSettings {
     let colorAdjustmentStrength: Double
     let textScale: Double
     let playbackSpeed: Double
+    let enableDirectMetalShake: Bool
+    let directMetalAnimationRate: Double
     let scriptRuntime: SceneScriptRuntime?
     let effectTimingProfiler: SceneEffectTimingProfiler?
     let frameTimingProfiler: SceneFrameTimingProfiler?

@@ -179,6 +179,10 @@ struct ScenePuppetModel {
     }
 
     static func decode(_ data: Data, textureSize: CGSize) -> ScenePuppetModel? {
+        if let packedModel = decodePackedMDLV0023(data, textureSize: textureSize) {
+            return packedModel
+        }
+
         guard let layout = decodeLayout(from: data) else {
             return nil
         }
@@ -224,6 +228,105 @@ struct ScenePuppetModel {
             triangles: triangles,
             bones: bones,
             clips: clips,
+            bounds: bounds)
+    }
+
+    private static func decodePackedMDLV0023(_ data: Data, textureSize: CGSize)
+        -> ScenePuppetModel?
+    {
+        guard Version(rawValue: data.string(at: 0, length: 8) ?? "") == .mdlv0023,
+            let materialPath = data.cString(startingAt: 21),
+            !materialPath.isEmpty
+        else {
+            return nil
+        }
+
+        let materialEnd = 21 + materialPath.utf8.count + 1
+        let boundsOffset = materialEnd + 4
+        let blockHeaderOffset = boundsOffset + 24
+        guard blockHeaderOffset + 8 <= data.count,
+            let vertexBlockSize = data.uint32LE(at: blockHeaderOffset + 4).map(Int.init),
+            vertexBlockSize > 0
+        else {
+            return nil
+        }
+
+        let vertexDataStart = blockHeaderOffset + 8
+        let triangleDataStart = vertexDataStart + vertexBlockSize
+        guard vertexDataStart < data.count,
+            triangleDataStart <= data.count
+        else {
+            return nil
+        }
+
+        // This MDLV0023 flavor stores two vec4 streams in one block. The first stream
+        // contains model-space xyz positions; the second stream is auxiliary data.
+        let vertexCount = vertexBlockSize / 32
+        guard vertexCount > 2, vertexDataStart + vertexCount * 16 <= triangleDataStart else {
+            return nil
+        }
+
+        var partialVertices: [PartialVertex] = []
+        partialVertices.reserveCapacity(vertexCount)
+        for index in 0..<vertexCount {
+            let offset = vertexDataStart + index * 16
+            guard let x = data.float32LE(at: offset),
+                let y = data.float32LE(at: offset + 4)
+            else {
+                return nil
+            }
+            partialVertices.append(
+                PartialVertex(
+                    index: index,
+                    position: CGPoint(x: CGFloat(x), y: CGFloat(y)),
+                    uvX: nil,
+                    uvY: nil,
+                    boneIndices: [],
+                    boneWeights: []))
+        }
+
+        let bounds = partialVertices.bounds
+        let vertices = partialVertices.map { partial in
+            Vertex(
+                index: partial.index,
+                position: partial.position,
+                uv: partial.resolvedUV(in: bounds, version: .mdlv0023),
+                boneIndices: partial.boneIndices,
+                boneWeights: partial.boneWeights)
+        }
+
+        var triangles: [Triangle] = []
+        triangles.reserveCapacity(max(0, (data.count - triangleDataStart) / 6))
+        var offset = triangleDataStart
+        while offset + 6 <= data.count {
+            guard let a = data.uint16LE(at: offset),
+                let b = data.uint16LE(at: offset + 2),
+                let c = data.uint16LE(at: offset + 4)
+            else {
+                break
+            }
+            offset += 6
+            let triangle = Triangle(a: Int(a), b: Int(b), c: Int(c))
+            guard triangle.a < vertexCount,
+                triangle.b < vertexCount,
+                triangle.c < vertexCount,
+                triangle.a != triangle.b,
+                triangle.b != triangle.c,
+                triangle.a != triangle.c
+            else {
+                continue
+            }
+            triangles.append(triangle)
+        }
+
+        guard !triangles.isEmpty else { return nil }
+        return ScenePuppetModel(
+            version: Version.mdlv0023.rawValue,
+            materialPath: materialPath,
+            vertices: vertices,
+            triangles: triangles,
+            bones: [],
+            clips: [],
             bounds: bounds)
     }
 

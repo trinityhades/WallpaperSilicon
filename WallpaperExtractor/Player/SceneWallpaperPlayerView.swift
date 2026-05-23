@@ -1526,6 +1526,8 @@ struct SceneWallpaperPlayerView: View {
     @AppStorage("sceneRenderColorAdjustmentStrength") private var colorAdjustmentStrength = 0.35
     @AppStorage("sceneRenderTextScale") private var textScale = 1.0
     @AppStorage("sceneRenderPlaybackSpeed") private var playbackSpeed = 1.0
+    @AppStorage("sceneRenderEnableDirectMetalShake") private var enableDirectMetalShake = true
+    @AppStorage("sceneRenderDirectMetalAnimationRate") private var directMetalAnimationRate = 0.45
     @AppStorage("sceneRenderWallpaperFPS") private var wallpaperFPS = 20.0
     @AppStorage("sceneRenderTextureSelectionMode") private var textureSelectionModeRaw =
         SceneTextureSelectionMode.automatic.rawValue
@@ -1572,6 +1574,8 @@ struct SceneWallpaperPlayerView: View {
                     colorAdjustmentStrength: $colorAdjustmentStrength,
                     textScale: $textScale,
                     playbackSpeed: $playbackSpeed,
+                    enableDirectMetalShake: $enableDirectMetalShake,
+                    directMetalAnimationRate: $directMetalAnimationRate,
                     textureSelectionMode: textureSelectionModeBinding,
                     labLayerTargets: labLayerTargets,
                     audioSettings: $audioSettings,
@@ -1675,6 +1679,8 @@ struct SceneWallpaperPlayerView: View {
             colorAdjustmentStrength: colorAdjustmentStrength,
             textScale: textScale,
             playbackSpeed: max(0, playbackSpeed),
+            enableDirectMetalShake: enableDirectMetalShake,
+            directMetalAnimationRate: clamp(directMetalAnimationRate, 0.1, 2.0),
             scriptRuntime: scriptRuntime,
             effectTimingProfiler: effectTimingProfiler,
             frameTimingProfiler: frameTimingProfiler)
@@ -1741,6 +1747,8 @@ struct SceneWallpaperPlayerView: View {
         colorAdjustmentStrength = 0.35
         textScale = 1.0
         playbackSpeed = 1.0
+        enableDirectMetalShake = true
+        directMetalAnimationRate = 0.45
         textureSelectionModeRaw = SceneTextureSelectionMode.automatic.rawValue
         scriptRuntime.resetControlValues()
         effectTimingProfiler.reset()
@@ -2066,6 +2074,26 @@ struct SceneRenderDocument {
     var supportedObjectCount: Int {
         layers.count + particleSystems.count + soundCount
     }
+
+    func restarted(
+        at date: Date = Date(),
+        diagnostics replacementDiagnostics: ScenePlayerDiagnostics? = nil
+    ) -> SceneRenderDocument {
+        SceneRenderDocument(
+            startedAt: date,
+            canvasSize: canvasSize,
+            backgroundColor: backgroundColor,
+            sceneSettings: sceneSettings,
+            cameraTransforms: cameraTransforms,
+            perspectiveFocalLength: perspectiveFocalLength,
+            layers: layers,
+            particleSystems: particleSystems,
+            objectCount: objectCount,
+            particleCount: particleCount,
+            effectCount: effectCount,
+            soundCount: soundCount,
+            diagnostics: replacementDiagnostics ?? diagnostics)
+    }
 }
 
 enum SceneEffectTextureContent {
@@ -2209,6 +2237,222 @@ struct SceneRenderLayer: Identifiable {
         return CGSize(
             width: abs(width * transform.scale.width) * factor,
             height: abs(height * transform.scale.height) * factor)
+    }
+}
+
+private struct SceneProjectSourceCacheKey: Hashable {
+    let projectID: String
+    let sourceSignature: String
+
+    var storeKey: String {
+        "\(projectID)#\(sourceSignature)"
+    }
+}
+
+private struct SceneRenderDocumentCacheKey: Hashable {
+    let sourceKey: SceneProjectSourceCacheKey
+    let textureSelectionMode: String
+}
+
+private struct SceneCachedRenderDocument {
+    let store: SceneAssetStore
+    let scene: WallpaperEngineScene
+    let scriptControls: [SceneScriptControlGroup]
+    let document: SceneRenderDocument
+}
+
+private struct SceneAssetContentCacheKey: Hashable {
+    let storeKey: String
+    let normalizedPath: String
+}
+
+private final class ScenePlayerCache {
+    static let shared = ScenePlayerCache()
+
+    private let lock = NSLock()
+    private let maxSourceCount = 4
+    private let maxDocumentCount = 6
+    private var storesBySourceKey: [SceneProjectSourceCacheKey: SceneAssetStore] = [:]
+    private var sourceKeyOrder: [SceneProjectSourceCacheKey] = []
+    private var documentsByKey: [SceneRenderDocumentCacheKey: SceneCachedRenderDocument] = [:]
+    private var documentKeyOrder: [SceneRenderDocumentCacheKey] = []
+
+    func sourceKey(for project: WallpaperProject) -> SceneProjectSourceCacheKey {
+        SceneProjectSourceCacheKey(
+            projectID: project.id,
+            sourceSignature: SceneAssetStore.sourceSignature(for: project))
+    }
+
+    func assetStore(
+        for sourceKey: SceneProjectSourceCacheKey,
+        build: () throws -> SceneAssetStore
+    ) throws -> SceneAssetStore {
+        lock.lock()
+        if let cached = storesBySourceKey[sourceKey] {
+            touchSourceKeyLocked(sourceKey)
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let store = try build()
+
+        lock.lock()
+        storesBySourceKey[sourceKey] = store
+        touchSourceKeyLocked(sourceKey)
+        trimSourcesLocked()
+        lock.unlock()
+        return store
+    }
+
+    func cachedDocument(for key: SceneRenderDocumentCacheKey) -> SceneCachedRenderDocument? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let cached = documentsByKey[key] else { return nil }
+        touchDocumentKeyLocked(key)
+        return cached
+    }
+
+    func storeDocument(_ cached: SceneCachedRenderDocument, for key: SceneRenderDocumentCacheKey) {
+        lock.lock()
+        documentsByKey[key] = cached
+        touchDocumentKeyLocked(key)
+        trimDocumentsLocked()
+        lock.unlock()
+    }
+
+    private func touchSourceKeyLocked(_ key: SceneProjectSourceCacheKey) {
+        sourceKeyOrder.removeAll { $0 == key }
+        sourceKeyOrder.append(key)
+    }
+
+    private func touchDocumentKeyLocked(_ key: SceneRenderDocumentCacheKey) {
+        documentKeyOrder.removeAll { $0 == key }
+        documentKeyOrder.append(key)
+    }
+
+    private func trimSourcesLocked() {
+        while sourceKeyOrder.count > maxSourceCount {
+            let removed = sourceKeyOrder.removeFirst()
+            storesBySourceKey.removeValue(forKey: removed)
+            documentsByKey = documentsByKey.filter { $0.key.sourceKey != removed }
+            documentKeyOrder.removeAll { $0.sourceKey == removed }
+            SceneDecodedAssetCache.shared.removeAll(forStoreKey: removed.storeKey)
+        }
+    }
+
+    private func trimDocumentsLocked() {
+        while documentKeyOrder.count > maxDocumentCount {
+            let removed = documentKeyOrder.removeFirst()
+            documentsByKey.removeValue(forKey: removed)
+        }
+    }
+}
+
+private final class SceneDecodedAssetCache {
+    static let shared = SceneDecodedAssetCache()
+
+    private let lock = NSLock()
+    private let maxContentCount = 256
+    private var contentByKey: [SceneAssetContentCacheKey: SceneRenderLayer.Content] = [:]
+    private var contentMisses: Set<SceneAssetContentCacheKey> = []
+    private var contentKeyOrder: [SceneAssetContentCacheKey] = []
+    private var textureResolutionByKey: [SceneAssetContentCacheKey: SceneTextureResolutionMetadata] = [:]
+    private var textureResolutionMisses: Set<SceneAssetContentCacheKey> = []
+    private var decodabilityByKey: [SceneAssetContentCacheKey: Bool] = [:]
+
+    func content(for key: SceneAssetContentCacheKey) -> SceneRenderLayer.Content?? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let content = contentByKey[key] {
+            touchContentKeyLocked(key)
+            return .some(content)
+        }
+        if contentMisses.contains(key) {
+            return .some(nil)
+        }
+        return nil
+    }
+
+    func storeContent(_ content: SceneRenderLayer.Content?, for key: SceneAssetContentCacheKey) {
+        lock.lock()
+        if let content {
+            contentByKey[key] = content
+            contentMisses.remove(key)
+            touchContentKeyLocked(key)
+            trimContentsLocked()
+        } else {
+            contentByKey.removeValue(forKey: key)
+            contentMisses.insert(key)
+            contentKeyOrder.removeAll { $0 == key }
+        }
+        lock.unlock()
+    }
+
+    func textureResolution(for key: SceneAssetContentCacheKey) -> SceneTextureResolutionMetadata?? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let metadata = textureResolutionByKey[key] {
+            return .some(metadata)
+        }
+        if textureResolutionMisses.contains(key) {
+            return .some(nil)
+        }
+        return nil
+    }
+
+    func storeTextureResolution(
+        _ metadata: SceneTextureResolutionMetadata?,
+        for key: SceneAssetContentCacheKey
+    ) {
+        lock.lock()
+        if let metadata {
+            textureResolutionByKey[key] = metadata
+            textureResolutionMisses.remove(key)
+        } else {
+            textureResolutionByKey.removeValue(forKey: key)
+            textureResolutionMisses.insert(key)
+        }
+        lock.unlock()
+    }
+
+    func decodability(for key: SceneAssetContentCacheKey) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return decodabilityByKey[key]
+    }
+
+    func storeDecodability(_ isDecodable: Bool, for key: SceneAssetContentCacheKey) {
+        lock.lock()
+        decodabilityByKey[key] = isDecodable
+        lock.unlock()
+    }
+
+    func removeAll(forStoreKey storeKey: String) {
+        lock.lock()
+        contentByKey = contentByKey.filter { $0.key.storeKey != storeKey }
+        contentMisses = contentMisses.filter { $0.storeKey != storeKey }
+        contentKeyOrder.removeAll { $0.storeKey == storeKey }
+        textureResolutionByKey = textureResolutionByKey.filter { $0.key.storeKey != storeKey }
+        textureResolutionMisses = textureResolutionMisses.filter { $0.storeKey != storeKey }
+        decodabilityByKey = decodabilityByKey.filter { $0.key.storeKey != storeKey }
+        lock.unlock()
+    }
+
+    private func touchContentKeyLocked(_ key: SceneAssetContentCacheKey) {
+        contentKeyOrder.removeAll { $0 == key }
+        contentKeyOrder.append(key)
+    }
+
+    private func trimContentsLocked() {
+        while contentKeyOrder.count > maxContentCount {
+            let removed = contentKeyOrder.removeFirst()
+            contentByKey.removeValue(forKey: removed)
+            contentMisses.remove(removed)
+            textureResolutionByKey.removeValue(forKey: removed)
+            textureResolutionMisses.remove(removed)
+            decodabilityByKey.removeValue(forKey: removed)
+        }
     }
 }
 
@@ -2908,8 +3152,30 @@ private final class SceneWallpaperModel: ObservableObject {
                 return
             }
 
+            let sourceKey = ScenePlayerCache.shared.sourceKey(for: project)
+            let documentCacheKey = SceneRenderDocumentCacheKey(
+                sourceKey: sourceKey,
+                textureSelectionMode: textureSelectionMode.rawValue)
+            if let cached = ScenePlayerCache.shared.cachedDocument(for: documentCacheKey) {
+                diagnostics.info("Cache", "Reusing decoded scene document")
+                copyCachedFailures(from: cached.document.diagnostics, into: diagnostics)
+                scriptRuntime.configure(controls: cached.scriptControls)
+                try runStage("Audio", diagnostics: diagnostics) {
+                    prepareAudio(from: cached.scene.objects, store: cached.store, diagnostics: diagnostics)
+                }
+                state = .loaded(cached.document.restarted(diagnostics: diagnostics))
+                if !muted {
+                    audioPlayers.forEach { $0.play() }
+                }
+                startAudioMeteringIfNeeded()
+                diagnostics.info("Load", "Scene player loaded from cache")
+                return
+            }
+
             let store = try runStage("Assets", diagnostics: diagnostics) {
-                try SceneAssetStore(project: project)
+                try ScenePlayerCache.shared.assetStore(for: sourceKey) {
+                    try SceneAssetStore(project: project, cacheKey: sourceKey.storeKey)
+                }
             }
             let scenePath: String
             if let projectFile = project.projectFile, !projectFile.isEmpty {
@@ -2939,6 +3205,13 @@ private final class SceneWallpaperModel: ObservableObject {
                     textureSelectionMode: textureSelectionMode,
                     diagnostics: diagnostics)
             }
+            ScenePlayerCache.shared.storeDocument(
+                SceneCachedRenderDocument(
+                    store: store,
+                    scene: scene,
+                    scriptControls: scriptControls,
+                    document: document),
+                for: documentCacheKey)
             try runStage("Audio", diagnostics: diagnostics) {
                 prepareAudio(from: scene.objects, store: store, diagnostics: diagnostics)
             }
@@ -3011,6 +3284,15 @@ private final class SceneWallpaperModel: ObservableObject {
         } catch {
             diagnostics.error(stage, error.localizedDescription)
             throw ScenePlayerStageError(stage: stage, underlying: error)
+        }
+    }
+
+    private func copyCachedFailures(
+        from cachedDiagnostics: ScenePlayerDiagnostics,
+        into diagnostics: ScenePlayerDiagnostics
+    ) {
+        for entry in cachedDiagnostics.entries where entry.severity != .info {
+            diagnostics.add(entry.severity, stage: entry.stage, message: entry.message)
         }
     }
 
@@ -3830,16 +4112,27 @@ private final class SceneWallpaperModel: ObservableObject {
         texturePath: String,
         store: SceneAssetStore
     ) -> SceneTextureResolutionMetadata? {
-        guard texturePath.lowercased().hasSuffix(".tex") else { return nil }
+        let cacheKey = store.contentCacheKey(for: texturePath)
+        if let cached = SceneDecodedAssetCache.shared.textureResolution(for: cacheKey) {
+            return cached
+        }
+
+        guard texturePath.lowercased().hasSuffix(".tex") else {
+            SceneDecodedAssetCache.shared.storeTextureResolution(nil, for: cacheKey)
+            return nil
+        }
         guard let data = try? store.data(for: texturePath),
             let header = TexDecoder.header(from: data)
         else {
+            SceneDecodedAssetCache.shared.storeTextureResolution(nil, for: cacheKey)
             return nil
         }
 
-        return SceneTextureResolutionMetadata(
+        let metadata = SceneTextureResolutionMetadata(
             textureSize: CGSize(width: header.textureWidth, height: header.textureHeight),
             imageSize: CGSize(width: header.imageWidth, height: header.imageHeight))
+        SceneDecodedAssetCache.shared.storeTextureResolution(metadata, for: cacheKey)
+        return metadata
     }
 
     private func resolveMaterialMaskImage(
@@ -4279,8 +4572,16 @@ private final class SceneWallpaperModel: ObservableObject {
                 constantValues[key.lowercased()] = value
             }
 
-            let mergedTextures = mergedShaderTextureReferences(
+            var mergedTextures = mergedShaderTextureReferences(
                 materialPass: materialPass, effectPass: effectPass)
+            if shaderName.lowercased().contains("cursorripple_combine"),
+                mergedTextures.allSatisfy({ ($0 ?? "").isEmpty })
+            {
+                while mergedTextures.count <= 2 {
+                    mergedTextures.append(nil)
+                }
+                mergedTextures[2] = "effects/waterripplenormal"
+            }
             var rawTextureReferences: [Int: String] = [:]
             var resolvedTexturePaths: [Int: String] = [:]
             var textureContentsByIndex: [Int: SceneEffectTextureContent] = [:]
@@ -4894,6 +5195,18 @@ private final class SceneWallpaperModel: ObservableObject {
     private func makeLayerContent(texturePath: String, store: SceneAssetStore) async throws
         -> SceneRenderLayer.Content?
     {
+        let cacheKey = store.contentCacheKey(for: texturePath)
+        if let cached = SceneDecodedAssetCache.shared.content(for: cacheKey) {
+            return cached
+        }
+        let content = try await decodeLayerContent(texturePath: texturePath, store: store)
+        SceneDecodedAssetCache.shared.storeContent(content, for: cacheKey)
+        return content
+    }
+
+    private func decodeLayerContent(texturePath: String, store: SceneAssetStore) async throws
+        -> SceneRenderLayer.Content?
+    {
         let data = try store.data(for: texturePath)
         let lower = texturePath.lowercased()
 
@@ -5096,8 +5409,8 @@ private struct ScenePlayerStageError: LocalizedError {
 }
 
 private final class SceneAssetStore {
-    private static let builtinTransparentPNGBase64 =
-        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAABDWlDQ1BJQ0MgUHJvZmlsZQAAKJFjYGCSSCwoyGESYGDIzSspCnJ3UoiIjFJgf8XAyiDKwM0gxKCYmFxc4BgQ4MMABDAaFXy7xsAIoi/rgszClMcLuFJSi5OB9B8gTkkuKCphYGBMALKVy0sKQOwWIFskKRvMngFiFwEdCGSvAbHTIewDYDUQ9hWwmpAgZyD7BZDNlwRh/wCx08FsJg4QG2ov2A2OQHenKgB9T6LjCYGS1IoSEO2cX1BZlJmeUaIAsckzL1lPR8HIwMiMgQEU3hDVnwPB4cgodgYhhgAIscq9wJgIYmBg2YkQCwP6b40+A4MsM0JMTYmBQaiegWFjQXJpURnUGEbGswwMhPgAXi5LkaEeu2EAAABsZVhJZk1NACoAAAAIAAQBGgAFAAAAAQAAAD4BGwAFAAAAAQAAAEYBKAADAAAAAQACAACHaQAEAAAAAQAAAE4AAAAAAAAAkAAAAAEAAACQAAAAAQACoAIABAAAAAEAAAACoAMABAAAAAEAAAACAAAAAIcyVawAAAAJcEhZcwAAFiUAABYlAUlSJPAAAAALSURBVAgdY2BABwAAEgABgBTKzAAAAABJRU5ErkJggg=="
+    private static let builtinTransparentPNGBase64 = ""
+        //"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAABDWlDQ1BJQ0MgUHJvZmlsZQAAKJFjYGCSSCwoyGESYGDIzSspCnJ3UoiIjFJgf8XAyiDKwM0gxKCYmFxc4BgQ4MMABDAaFXy7xsAIoi/rgszClMcLuFJSi5OB9B8gTkkuKCphYGBMALKVy0sKQOwWIFskKRvMngFiFwEdCGSvAbHTIewDYDUQ9hWwmpAgZyD7BZDNlwRh/wCx08FsJg4QG2ov2A2OQHenKgB9T6LjCYGS1IoSEO2cX1BZlJmeUaIAsckzL1lPR8HIwMiMgQEU3hDVnwPB4cgodgYhhgAIscq9wJgIYmBg2YkQCwP6b40+A4MsM0JMTYmBQaiegWFjQXJpURnUGEbGswwMhPgAXi5LkaEeu2EAAABsZVhJZk1NACoAAAAIAAQBGgAFAAAAAQAAAD4BGwAFAAAAAQAAAEYBKAADAAAAAQACAACHaQAEAAAAAQAAAE4AAAAAAAAAkAAAAAEAAACQAAAAAQACoAIABAAAAAEAAAACoAMABAAAAAEAAAACAAAAAIcyVawAAAAJcEhZcwAAFiUAABYlAUlSJPAAAAALSURBVAgdY2BABwAAEgABgBTKzAAAAABJRU5ErkJggg=="
     private static let builtinTransparentPNGData = Data(base64Encoded: builtinTransparentPNGBase64)
     private static let builtinProjectLayerModel = """
         {
@@ -5209,8 +5522,10 @@ private final class SceneAssetStore {
     private let packageReader: PackageReader?
     private let entriesByPath: [String: PackageEntry]
     private let lowercasedEntryPaths: [String: String]
+    private let cacheKey: String
 
-    init(project: WallpaperProject) throws {
+    init(project: WallpaperProject, cacheKey: String? = nil) throws {
+        self.cacheKey = cacheKey ?? Self.sourceSignature(for: project)
         rootURL = project.rootURL
         assetRootURLs = Self.discoverAssetRootURLs(startingAt: rootURL)
         if let packageURL = project.packageURL {
@@ -5233,6 +5548,75 @@ private final class SceneAssetStore {
             entriesByPath = [:]
             lowercasedEntryPaths = [:]
         }
+    }
+
+    fileprivate static func sourceSignature(for project: WallpaperProject) -> String {
+        var parts = [
+            project.rootURL.path,
+            project.packageURL?.path ?? "",
+            project.projectFile ?? "",
+            project.kind.rawValue,
+        ]
+
+        if let packageURL = project.packageURL {
+            parts.append(resourceSignature(for: packageURL))
+            parts.append(resourceSignature(for: project.projectJSONURL))
+        } else {
+            parts.append(directorySignature(for: project.rootURL))
+        }
+
+        return parts.joined(separator: "|")
+    }
+
+    fileprivate func contentCacheKey(for path: String) -> SceneAssetContentCacheKey {
+        SceneAssetContentCacheKey(
+            storeKey: cacheKey,
+            normalizedPath: normalize(path).lowercased())
+    }
+
+    private static func resourceSignature(for url: URL?) -> String {
+        guard let url else { return "missing" }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+        let modified =
+            (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(url.path):\(size):\(Int(modified * 1000))"
+    }
+
+    private static func directorySignature(for rootURL: URL) -> String {
+        let fileManager = FileManager.default
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .contentModificationDateKey,
+            .fileSizeKey,
+        ]
+        guard
+            let enumerator = fileManager.enumerator(
+                at: rootURL,
+                includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles])
+        else {
+            return resourceSignature(for: rootURL)
+        }
+
+        var fileCount = 0
+        var totalSize: UInt64 = 0
+        var latestModification = 0.0
+
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: keys),
+                values.isRegularFile == true
+            else {
+                continue
+            }
+            fileCount += 1
+            totalSize += UInt64(max(0, values.fileSize ?? 0))
+            latestModification = max(
+                latestModification,
+                values.contentModificationDate?.timeIntervalSince1970 ?? 0)
+        }
+
+        return "\(rootURL.path):\(fileCount):\(totalSize):\(Int(latestModification * 1000))"
     }
 
     func decode<T: Decodable>(_ type: T.Type, from path: String) throws -> T {
@@ -5869,24 +6253,34 @@ private final class SceneAssetStore {
     }
 
     private func isDecodableProjectLayerSource(_ path: String) -> Bool {
-        guard let data = storedData(forNormalizedPath: normalize(path)) else { return false }
+        let cacheKey = contentCacheKey(for: path)
+        if let cached = SceneDecodedAssetCache.shared.decodability(for: cacheKey) {
+            return cached
+        }
+
+        guard let data = storedData(forNormalizedPath: normalize(path)) else {
+            SceneDecodedAssetCache.shared.storeDecodability(false, for: cacheKey)
+            return false
+        }
         let lower = path.lowercased()
         let ext = (lower as NSString).pathExtension
 
+        let isDecodable: Bool
         if WallpaperProjectLoader.videoExtensions.contains(ext) {
-            return true
-        }
-        if lower.hasSuffix(".tex") {
-            return (try? TexDecoder.decode(data)) != nil
+            isDecodable = true
+        } else if lower.hasSuffix(".tex") {
+            isDecodable =
+                (try? TexDecoder.decode(data)) != nil
                 || Self.extractEmbeddedMP4(from: data) != nil
+        } else if NSImage(data: data) != nil {
+            isDecodable = true
+        } else if Self.extractEmbeddedMP4(from: data) != nil {
+            isDecodable = true
+        } else {
+            isDecodable = (try? TexDecoder.decode(data)) != nil
         }
-        if NSImage(data: data) != nil {
-            return true
-        }
-        if Self.extractEmbeddedMP4(from: data) != nil {
-            return true
-        }
-        return (try? TexDecoder.decode(data)) != nil
+        SceneDecodedAssetCache.shared.storeDecodability(isDecodable, for: cacheKey)
+        return isDecodable
     }
 
     private static func extractEmbeddedMP4(from bytes: Data) -> Data? {

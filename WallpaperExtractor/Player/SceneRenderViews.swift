@@ -83,6 +83,8 @@ struct SceneRenderDebugPanel: View {
     @Binding var colorAdjustmentStrength: Double
     @Binding var textScale: Double
     @Binding var playbackSpeed: Double
+    @Binding var enableDirectMetalShake: Bool
+    @Binding var directMetalAnimationRate: Double
     @Binding var textureSelectionMode: SceneTextureSelectionMode
     let labLayerTargets: [SceneLayerLabTarget]
     @Binding var audioSettings: SceneAudioSettings
@@ -138,6 +140,15 @@ struct SceneRenderDebugPanel: View {
                         Toggle("Show particles", isOn: $showParticles)
                         Toggle("Hover inspector", isOn: $showHoverInspector)
                         Toggle("Layer lab", isOn: $showLayerLab)
+                        Toggle(
+                            "Direct metal effects",
+                            isOn: $enableDirectMetalShake)
+
+                        SceneDebugSliderRow(
+                            title: "Direct metal rate",
+                            value: $directMetalAnimationRate,
+                            range: 0.1...2.0,
+                            format: "%.2f")
 
                         if showLayerLab {
                             Picker("Lab target", selection: $layerLabTargetID) {
@@ -1364,6 +1375,8 @@ private struct SceneLayerLabRawPreview: View {
                             colorAdjustmentStrength: 0,
                             textScale: 1,
                             playbackSpeed: 1,
+                            enableDirectMetalShake: true,
+                            directMetalAnimationRate: 1,
                             scriptRuntime: nil,
                             effectTimingProfiler: nil,
                             frameTimingProfiler: nil))

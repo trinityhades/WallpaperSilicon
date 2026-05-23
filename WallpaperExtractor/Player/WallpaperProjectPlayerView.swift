@@ -58,7 +58,7 @@ struct WallpaperProjectPlayerView: View {
                 switch project.kind {
                 case .web:
                     if let url = project.playableFileURL {
-                        WebWallpaperView(url: url, readAccessURL: project.rootURL)
+                        WebWallpaperView(url: url, projectRootURL: project.rootURL)
                     } else {
                         PlayerErrorView(message: "Missing web wallpaper file.")
                     }
@@ -129,10 +129,10 @@ private struct PlayerErrorView: View {
 
 private struct WebWallpaperView: NSViewRepresentable {
     let url: URL
-    let readAccessURL: URL
+    let projectRootURL: URL
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(projectRootURL: projectRootURL)
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -144,19 +144,58 @@ private struct WebWallpaperView: NSViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
-        webView.loadFileURL(url, allowingReadAccessTo: readAccessURL)
-        context.coordinator.loadedURL = url
+        context.coordinator.load(url: url, into: webView)
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         guard context.coordinator.loadedURL != url else { return }
-        webView.loadFileURL(url, allowingReadAccessTo: readAccessURL)
-        context.coordinator.loadedURL = url
+        context.coordinator.load(url: url, into: webView)
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
+        private let projectRootURL: URL
+        private var server: LocalHTTPFileServer?
+        private var baseURL: URL?
         var loadedURL: URL?
+
+        init(projectRootURL: URL) {
+            self.projectRootURL = projectRootURL
+        }
+
+        deinit {
+            server?.stop()
+        }
+
+        func load(url: URL, into webView: WKWebView) {
+            do {
+                if server == nil {
+                    server = LocalHTTPFileServer(rootURL: projectRootURL)
+                    baseURL = try server?.start()
+                }
+                guard let baseURL else {
+                    return
+                }
+
+                let relativePath = Self.relativePath(from: projectRootURL, to: url)
+                let targetURL = baseURL.appendingPathComponent(relativePath)
+                webView.load(URLRequest(url: targetURL))
+                loadedURL = url
+            } catch {
+                print("[WallpaperProjectPlayerView] Failed to start local web server: \(error)")
+            }
+        }
+
+        private static func relativePath(from rootURL: URL, to fileURL: URL) -> String {
+            let rootPath = rootURL.standardizedFileURL.path
+            let filePath = fileURL.standardizedFileURL.path
+            guard filePath == rootPath || filePath.hasPrefix(rootPath + "/") else {
+                return fileURL.lastPathComponent
+            }
+
+            let relative = String(filePath.dropFirst(rootPath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return relative.isEmpty ? fileURL.lastPathComponent : relative
+        }
     }
 }
 

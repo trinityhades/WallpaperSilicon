@@ -1,0 +1,171 @@
+import AppKit
+import Foundation
+
+final class SceneMouseTracker {
+    static let shared = SceneMouseTracker()
+
+    private let lock = NSLock()
+    private var currentLocationStorage: CGPoint = NSEvent.mouseLocation
+    private var previousLocationStorage: CGPoint = NSEvent.mouseLocation
+    private var isMouseDownStorage = false
+    private var lastClickTimestampStorage: TimeInterval = 0
+
+    private var localMonitor: Any?
+    private var globalMonitor: Any?
+    private var isRunning = false
+
+    func start() {
+        guard !isRunning else { return }
+        isRunning = true
+
+        let mask: NSEvent.EventTypeMask = [
+            .mouseMoved,
+            .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+            .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+            .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+        ]
+
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            DispatchQueue.main.async { [weak self] in
+                self?.handle(event)
+            }
+            return event
+        }
+
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            DispatchQueue.main.async { [weak self] in
+                self?.handle(event)
+            }
+        }
+
+        handleCurrentMouseLocation()
+    }
+
+    func stop() {
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
+        }
+        if let globalMonitor {
+            NSEvent.removeMonitor(globalMonitor)
+            self.globalMonitor = nil
+        }
+        isRunning = false
+    }
+
+    func normalizedPointerPosition(referenceFrame: CGRect? = nil) -> CGPoint {
+        normalizedPosition(
+            for: currentLocation,
+            referenceFrame: referenceFrame)
+    }
+
+    func normalizedPointerPositionLast(referenceFrame: CGRect? = nil) -> CGPoint {
+        normalizedPosition(
+            for: previousLocation,
+            referenceFrame: referenceFrame)
+    }
+
+    func pointerState(referenceFrame: CGRect? = nil) -> [Double] {
+        let position = normalizedPosition(
+            for: NSEvent.mouseLocation,
+            referenceFrame: referenceFrame)
+        let down = isMouseDown ? 1.0 : 0.0
+        let clickPulse = clickPulse()
+        return [
+            Double(position.x),
+            Double(position.y),
+            down,
+            clickPulse,
+        ]
+    }
+
+    private func handle(_ event: NSEvent) {
+        let location = NSEvent.mouseLocation
+        if event.type == .mouseMoved || event.type == .leftMouseDragged
+            || event.type == .rightMouseDragged || event.type == .otherMouseDragged
+        {
+            lock.lock()
+            previousLocationStorage = currentLocationStorage
+            currentLocationStorage = location
+            lock.unlock()
+        } else if event.type == .leftMouseDown || event.type == .rightMouseDown
+            || event.type == .otherMouseDown
+        {
+            lock.lock()
+            previousLocationStorage = currentLocationStorage
+            currentLocationStorage = location
+            isMouseDownStorage = true
+            lock.unlock()
+        } else if event.type == .leftMouseUp || event.type == .rightMouseUp
+            || event.type == .otherMouseUp
+        {
+            lock.lock()
+            previousLocationStorage = currentLocationStorage
+            currentLocationStorage = location
+            isMouseDownStorage = false
+            lastClickTimestampStorage = Date().timeIntervalSinceReferenceDate
+            lock.unlock()
+        }
+    }
+
+    private func handleCurrentMouseLocation() {
+        let location = NSEvent.mouseLocation
+        lock.lock()
+        currentLocationStorage = location
+        previousLocationStorage = location
+        lock.unlock()
+    }
+
+    private func normalizedPosition(for location: CGPoint, referenceFrame: CGRect?) -> CGPoint {
+        let frame: CGRect
+        if let referenceFrame, referenceFrame.width > 1, referenceFrame.height > 1 {
+            frame = referenceFrame
+        } else {
+            let screen = NSScreen.screens.first { $0.frame.contains(location) } ?? NSScreen.main
+            frame = screen?.frame ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+
+        let x = ((location.x - frame.minX) / max(frame.width, 1)) * 2 - 1
+        let y = ((location.y - frame.minY) / max(frame.height, 1)) * 2 - 1
+        return CGPoint(
+            x: min(1, max(-1, x)),
+            y: min(1, max(-1, y)))
+    }
+
+    private func clickPulse() -> Double {
+        let timestamp = lastClickTimestamp
+        guard timestamp > 0 else { return 0 }
+        let elapsed = Date().timeIntervalSinceReferenceDate - timestamp
+        guard elapsed >= 0 else { return 0 }
+        let duration = 0.18
+        return max(0, 1 - (elapsed / duration))
+    }
+
+    private var currentLocation: CGPoint {
+        lock.lock()
+        let value = currentLocationStorage
+        lock.unlock()
+        return value
+    }
+
+    private var previousLocation: CGPoint {
+        lock.lock()
+        let value = previousLocationStorage
+        lock.unlock()
+        return value
+    }
+
+    private var isMouseDown: Bool {
+        lock.lock()
+        let value = isMouseDownStorage
+        lock.unlock()
+        return value
+    }
+
+    private var lastClickTimestamp: TimeInterval {
+        lock.lock()
+        let value = lastClickTimestampStorage
+        lock.unlock()
+        return value
+    }
+}

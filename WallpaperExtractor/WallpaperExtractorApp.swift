@@ -19,6 +19,7 @@ struct WallpaperExtractorApp: App {
                 .onAppear {
                     // Cleanup temp directory once at launch
                     extractor.cleanupTemporaryRawDirectory()
+                    SceneMouseTracker.shared.start()
                 }
                 .onOpenURL { url in
                     Task {

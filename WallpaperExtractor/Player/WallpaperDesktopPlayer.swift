@@ -21,7 +21,9 @@ final class WallpaperDesktopPlayer: ObservableObject {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.rebuildForActiveProject()
+                Task { @MainActor [weak self] in
+                    self?.rebuildForActiveProject()
+                }
             }
         )
 
@@ -31,7 +33,9 @@ final class WallpaperDesktopPlayer: ObservableObject {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.rebuildForActiveProject()
+                Task { @MainActor [weak self] in
+                    self?.rebuildForActiveProject()
+                }
             }
         )
     }
@@ -44,6 +48,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
     }
 
     func start(project: WallpaperProject) {
+        SceneMouseTracker.shared.start()
         activeProject = project
         closeAllWindows()
 
@@ -64,7 +69,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
             )
             window.contentView = hostingView
             window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-            window.ignoresMouseEvents = true
+            window.ignoresMouseEvents = false
             window.isMovable = false
             window.isMovableByWindowBackground = false
             window.hidesOnDeactivate = false

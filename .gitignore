@@ -14,6 +14,7 @@ xcuserdata/
 *.xcscmblueprint
 *.derived-data
 examples/
+WallpaperExtractor/assets/
 
 # Swift Package Manager
 .build/

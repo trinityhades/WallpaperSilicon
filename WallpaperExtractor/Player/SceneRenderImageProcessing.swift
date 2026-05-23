@@ -4,6 +4,828 @@ import Metal
 import MetalKit
 import SwiftUI
 
+private final class SceneMetalShakeRenderer {
+    struct Parameters {
+        var outputSize: SIMD2<Float>
+        var time: Float
+        var speed: Float
+        var amp: Float
+        var friction: SIMD2<Float>
+        var bounds: SIMD2<Float>
+        var directionMode: Float
+        var useTimeOffset: Float
+        var useMask: Float
+    }
+
+    private let device: MTLDevice
+    private let pipelineState: MTLComputePipelineState
+    private let samplerState: MTLSamplerState
+
+    init?(device: MTLDevice) {
+        self.device = device
+        guard
+            let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
+            let function = library.makeFunction(name: "shakeWarpKernel"),
+            let pipelineState = try? device.makeComputePipelineState(function: function)
+        else {
+            return nil
+        }
+        self.pipelineState = pipelineState
+
+        let samplerDescriptor = MTLSamplerDescriptor()
+        samplerDescriptor.minFilter = .linear
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.mipFilter = .notMipmapped
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
+        guard let samplerState = device.makeSamplerState(descriptor: samplerDescriptor) else {
+            return nil
+        }
+        self.samplerState = samplerState
+    }
+
+    func encode(
+        commandBuffer: MTLCommandBuffer,
+        sourceTexture: MTLTexture,
+        flowTexture: MTLTexture,
+        timeOffsetTexture: MTLTexture,
+        maskTexture: MTLTexture,
+        destinationTexture: MTLTexture,
+        parameters: Parameters
+    ) -> Bool {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            return false
+        }
+        encoder.setComputePipelineState(pipelineState)
+        encoder.setTexture(sourceTexture, index: 0)
+        encoder.setTexture(flowTexture, index: 1)
+        encoder.setTexture(timeOffsetTexture, index: 2)
+        encoder.setTexture(maskTexture, index: 3)
+        encoder.setTexture(destinationTexture, index: 4)
+        var params = parameters
+        encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 0)
+        encoder.setSamplerState(samplerState, index: 0)
+
+        let w = pipelineState.threadExecutionWidth
+        let h = max(1, pipelineState.maxTotalThreadsPerThreadgroup / max(1, w))
+        let threadsPerThreadgroup = MTLSize(width: w, height: h, depth: 1)
+        let threadsPerGrid = MTLSize(
+            width: destinationTexture.width,
+            height: destinationTexture.height,
+            depth: 1)
+        encoder.dispatchThreads(threadsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
+        encoder.endEncoding()
+        return true
+    }
+
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct Parameters {
+        float2 outputSize;
+        float time;
+        float speed;
+        float amp;
+        float2 friction;
+        float2 bounds;
+        float directionMode;
+        float useTimeOffset;
+        float useMask;
+    };
+
+    kernel void shakeWarpKernel(
+        texture2d<float, access::sample> sourceTexture [[texture(0)]],
+        texture2d<float, access::sample> flowTexture [[texture(1)]],
+        texture2d<float, access::sample> timeOffsetTexture [[texture(2)]],
+        texture2d<float, access::sample> maskTexture [[texture(3)]],
+        texture2d<float, access::write> destinationTexture [[texture(4)]],
+        constant Parameters& params [[buffer(0)]],
+        sampler sourceSampler [[sampler(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
+            return;
+        }
+
+        float2 d = float2(gid) + 0.5;
+        float2 uv = d / params.outputSize;
+
+        float phase = 0.0;
+        if (params.useTimeOffset > 0.5) {
+            phase = timeOffsetTexture.sample(sourceSampler, uv).r * 6.28318530718;
+        }
+
+        float2 flowColors = flowTexture.sample(sourceSampler, uv).rg;
+        flowColors = pow(clamp(flowColors, float2(0.0), float2(1.0)), float2(0.45454545));
+        float2 flowMask = float2(flowColors.x - 0.498, 0.498 - flowColors.y) * 2.0;
+
+        float t = params.speed * params.time + phase;
+        float shaped = sin(fract(t / 6.28318530718) * 6.28318530718);
+        shaped = shaped * 0.498 + 0.5;
+        float base = step(0.0, cos(t));
+        shaped = mix(
+            1.0 - pow(max(0.0, 1.0 - shaped), max(params.friction.x, 0.01)),
+            pow(clamp(shaped, 0.0, 1.0), max(params.friction.y, 0.01)),
+            base);
+
+        float boundsInv = 1.0 / max(0.0001, params.bounds.y - params.bounds.x);
+        float offset = clamp((shaped - params.bounds.x) * boundsInv, 0.0, 1.0);
+
+        if (params.directionMode < 0.5) {
+            offset = offset * 2.0 - 1.0;
+        } else if (params.directionMode > 1.5) {
+            offset = offset - 1.0;
+        }
+
+        float2 pixelOffset = offset * params.amp * params.amp * flowMask * params.outputSize;
+        float2 sampleUV = clamp((d + pixelOffset) / max(float2(1.0), params.outputSize), 0.0, 1.0);
+        float4 warped = sourceTexture.sample(sourceSampler, sampleUV);
+
+        if (params.useMask > 0.5) {
+            float mask = clamp(maskTexture.sample(sourceSampler, sampleUV).r, 0.0, 1.0);
+            float4 original = sourceTexture.sample(sourceSampler, uv);
+            warped = mix(original, warped, mask);
+        }
+
+        destinationTexture.write(warped, gid);
+    }
+    """
+}
+
+private final class SceneMetalWaterRenderer {
+    struct Parameters {
+        var outputSize: SIMD2<Float>
+        var time: Float
+        var speed: Float
+        var strength: Float
+        var phaseScale: Float
+        var usePhase: Float
+    }
+
+    private let pipelineState: MTLComputePipelineState
+    private let samplerState: MTLSamplerState
+
+    init?(device: MTLDevice) {
+        guard
+            let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
+            let function = library.makeFunction(name: "waterWarpKernel"),
+            let pipelineState = try? device.makeComputePipelineState(function: function)
+        else {
+            return nil
+        }
+        self.pipelineState = pipelineState
+
+        let samplerDescriptor = MTLSamplerDescriptor()
+        samplerDescriptor.minFilter = .linear
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.mipFilter = .notMipmapped
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
+        guard let samplerState = device.makeSamplerState(descriptor: samplerDescriptor) else {
+            return nil
+        }
+        self.samplerState = samplerState
+    }
+
+    func encode(
+        commandBuffer: MTLCommandBuffer,
+        sourceTexture: MTLTexture,
+        flowTexture: MTLTexture,
+        phaseTexture: MTLTexture,
+        destinationTexture: MTLTexture,
+        parameters: Parameters
+    ) -> Bool {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            return false
+        }
+        encoder.setComputePipelineState(pipelineState)
+        encoder.setTexture(sourceTexture, index: 0)
+        encoder.setTexture(flowTexture, index: 1)
+        encoder.setTexture(phaseTexture, index: 2)
+        encoder.setTexture(destinationTexture, index: 3)
+        var params = parameters
+        encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 0)
+        encoder.setSamplerState(samplerState, index: 0)
+
+        let w = pipelineState.threadExecutionWidth
+        let h = max(1, pipelineState.maxTotalThreadsPerThreadgroup / max(1, w))
+        let threadsPerThreadgroup = MTLSize(width: w, height: h, depth: 1)
+        let threadsPerGrid = MTLSize(
+            width: destinationTexture.width,
+            height: destinationTexture.height,
+            depth: 1)
+        encoder.dispatchThreads(threadsPerGrid, threadsPerThreadgroup: threadsPerThreadgroup)
+        encoder.endEncoding()
+        return true
+    }
+
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct Parameters {
+        float2 outputSize;
+        float time;
+        float speed;
+        float strength;
+        float phaseScale;
+        float usePhase;
+    };
+
+    kernel void waterWarpKernel(
+        texture2d<float, access::sample> sourceTexture [[texture(0)]],
+        texture2d<float, access::sample> flowTexture [[texture(1)]],
+        texture2d<float, access::sample> phaseTexture [[texture(2)]],
+        texture2d<float, access::write> destinationTexture [[texture(3)]],
+        constant Parameters& params [[buffer(0)]],
+        sampler sourceSampler [[sampler(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
+            return;
+        }
+
+        float2 d = float2(gid) + 0.5;
+        float2 uv = d / max(float2(1.0), params.outputSize);
+        float2 flow = flowTexture.sample(sourceSampler, uv).rg;
+        flow = (flow - float2(0.498, 0.498)) * 2.0;
+
+        float phase = 0.0;
+        if (params.usePhase > 0.5) {
+            phase = phaseTexture.sample(sourceSampler, uv * params.phaseScale).r;
+        }
+
+        float wave = sin((params.time * params.speed + phase) * 6.28318530718);
+        float2 pixelOffset = flow * wave * params.strength * params.outputSize * 0.08;
+        float2 sampleUV = clamp((d + pixelOffset) / max(float2(1.0), params.outputSize), 0.0, 1.0);
+
+        float4 color = sourceTexture.sample(sourceSampler, sampleUV);
+        destinationTexture.write(color, gid);
+    }
+    """
+}
+
+private final class SceneMetalVHSRenderer {
+    struct Parameters {
+        var outputSize: SIMD2<Float>
+        var time: Float
+        var noiseAlpha: Float
+        var saturation: Float
+        var contrast: Float
+    }
+
+    private let pipelineState: MTLComputePipelineState
+    private let samplerState: MTLSamplerState
+
+    init?(device: MTLDevice) {
+        guard
+            let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
+            let function = library.makeFunction(name: "vhsKernel"),
+            let pipelineState = try? device.makeComputePipelineState(function: function)
+        else {
+            return nil
+        }
+        self.pipelineState = pipelineState
+
+        let samplerDescriptor = MTLSamplerDescriptor()
+        samplerDescriptor.minFilter = .linear
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
+        guard let samplerState = device.makeSamplerState(descriptor: samplerDescriptor) else {
+            return nil
+        }
+        self.samplerState = samplerState
+    }
+
+    func encode(
+        commandBuffer: MTLCommandBuffer,
+        sourceTexture: MTLTexture,
+        destinationTexture: MTLTexture,
+        parameters: Parameters
+    ) -> Bool {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            return false
+        }
+        encoder.setComputePipelineState(pipelineState)
+        encoder.setTexture(sourceTexture, index: 0)
+        encoder.setTexture(destinationTexture, index: 1)
+        var params = parameters
+        encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 0)
+        encoder.setSamplerState(samplerState, index: 0)
+
+        let w = pipelineState.threadExecutionWidth
+        let h = max(1, pipelineState.maxTotalThreadsPerThreadgroup / max(1, w))
+        encoder.dispatchThreads(
+            MTLSize(width: destinationTexture.width, height: destinationTexture.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+        encoder.endEncoding()
+        return true
+    }
+
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct Parameters {
+        float2 outputSize;
+        float time;
+        float noiseAlpha;
+        float saturation;
+        float contrast;
+    };
+
+    inline float hash21(float2 p) {
+        p = fract(p * float2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+    }
+
+    kernel void vhsKernel(
+        texture2d<float, access::sample> sourceTexture [[texture(0)]],
+        texture2d<float, access::write> destinationTexture [[texture(1)]],
+        constant Parameters& params [[buffer(0)]],
+        sampler linearSampler [[sampler(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
+            return;
+        }
+
+        float2 uv = (float2(gid) + 0.5) / max(float2(1.0), params.outputSize);
+        float4 src = sourceTexture.sample(linearSampler, uv);
+        float3 color = src.rgb;
+
+        float luma = dot(color, float3(0.299, 0.587, 0.114));
+        color = mix(float3(luma), color, params.saturation);
+        color = (color - 0.5) * params.contrast + 0.5;
+        color += float3(-0.01);
+
+        float n = hash21(float2(gid) + params.time * float2(29.0, 17.0));
+        float grain = (n - 0.5) * min(0.25, params.noiseAlpha) * 0.8;
+        color += (2.0 * color - 1.0) * grain;
+
+        destinationTexture.write(float4(clamp(color, 0.0, 1.0), src.a), gid);
+    }
+    """
+}
+
+private final class SceneMetalIrisRenderer {
+    struct Parameters {
+        var outputSize: SIMD2<Float>
+        var offsetPixels: SIMD2<Float>
+        var useMask: Float
+    }
+
+    private let pipelineState: MTLComputePipelineState
+    private let samplerState: MTLSamplerState
+
+    init?(device: MTLDevice) {
+        guard
+            let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
+            let function = library.makeFunction(name: "irisKernel"),
+            let pipelineState = try? device.makeComputePipelineState(function: function)
+        else {
+            return nil
+        }
+        self.pipelineState = pipelineState
+
+        let samplerDescriptor = MTLSamplerDescriptor()
+        samplerDescriptor.minFilter = .linear
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
+        guard let samplerState = device.makeSamplerState(descriptor: samplerDescriptor) else {
+            return nil
+        }
+        self.samplerState = samplerState
+    }
+
+    func encode(
+        commandBuffer: MTLCommandBuffer,
+        sourceTexture: MTLTexture,
+        maskTexture: MTLTexture,
+        destinationTexture: MTLTexture,
+        parameters: Parameters
+    ) -> Bool {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            return false
+        }
+        encoder.setComputePipelineState(pipelineState)
+        encoder.setTexture(sourceTexture, index: 0)
+        encoder.setTexture(maskTexture, index: 1)
+        encoder.setTexture(destinationTexture, index: 2)
+        var params = parameters
+        encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 0)
+        encoder.setSamplerState(samplerState, index: 0)
+
+        let w = pipelineState.threadExecutionWidth
+        let h = max(1, pipelineState.maxTotalThreadsPerThreadgroup / max(1, w))
+        encoder.dispatchThreads(
+            MTLSize(width: destinationTexture.width, height: destinationTexture.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+        encoder.endEncoding()
+        return true
+    }
+
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct Parameters {
+        float2 outputSize;
+        float2 offsetPixels;
+        float useMask;
+    };
+
+    kernel void irisKernel(
+        texture2d<float, access::sample> sourceTexture [[texture(0)]],
+        texture2d<float, access::sample> maskTexture [[texture(1)]],
+        texture2d<float, access::write> destinationTexture [[texture(2)]],
+        constant Parameters& params [[buffer(0)]],
+        sampler linearSampler [[sampler(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
+            return;
+        }
+
+        float2 d = float2(gid) + 0.5;
+        float2 uv = d / max(float2(1.0), params.outputSize);
+        float mask = params.useMask > 0.5 ? clamp(maskTexture.sample(linearSampler, uv).r, 0.0, 1.0) : 1.0;
+        float2 shiftedUV = clamp((d + params.offsetPixels * mask) / max(float2(1.0), params.outputSize), 0.0, 1.0);
+        float4 color = sourceTexture.sample(linearSampler, shiftedUV);
+        destinationTexture.write(color, gid);
+    }
+    """
+}
+
+private final class SceneMetalEffectStackRenderer {
+    enum EffectType: Float {
+        case shake = 1
+        case water = 2
+        case pulse = 3
+        case foliage = 4
+        case blur = 5
+        case tint = 6
+        case vhs = 7
+        case filmGrain = 8
+        case shine = 9
+        case iris = 10
+        case refraction = 11
+        case blend = 12
+        case chromatic = 13
+        case contrast = 14
+        case godRays = 15
+        case baseMask = 16
+    }
+
+    struct Parameters {
+        var outputSize: SIMD2<Float>
+        var time: Float
+        var effectType: Float
+        var reserved: Float = 0
+        var p0: SIMD4<Float> = .zero
+        var p1: SIMD4<Float> = .zero
+        var p2: SIMD4<Float> = .zero
+        var flags: SIMD4<Float> = .zero
+    }
+
+    private let pipelineState: MTLComputePipelineState
+    private let samplerState: MTLSamplerState
+
+    init?(device: MTLDevice) {
+        guard
+            let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
+            let function = library.makeFunction(name: "sceneEffectStackKernel"),
+            let pipelineState = try? device.makeComputePipelineState(function: function)
+        else {
+            return nil
+        }
+        self.pipelineState = pipelineState
+
+        let samplerDescriptor = MTLSamplerDescriptor()
+        samplerDescriptor.minFilter = .linear
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.mipFilter = .notMipmapped
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
+        guard let samplerState = device.makeSamplerState(descriptor: samplerDescriptor) else {
+            return nil
+        }
+        self.samplerState = samplerState
+    }
+
+    func encode(
+        commandBuffer: MTLCommandBuffer,
+        sourceTexture: MTLTexture,
+        auxTexture: MTLTexture,
+        auxTexture2: MTLTexture,
+        maskTexture: MTLTexture,
+        destinationTexture: MTLTexture,
+        parameters: Parameters
+    ) -> Bool {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            return false
+        }
+        encoder.setComputePipelineState(pipelineState)
+        encoder.setTexture(sourceTexture, index: 0)
+        encoder.setTexture(auxTexture, index: 1)
+        encoder.setTexture(auxTexture2, index: 2)
+        encoder.setTexture(maskTexture, index: 3)
+        encoder.setTexture(destinationTexture, index: 4)
+        var params = parameters
+        encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 0)
+        encoder.setSamplerState(samplerState, index: 0)
+
+        let w = pipelineState.threadExecutionWidth
+        let h = max(1, pipelineState.maxTotalThreadsPerThreadgroup / max(1, w))
+        encoder.dispatchThreads(
+            MTLSize(width: destinationTexture.width, height: destinationTexture.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+        encoder.endEncoding()
+        return true
+    }
+
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct Parameters {
+        float2 outputSize;
+        float time;
+        float effectType;
+        float reserved;
+        float4 p0;
+        float4 p1;
+        float4 p2;
+        float4 flags;
+    };
+
+    inline float hash21(float2 p) {
+        p = fract(p * float2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+    }
+
+    inline float4 sampleClamped(texture2d<float, access::sample> texture, sampler s, float2 uv) {
+        return texture.sample(s, clamp(uv, 0.0, 1.0));
+    }
+
+    inline float luma(float3 color) {
+        return dot(color, float3(0.299, 0.587, 0.114));
+    }
+
+    inline float3 screenBlend(float3 base, float3 top) {
+        return 1.0 - (1.0 - base) * (1.0 - top);
+    }
+
+    inline float3 softLight(float3 base, float3 top) {
+        return mix(
+            2.0 * base * top + base * base * (1.0 - 2.0 * top),
+            sqrt(max(base, 0.0)) * (2.0 * top - 1.0) + 2.0 * base * (1.0 - top),
+            step(0.5, top));
+    }
+
+    inline float opacityMaskSample(texture2d<float, access::sample> maskTexture, sampler s, float2 uv) {
+        float4 mask = maskTexture.sample(s, uv);
+        float rgbMask = max(mask.r, max(mask.g, mask.b));
+        float alphaMask = mask.a < 0.999 ? mask.a : 0.0;
+        return clamp(max(rgbMask, alphaMask), 0.0, 1.0);
+    }
+
+    inline float3 colorBlend(float3 base, float3 top) {
+        float baseLuma = luma(base);
+        float topLuma = max(luma(top), 0.001);
+        return clamp(top * (baseLuma / topLuma), 0.0, 1.0);
+    }
+
+    inline float3 applyImageBlend(int mode, float3 base, float3 top) {
+        if (mode == 6 || mode == 9 || mode == 11) {
+            return screenBlend(base, top);
+        }
+        if (mode == 21 || mode == 31) {
+            return clamp(base + top, 0.0, 1.0);
+        }
+        if (mode == 28) {
+            return base * top;
+        }
+        if (mode == 30) {
+            return colorBlend(base, top);
+        }
+        if (mode == 32) {
+            return softLight(base, top);
+        }
+        return top;
+    }
+
+    inline float4 maskedMix(float4 original, float4 changed, texture2d<float, access::sample> maskTexture, sampler s, float2 uv, float useMask, float opacity) {
+        float mask = useMask > 0.5 ? opacityMaskSample(maskTexture, s, uv) : 1.0;
+        return mix(original, changed, clamp(mask * opacity, 0.0, 1.0));
+    }
+
+    inline float4 gaussian(texture2d<float, access::sample> source, sampler s, float2 uv, float2 texel, float radius) {
+        float r = max(radius, 0.0);
+        if (r < 0.5) {
+            return source.sample(s, uv);
+        }
+        float4 sum = float4(0.0);
+        float weightSum = 0.0;
+        for (int y = -4; y <= 4; y++) {
+            for (int x = -4; x <= 4; x++) {
+                float2 offset = float2(x, y);
+                float w = exp(-dot(offset, offset) / 10.0);
+                sum += source.sample(s, clamp(uv + offset * texel * r * 0.35, 0.0, 1.0)) * w;
+                weightSum += w;
+            }
+        }
+        return sum / max(weightSum, 0.0001);
+    }
+
+    kernel void sceneEffectStackKernel(
+        texture2d<float, access::sample> sourceTexture [[texture(0)]],
+        texture2d<float, access::sample> auxTexture [[texture(1)]],
+        texture2d<float, access::sample> auxTexture2 [[texture(2)]],
+        texture2d<float, access::sample> maskTexture [[texture(3)]],
+        texture2d<float, access::write> destinationTexture [[texture(4)]],
+        constant Parameters& params [[buffer(0)]],
+        sampler linearSampler [[sampler(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
+            return;
+        }
+
+        float2 pixel = float2(gid) + 0.5;
+        float2 outputSize = max(params.outputSize, float2(1.0));
+        float2 uv = pixel / outputSize;
+        float2 texel = 1.0 / outputSize;
+        float4 original = sourceTexture.sample(linearSampler, uv);
+        float4 result = original;
+        int effectType = int(round(params.effectType));
+
+        if (effectType == 1) {
+            float speed = params.p0.x;
+            float amp = params.p0.y;
+            float2 friction = max(params.p0.zw, float2(0.01));
+            float2 bounds = params.p1.xy;
+            float directionMode = params.p1.z;
+            float phase = params.flags.x > 0.5 ? auxTexture2.sample(linearSampler, uv).r * 6.28318530718 : 0.0;
+            float2 flowColors = pow(clamp(auxTexture.sample(linearSampler, uv).rg, 0.0, 1.0), float2(0.45454545));
+            float2 flowMask = float2(flowColors.x - 0.498, 0.498 - flowColors.y) * 2.0;
+            float t = speed * params.time + phase;
+            float shaped = sin(fract(t / 6.28318530718) * 6.28318530718);
+            shaped = shaped * 0.498 + 0.5;
+            float base = step(0.0, cos(t));
+            shaped = mix(
+                1.0 - pow(max(0.0, 1.0 - shaped), friction.x),
+                pow(clamp(shaped, 0.0, 1.0), friction.y),
+                base);
+            float offset = clamp((shaped - bounds.x) / max(0.0001, bounds.y - bounds.x), 0.0, 1.0);
+            if (directionMode < 0.5) {
+                offset = offset * 2.0 - 1.0;
+            } else if (directionMode > 1.5) {
+                offset = offset - 1.0;
+            }
+            float2 sampleUV = clamp((pixel + offset * amp * amp * flowMask * outputSize) / outputSize, 0.0, 1.0);
+            result = sourceTexture.sample(linearSampler, sampleUV);
+            result = maskedMix(original, result, maskTexture, linearSampler, sampleUV, params.flags.y, 1.0);
+        } else if (effectType == 2) {
+            float speed = params.p0.x;
+            float strength = params.p0.y;
+            float phaseScale = params.p0.z;
+            float2 flow = auxTexture.sample(linearSampler, uv).rg;
+            flow = (flow - float2(0.498, 0.498)) * 2.0;
+            float phase = params.flags.x > 0.5 ? auxTexture2.sample(linearSampler, uv * phaseScale).r : 0.0;
+            float wave = sin((params.time * speed + phase) * 6.28318530718);
+            float2 sampleUV = clamp((pixel + flow * wave * strength * outputSize * 0.08) / outputSize, 0.0, 1.0);
+            result = sourceTexture.sample(linearSampler, sampleUV);
+            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.y, 1.0);
+        } else if (effectType == 3) {
+            float speed = params.p0.x;
+            float amount = params.p0.y;
+            float phase = params.p0.z;
+            float power = max(params.p0.w, 0.01);
+            float noiseAmount = params.p1.x;
+            float noiseSpeed = params.p1.y;
+            float2 bounds = params.p1.zw;
+            float pulseInput = sin(params.time * speed + phase) * 0.5 + 0.5;
+            float pulse = smoothstep(bounds.x, bounds.y, pulseInput);
+            pulse = clamp(pow(max(0.0, pulse * amount + (sin(params.time * noiseSpeed * 6.0) * 0.5 + 0.5) * noiseAmount), power), 0.0, 1.0);
+            float3 tint = mix(params.p2.rgb, params.flags.xyz, pulse);
+            result.rgb = mix(result.rgb, result.rgb * tint, pulse);
+            result.a *= mix(1.0, pulse, params.flags.w);
+            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.p2.w, 1.0);
+        } else if (effectType == 4) {
+            float strength = params.p0.x;
+            float ratio = params.p0.y;
+            float speed = params.p0.z * 3.0;
+            float phase = params.p0.w;
+            float direction = params.p1.x;
+            float noiseScale = max(params.p1.y, 0.005);
+            float2 noiseUV = uv * noiseScale;
+            float3 noise = params.flags.y > 0.5
+                ? auxTexture.sample(linearSampler, fract(noiseUV)).rgb
+                : float3(
+                    hash21(noiseUV * outputSize + 11.0),
+                    hash21(noiseUV * outputSize + 29.0),
+                    hash21(noiseUV * outputSize + 47.0));
+            float mask = params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0;
+            float amp = strength * strength * 0.005 * mask * original.a;
+            float aspect = max(0.0001, (outputSize.x / max(outputSize.y, 1.0)) * max(ratio, 0.01));
+            float s = sin(direction);
+            float c = cos(direction);
+            float2 directionWeight = float2((1.0 / aspect) * c - aspect * s, (1.0 / aspect) * s + aspect * c);
+            float2 rotatedUV = float2(uv.x * c - uv.y * s, uv.x * s + uv.y * c);
+            float phaseValue = (noise.g * 6.28318530718 + rotatedUV.x * 10.0 + rotatedUV.y * 5.0) * phase;
+            float4 sines = sin(phaseValue + speed * params.time * float4(1.0, -0.16161616, 0.0083333, -0.00019841));
+            float4 csines = sin(0.4 + phaseValue + speed * params.time * float4(-0.5, 0.041666666, -0.0013888889, 0.000024801587));
+            float safePower = max(params.p1.z, 0.01);
+            sines = pow(abs(sines), float4(safePower)) * sign(sines);
+            csines = pow(abs(csines), float4(safePower)) * sign(csines);
+            float2 sampleUV = clamp(
+                uv + float2(dot(sines, float4(amp)) * directionWeight.x, dot(csines, float4(amp)) * directionWeight.y),
+                0.0,
+                1.0);
+            result = sourceTexture.sample(linearSampler, sampleUV);
+        } else if (effectType == 5) {
+            result = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.x);
+            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, params.p0.y);
+        } else if (effectType == 6) {
+            float mask = params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0;
+            if (params.flags.y > 0.5) {
+                mask = 1.0 - mask;
+            }
+            float opacity = clamp(params.p0.w * mask * original.a, 0.0, 1.0);
+            float3 tintColor = clamp(params.p0.rgb, 0.0, 1.0);
+            int mode = int(round(params.p1.x));
+            result.rgb = mix(original.rgb, applyImageBlend(mode, original.rgb, tintColor), opacity);
+        } else if (effectType == 7) {
+            float l = luma(result.rgb);
+            result.rgb = mix(float3(l), result.rgb, params.p0.y);
+            result.rgb = (result.rgb - 0.5) * params.p0.z + 0.5 - 0.01;
+            float n = hash21(float2(gid) + params.time * float2(29.0, 17.0));
+            result.rgb += (2.0 * result.rgb - 1.0) * ((n - 0.5) * min(0.25, params.p0.x) * 0.8);
+            result.rgb = clamp(result.rgb, 0.0, 1.0);
+        } else if (effectType == 8) {
+            float n = hash21(float2(gid) * max(params.p0.y, 0.25) + params.time * float2(41.0, 29.0));
+            float grain = (n - 0.5) * params.p0.x;
+            result.rgb = softLight(result.rgb, clamp(result.rgb + grain, 0.0, 1.0));
+        } else if (effectType == 9) {
+            float4 glow = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.x);
+            result.rgb = screenBlend(result.rgb, glow.rgb * params.p0.y);
+        } else if (effectType == 10) {
+            float mask = params.flags.x > 0.5 ? maskTexture.sample(linearSampler, uv).r : 1.0;
+            result = sourceTexture.sample(linearSampler, clamp(uv + params.p0.xy * mask / outputSize, 0.0, 1.0));
+        } else if (effectType == 11) {
+            float2 normal = auxTexture.sample(linearSampler, uv * max(params.p0.zw, float2(0.01))).rg * 2.0 - 1.0;
+            result = sourceTexture.sample(linearSampler, clamp(uv + normal * params.p0.xy, 0.0, 1.0));
+            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, 1.0);
+        } else if (effectType == 12) {
+            float4 top = auxTexture.sample(linearSampler, uv);
+            float opacity = params.p0.x * (params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0);
+            int mode = int(round(params.p0.y));
+            float3 blended = applyImageBlend(mode, original.rgb, top.rgb);
+            result = float4(mix(original.rgb, blended, clamp(opacity * top.a, 0.0, 1.0)), original.a);
+        } else if (effectType == 13) {
+            float2 offset = params.p0.xy / outputSize;
+            float3 r = sourceTexture.sample(linearSampler, clamp(uv + offset, 0.0, 1.0)).rgb * float3(1.0, 0.0, 0.0);
+            float3 g = result.rgb * float3(0.0, 1.0, 0.0);
+            float3 b = sourceTexture.sample(linearSampler, clamp(uv - offset, 0.0, 1.0)).rgb * float3(0.0, 0.0, 1.0);
+            result.rgb = r + g + b;
+        } else if (effectType == 14) {
+            float4 blur = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.y);
+            result.rgb = clamp(result.rgb + (result.rgb - blur.rgb) * params.p0.x, 0.0, 1.0);
+        } else if (effectType == 15) {
+            float2 center = params.p0.xy;
+            float2 direction = center - uv;
+            float decay = params.p0.z;
+            float exposure = params.p0.w;
+            float3 rays = float3(0.0);
+            float weight = 1.0;
+            float2 stepUV = direction * params.p1.x / 24.0;
+            float2 sampleUV = uv;
+            for (int i = 0; i < 24; i++) {
+                sampleUV += stepUV;
+                float4 sampleColor = sourceTexture.sample(linearSampler, clamp(sampleUV, 0.0, 1.0));
+                float lum = smoothstep(params.p1.y, 1.0, luma(sampleColor.rgb));
+                rays += sampleColor.rgb * lum * weight;
+                weight *= decay;
+            }
+            rays *= exposure / 24.0;
+            result.rgb = screenBlend(result.rgb, rays);
+            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, 1.0);
+        } else if (effectType == 16) {
+            float mask = opacityMaskSample(maskTexture, linearSampler, uv);
+            result = float4(original.rgb, original.a * mask);
+        }
+
+        destinationTexture.write(clamp(result, 0.0, 1.0), gid);
+    }
+    """
+}
+
 struct SceneProcessedImageView: View {
     let image: NSImage
     let baseMaskImage: NSImage?
@@ -147,7 +969,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ view: MTKView, context: Context) {
+        func updateNSView(_ view: MTKView, context: Context) {
         context.coordinator.update(
             image: image,
             baseMaskImage: baseMaskImage,
@@ -162,8 +984,10 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
+        private static let maximumMetalTextureDimension = 16_384
         let device = MTLCreateSystemDefaultDevice()
         private lazy var commandQueue = device?.makeCommandQueue()
+        private lazy var textureLoader = device.map { MTKTextureLoader(device: $0) }
         private lazy var colorSpace =
             CGColorSpace(name: CGColorSpace.extendedSRGB) ?? CGColorSpaceCreateDeviceRGB()
         private lazy var ciContext: CIContext = {
@@ -175,6 +999,27 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
         weak var view: MTKView?
         private var image: NSImage?
+        private var sourceTexture: MTLTexture?
+        private var sourceTextureIdentity: ObjectIdentifier?
+        private var flowTexture: MTLTexture?
+        private var flowTextureIdentity: ObjectIdentifier?
+        private var timeOffsetTexture: MTLTexture?
+        private var timeOffsetTextureIdentity: ObjectIdentifier?
+        private var maskTexture: MTLTexture?
+        private var maskTextureIdentity: ObjectIdentifier?
+        private var neutralFlowTexture: MTLTexture?
+        private var neutralPhaseTexture: MTLTexture?
+        private var fallbackNoiseTexture: MTLTexture?
+        private var shakeRenderer: SceneMetalShakeRenderer?
+        private var waterRenderer: SceneMetalWaterRenderer?
+        private var vhsRenderer: SceneMetalVHSRenderer?
+        private var irisRenderer: SceneMetalIrisRenderer?
+        private var effectStackRenderer: SceneMetalEffectStackRenderer?
+        private var pingPongTextureA: MTLTexture?
+        private var pingPongTextureB: MTLTexture?
+        private var whiteTexture: MTLTexture?
+        private var transparentTexture: MTLTexture?
+        private var imageTextureCache: [ObjectIdentifier: MTLTexture] = [:]
         private var baseMaskImage: NSImage?
         private var effects: [SceneEffectInstance] = []
         private var copyBackground = false
@@ -196,6 +1041,8 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             colorAdjustmentStrength: 0.35,
             textScale: 1,
             playbackSpeed: 1.0,
+            enableDirectMetalShake: true,
+            directMetalAnimationRate: 1.0,
             scriptRuntime: nil,
             effectTimingProfiler: nil,
             frameTimingProfiler: nil)
@@ -210,6 +1057,12 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             time: TimeInterval,
             settings: SceneRenderDebugSettings
         ) {
+            if let current = self.image,
+                ObjectIdentifier(current) != ObjectIdentifier(image)
+            {
+                sourceTexture = nil
+                sourceTextureIdentity = nil
+            }
             self.image = image
             self.baseMaskImage = baseMaskImage
             self.effects = effects
@@ -222,9 +1075,10 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
         func drawableSize(for view: MTKView) -> CGSize {
             let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-            return CGSize(
-                width: max(1, view.bounds.width * scale),
-                height: max(1, view.bounds.height * scale))
+            return clampedTextureSize(
+                CGSize(
+                    width: max(1, view.bounds.width * scale),
+                    height: max(1, view.bounds.height * scale)))
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -238,7 +1092,147 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 return
             }
 
-            let drawableSize = drawableSize(for: view)
+            let drawableSize = CGSize(
+                width: max(1, drawable.texture.width),
+                height: max(1, drawable.texture.height))
+
+            if settings.enableDirectMetalShake,
+                canUseNativeMetalEffectStack(),
+                ensureSourceTexture(for: image),
+                let sourceTexture,
+                let renderer = ensureEffectStackRenderer(),
+                encodeNativeMetalEffectStack(
+                    commandBuffer: commandBuffer,
+                    sourceTexture: sourceTexture,
+                    destinationTexture: drawable.texture,
+                    outputSize: drawableSize,
+                    renderer: renderer)
+            {
+                let encodeStart = DispatchTime.now().uptimeNanoseconds
+                commandBuffer.present(drawable)
+                commandBuffer.commit()
+                let encodeElapsed = DispatchTime.now().uptimeNanoseconds &- encodeStart
+                settings.frameTimingProfiler?.record(
+                    stage: "image.metal.effects",
+                    elapsedNanoseconds: encodeElapsed)
+                return
+            }
+
+            if settings.enableDirectMetalShake,
+                canUseDirectMetalShakePath(),
+                ensureSourceTexture(for: image),
+                let sourceTexture,
+                let parameters = makeShakeParameters(
+                    effects: effects,
+                    time: time,
+                    outputSize: drawableSize),
+                let flow = flowTexture ?? fallbackFlowTexture(),
+                let renderer = ensureShakeRenderer(),
+                renderer.encode(
+                    commandBuffer: commandBuffer,
+                    sourceTexture: sourceTexture,
+                    flowTexture: flow,
+                    timeOffsetTexture: timeOffsetTexture ?? sourceTexture,
+                    maskTexture: maskTexture ?? sourceTexture,
+                    destinationTexture: drawable.texture,
+                    parameters: parameters)
+            {
+                let encodeStart = DispatchTime.now().uptimeNanoseconds
+                commandBuffer.present(drawable)
+                commandBuffer.commit()
+                let encodeElapsed = DispatchTime.now().uptimeNanoseconds &- encodeStart
+                settings.frameTimingProfiler?.record(
+                    stage: "image.metal.shake",
+                    elapsedNanoseconds: encodeElapsed)
+                settings.effectTimingProfiler?.record(
+                    kind: .shake,
+                    elapsedNanoseconds: encodeElapsed)
+                return
+            }
+
+            if settings.enableDirectMetalShake,
+                canUseDirectMetalWaterPath(),
+                ensureSourceTexture(for: image),
+                let sourceTexture,
+                let parameters = makeWaterParameters(
+                    effects: effects,
+                    time: time,
+                    outputSize: drawableSize),
+                let flow = flowTexture ?? fallbackFlowTexture(),
+                let phase = timeOffsetTexture ?? fallbackPhaseTexture(),
+                let renderer = ensureWaterRenderer(),
+                renderer.encode(
+                    commandBuffer: commandBuffer,
+                    sourceTexture: sourceTexture,
+                    flowTexture: flow,
+                    phaseTexture: phase,
+                    destinationTexture: drawable.texture,
+                    parameters: parameters)
+            {
+                let encodeStart = DispatchTime.now().uptimeNanoseconds
+                commandBuffer.present(drawable)
+                commandBuffer.commit()
+                let encodeElapsed = DispatchTime.now().uptimeNanoseconds &- encodeStart
+                settings.frameTimingProfiler?.record(
+                    stage: "image.metal.water",
+                    elapsedNanoseconds: encodeElapsed)
+                settings.effectTimingProfiler?.record(
+                    kind: .water,
+                    elapsedNanoseconds: encodeElapsed)
+                return
+            }
+
+            if settings.enableDirectMetalShake,
+                canUseDirectMetalVHSPath(),
+                ensureSourceTexture(for: image),
+                let sourceTexture,
+                let parameters = makeVHSParameters(effects: effects, time: time, outputSize: drawableSize),
+                let renderer = ensureVHSRenderer(),
+                renderer.encode(
+                    commandBuffer: commandBuffer,
+                    sourceTexture: sourceTexture,
+                    destinationTexture: drawable.texture,
+                    parameters: parameters)
+            {
+                let encodeStart = DispatchTime.now().uptimeNanoseconds
+                commandBuffer.present(drawable)
+                commandBuffer.commit()
+                let encodeElapsed = DispatchTime.now().uptimeNanoseconds &- encodeStart
+                settings.frameTimingProfiler?.record(
+                    stage: "image.metal.vhs",
+                    elapsedNanoseconds: encodeElapsed)
+                settings.effectTimingProfiler?.record(
+                    kind: .vhs,
+                    elapsedNanoseconds: encodeElapsed)
+                return
+            }
+
+            if settings.enableDirectMetalShake,
+                canUseDirectMetalIrisPath(),
+                ensureSourceTexture(for: image),
+                let sourceTexture,
+                let parameters = makeIrisParameters(effects: effects, time: time, outputSize: drawableSize),
+                let renderer = ensureIrisRenderer(),
+                renderer.encode(
+                    commandBuffer: commandBuffer,
+                    sourceTexture: sourceTexture,
+                    maskTexture: maskTexture ?? sourceTexture,
+                    destinationTexture: drawable.texture,
+                    parameters: parameters)
+            {
+                let encodeStart = DispatchTime.now().uptimeNanoseconds
+                commandBuffer.present(drawable)
+                commandBuffer.commit()
+                let encodeElapsed = DispatchTime.now().uptimeNanoseconds &- encodeStart
+                settings.frameTimingProfiler?.record(
+                    stage: "image.metal.iris",
+                    elapsedNanoseconds: encodeElapsed)
+                settings.effectTimingProfiler?.record(
+                    kind: .iris,
+                    elapsedNanoseconds: encodeElapsed)
+                return
+            }
+
             let ciBuildStart = DispatchTime.now().uptimeNanoseconds
             let ciImage = SceneMaskedImageRenderer.renderCIImage(
                 image: image,
@@ -268,6 +1262,978 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 elapsedNanoseconds: ciRenderElapsed)
             commandBuffer.present(drawable)
             commandBuffer.commit()
+        }
+
+        private func canUseDirectMetalShakePath() -> Bool {
+            guard baseMaskImage == nil, copyBackground == false else { return false }
+            let activeEffects = effects.filter(\.visible)
+            guard !activeEffects.isEmpty else { return false }
+            return activeEffects.allSatisfy { effect in
+                effect.kind == .shake || effect.source.lowercased().contains("shake")
+            }
+        }
+
+        private func canUseDirectMetalWaterPath() -> Bool {
+            guard baseMaskImage == nil, copyBackground == false else { return false }
+            let activeEffects = effects.filter(\.visible)
+            guard !activeEffects.isEmpty else { return false }
+            return activeEffects.allSatisfy { effect in
+                effect.kind == .water || effect.kind == .waterFlow
+                    || effect.source.lowercased().contains("water")
+            }
+        }
+
+        private func canUseDirectMetalVHSPath() -> Bool {
+            guard baseMaskImage == nil, copyBackground == false else { return false }
+            let activeEffects = effects.filter(\.visible)
+            guard !activeEffects.isEmpty else { return false }
+            return activeEffects.allSatisfy { effect in
+                effect.kind == .vhs || effect.source.lowercased().contains("vhs")
+            }
+        }
+
+        private func canUseDirectMetalIrisPath() -> Bool {
+            guard baseMaskImage == nil, copyBackground == false else { return false }
+            let activeEffects = effects.filter(\.visible)
+            guard !activeEffects.isEmpty else { return false }
+            return activeEffects.allSatisfy { effect in
+                effect.kind == .iris || effect.source.lowercased().contains("iris")
+            }
+        }
+
+        private func canUseNativeMetalEffectStack() -> Bool {
+            guard copyBackground == false else { return false }
+            let activeEffects = effects.filter(\.visible)
+            guard !activeEffects.isEmpty || baseMaskImage != nil else { return false }
+            return activeEffects.allSatisfy { effect in
+                nativeMetalEffectType(for: effect) != nil
+            }
+        }
+
+        private func nativeMetalEffectType(for effect: SceneEffectInstance)
+            -> SceneMetalEffectStackRenderer.EffectType?
+        {
+            switch effect.kind {
+            case .shake:
+                return .shake
+            case .pulse:
+                return .pulse
+            case .water, .waterFlow:
+                return .water
+            case .foliage:
+                return .foliage
+            case .blur:
+                return .blur
+            case .tint:
+                return .tint
+            case .vhs:
+                return .vhs
+            case .filmGrain:
+                return .filmGrain
+            case .shine:
+                return .shine
+            case .godRays, .lightShafts:
+                return .godRays
+            case .iris:
+                return .iris
+            case .refraction:
+                return .refraction
+            case .blend:
+                return .blend
+            case .chromatic:
+                return .chromatic
+            case .contrast:
+                return .contrast
+            default:
+                return nil
+            }
+        }
+
+        private func ensureShakeRenderer() -> SceneMetalShakeRenderer? {
+            if let shakeRenderer {
+                return shakeRenderer
+            }
+            guard let device else { return nil }
+            let renderer = SceneMetalShakeRenderer(device: device)
+            shakeRenderer = renderer
+            return renderer
+        }
+
+        private func ensureWaterRenderer() -> SceneMetalWaterRenderer? {
+            if let waterRenderer {
+                return waterRenderer
+            }
+            guard let device else { return nil }
+            let renderer = SceneMetalWaterRenderer(device: device)
+            waterRenderer = renderer
+            return renderer
+        }
+
+        private func ensureVHSRenderer() -> SceneMetalVHSRenderer? {
+            if let vhsRenderer {
+                return vhsRenderer
+            }
+            guard let device else { return nil }
+            let renderer = SceneMetalVHSRenderer(device: device)
+            vhsRenderer = renderer
+            return renderer
+        }
+
+        private func ensureIrisRenderer() -> SceneMetalIrisRenderer? {
+            if let irisRenderer {
+                return irisRenderer
+            }
+            guard let device else { return nil }
+            let renderer = SceneMetalIrisRenderer(device: device)
+            irisRenderer = renderer
+            return renderer
+        }
+
+        private func ensureEffectStackRenderer() -> SceneMetalEffectStackRenderer? {
+            if let effectStackRenderer {
+                return effectStackRenderer
+            }
+            guard let device else { return nil }
+            let renderer = SceneMetalEffectStackRenderer(device: device)
+            effectStackRenderer = renderer
+            return renderer
+        }
+
+        private func encodeNativeMetalEffectStack(
+            commandBuffer: MTLCommandBuffer,
+            sourceTexture: MTLTexture,
+            destinationTexture: MTLTexture,
+            outputSize: CGSize,
+            renderer: SceneMetalEffectStackRenderer
+        ) -> Bool {
+            let activeEffects = effects.filter(\.visible)
+            let hasBaseMask = baseMaskImage != nil
+            let totalPassCount = activeEffects.count + (hasBaseMask ? 1 : 0)
+            guard totalPassCount > 0,
+                let pingPongA = temporaryTexture(matching: destinationTexture, outputSize: outputSize, slot: 0),
+                let pingPongB = temporaryTexture(matching: destinationTexture, outputSize: outputSize, slot: 1),
+                let white = fallbackWhiteTexture(),
+                let transparent = fallbackTransparentTexture()
+            else {
+                return false
+            }
+
+            var currentTexture = sourceTexture
+            var useFirstPingPong = true
+            for (index, effect) in activeEffects.enumerated() {
+                guard
+                    let parameters = nativeMetalParameters(
+                        for: effect, outputSize: outputSize, time: time),
+                    let resources = nativeMetalResources(
+                        for: effect, whiteTexture: white, transparentTexture: transparent)
+                else {
+                    return false
+                }
+
+                let destination =
+                    index == activeEffects.count - 1 && !hasBaseMask
+                    ? destinationTexture
+                    : (useFirstPingPong ? pingPongA : pingPongB)
+                guard renderer.encode(
+                    commandBuffer: commandBuffer,
+                    sourceTexture: currentTexture,
+                    auxTexture: resources.aux,
+                    auxTexture2: resources.aux2,
+                    maskTexture: resources.mask,
+                    destinationTexture: destination,
+                    parameters: parameters)
+                else {
+                    return false
+                }
+
+                currentTexture = destination
+                useFirstPingPong.toggle()
+            }
+
+            if let baseMaskImage {
+                let destination = destinationTexture
+                var parameters = SceneMetalEffectStackRenderer.Parameters(
+                    outputSize: SIMD2<Float>(
+                        Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
+                    time: Float(time),
+                    effectType: SceneMetalEffectStackRenderer.EffectType.baseMask.rawValue)
+                parameters.flags.x = 1
+                guard let mask = texture(from: baseMaskImage),
+                    renderer.encode(
+                        commandBuffer: commandBuffer,
+                        sourceTexture: currentTexture,
+                        auxTexture: transparent,
+                        auxTexture2: transparent,
+                        maskTexture: mask,
+                        destinationTexture: destination,
+                        parameters: parameters)
+                else {
+                    return false
+                }
+            }
+            return true
+        }
+
+        private func temporaryTexture(
+            matching destinationTexture: MTLTexture,
+            outputSize: CGSize,
+            slot: Int
+        ) -> MTLTexture? {
+            let size = clampedTextureSize(outputSize)
+            let width = max(1, Int(size.width.rounded()))
+            let height = max(1, Int(size.height.rounded()))
+            let existing = slot == 0 ? pingPongTextureA : pingPongTextureB
+            if let existing,
+                existing.width == width,
+                existing.height == height,
+                existing.pixelFormat == destinationTexture.pixelFormat
+            {
+                return existing
+            }
+            guard let device else { return nil }
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: destinationTexture.pixelFormat,
+                width: width,
+                height: height,
+                mipmapped: false)
+            descriptor.usage = [.shaderRead, .shaderWrite]
+            descriptor.storageMode = .private
+            guard let texture = device.makeTexture(descriptor: descriptor) else {
+                return nil
+            }
+            if slot == 0 {
+                pingPongTextureA = texture
+            } else {
+                pingPongTextureB = texture
+            }
+            return texture
+        }
+
+        private func clampedTextureSize(_ size: CGSize) -> CGSize {
+            let maxDimension = CGFloat(Self.maximumMetalTextureDimension)
+            let width = max(1, size.width)
+            let height = max(1, size.height)
+            let scale = min(1, maxDimension / max(width, height))
+            return CGSize(
+                width: floor(width * scale),
+                height: floor(height * scale))
+        }
+
+        private struct NativeMetalResources {
+            let aux: MTLTexture
+            let aux2: MTLTexture
+            let mask: MTLTexture
+        }
+
+        private func nativeMetalResources(
+            for effect: SceneEffectInstance,
+            whiteTexture: MTLTexture,
+            transparentTexture: MTLTexture
+        ) -> NativeMetalResources? {
+            let aux: MTLTexture?
+            let aux2: MTLTexture?
+            let mask: MTLTexture?
+
+            switch effect.kind {
+            case .shake:
+                aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFlowTexture()
+                aux2 = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackPhaseTexture()
+                mask = texture(from: effectTextureImage(effect, at: 3) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .water, .waterFlow:
+                aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFlowTexture()
+                aux2 = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackPhaseTexture()
+                mask = texture(from: effect.primaryMaskImage) ?? whiteTexture
+            case .foliage:
+                aux = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackFoliageNoiseTexture()
+                aux2 = fallbackPhaseTexture()
+                mask = texture(from: effectTextureImage(effect, at: 1) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .blur, .tint, .pulse, .godRays:
+                aux = transparentTexture
+                aux2 = fallbackPhaseTexture()
+                mask = texture(
+                    from: effectTextureImage(effect, at: 1) ?? effectTextureImage(effect, at: 2)
+                        ?? effect.primaryMaskImage) ?? whiteTexture
+            case .blend:
+                aux = texture(from: effectTextureImage(effect, at: 1)) ?? transparentTexture
+                aux2 = fallbackPhaseTexture()
+                mask = texture(from: effect.primaryMaskImage) ?? whiteTexture
+            case .refraction:
+                aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFlowTexture()
+                aux2 = fallbackPhaseTexture()
+                mask = texture(from: effect.primaryMaskImage) ?? whiteTexture
+            default:
+                aux = transparentTexture
+                aux2 = fallbackPhaseTexture()
+                mask = whiteTexture
+            }
+
+            guard let aux, let aux2, let mask else { return nil }
+            return NativeMetalResources(aux: aux, aux2: aux2, mask: mask)
+        }
+
+        private func nativeMetalParameters(
+            for effect: SceneEffectInstance,
+            outputSize: CGSize,
+            time: TimeInterval
+        ) -> SceneMetalEffectStackRenderer.Parameters? {
+            guard let effectType = nativeMetalEffectType(for: effect) else { return nil }
+            let metalTime = time * settings.directMetalAnimationRate
+            var parameters = SceneMetalEffectStackRenderer.Parameters(
+                outputSize: SIMD2<Float>(
+                    Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
+                time: Float(metalTime),
+                effectType: effectType.rawValue)
+
+            switch effectType {
+            case .shake:
+                let friction = effect.vector(["friction"], fallback: [1, 1], at: metalTime, settings: settings)
+                let bounds = effect.vector(["bounds"], fallback: [0, 1], at: metalTime, settings: settings)
+                parameters.p0 = SIMD4<Float>(
+                    Float(effect.double(["speed", "frequency", "rate"], fallback: 1, at: metalTime, settings: settings)),
+                    Float(effect.double(["amp", "amplitude", "strength", "shake"], fallback: 0.1, at: metalTime, settings: settings)),
+                    Float(max(0.01, friction.value(at: 0, fallback: 1))),
+                    Float(max(0.01, friction.value(at: 1, fallback: 1))))
+                parameters.p1 = SIMD4<Float>(
+                    Float(bounds.value(at: 0, fallback: 0)),
+                    Float(bounds.value(at: 1, fallback: 1)),
+                    Float(effect.double(["directionmode", "direction_mode", "direction"], fallback: 0, at: metalTime, settings: settings).rounded()),
+                    0)
+                parameters.flags = SIMD4<Float>(
+                    hasEffectTexture(effect, at: 2) ? 1 : 0,
+                    hasEffectTexture(effect, at: 3) || effect.primaryMaskImage != nil ? 1 : 0,
+                    0,
+                    0)
+            case .water:
+                parameters.p0 = SIMD4<Float>(
+                    Float(effect.double(["speed", "flowspeed"], fallback: 1, at: metalTime, settings: settings)),
+                    Float(clamp(effect.double(["strength", "amount", "amp", "flowamp"], fallback: 0.18, at: metalTime, settings: settings), 0.01, 2)),
+                    Float(clamp(effect.double(["phasescale", "scale"], fallback: 1, at: metalTime, settings: settings), 0.05, 8)),
+                    0)
+                parameters.flags = SIMD4<Float>(
+                    hasEffectTexture(effect, at: 2) ? 1 : 0,
+                    effect.primaryMaskImage == nil ? 0 : 1,
+                    0,
+                    0)
+            case .pulse:
+                let bounds = effect.vector(["bounds"], fallback: [0, 1], at: metalTime, settings: settings)
+                let low = normalizedRGB(effect.vector(["tintlow", "colorlow"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                let high = normalizedRGB(effect.vector(["tinthigh", "colorhigh"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                parameters.p0 = SIMD4<Float>(
+                    Float(effect.double(["speed", "frequency"], fallback: 3, at: metalTime, settings: settings)),
+                    Float(effect.double(["amount", "strength"], fallback: 1, at: metalTime, settings: settings)),
+                    Float(effect.double(["phase"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(max(0.01, effect.double(["power"], fallback: 1, at: metalTime, settings: settings))))
+                parameters.p1 = SIMD4<Float>(
+                    Float(effect.double(["noiseamount"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(effect.double(["noisespeed"], fallback: 0.5, at: metalTime, settings: settings)),
+                    Float(bounds.value(at: 0, fallback: 0)),
+                    Float(bounds.value(at: 1, fallback: 1)))
+                parameters.p2 = SIMD4<Float>(
+                    Float(low.x),
+                    Float(low.y),
+                    Float(low.z),
+                    hasEffectTexture(effect, at: 2) || effect.primaryMaskImage != nil ? 1 : 0)
+                parameters.flags = SIMD4<Float>(
+                    Float(high.x),
+                    Float(high.y),
+                    Float(high.z),
+                    effect.bool(["pulsealpha"], fallback: false) ? 1 : 0)
+            case .foliage:
+                parameters.p0 = SIMD4<Float>(
+                    Float(effect.double(["strength", "amount"], fallback: 0.4, at: metalTime, settings: settings)),
+                    Float(effect.double(["ratio"], fallback: 0.3, at: metalTime, settings: settings)),
+                    Float(effect.double(["speeduv", "speed"], fallback: 5, at: metalTime, settings: settings)),
+                    Float(effect.double(["phase"], fallback: 0.5, at: metalTime, settings: settings)))
+                parameters.p1 = SIMD4<Float>(
+                    Float(effect.double(["scrolldirection", "direction"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(max(0.005, abs(effect.double(["scale", "noisescale"], fallback: 0.05, at: metalTime, settings: settings)))),
+                    Float(max(0.01, effect.double(["power"], fallback: 1, at: metalTime, settings: settings))),
+                    0)
+                parameters.flags = SIMD4<Float>(
+                    hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0,
+                    1,
+                    0,
+                    0)
+            case .blur:
+                parameters.p0 = SIMD4<Float>(
+                    Float(max(0.25, effect.double(["radius", "sigma", "blur", "strength", "amount"], fallback: 6, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["opacity", "alpha", "multiply"], fallback: 1, at: metalTime, settings: settings), 0, 1)),
+                    0,
+                    0)
+                parameters.flags.x = hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0
+            case .tint:
+                let color = normalizedRGB(
+                    effect.vector(
+                        ["color", "tint", "tinthigh", "tintcolor", "g_tintcolor"],
+                        fallback: [1, 0, 0],
+                        at: metalTime,
+                        settings: settings))
+                let blendMode = effect.hasValue(["blendmode"])
+                    ? effect.double(["blendmode"], fallback: 30, at: metalTime, settings: settings)
+                    : shaderBlendMode(for: effect, fallback: 30)
+                parameters.p0 = SIMD4<Float>(
+                    Float(color.x),
+                    Float(color.y),
+                    Float(color.z),
+                    Float(clamp(
+                        effect.double(
+                            ["opacity", "amount", "strength", "alpha", "blendalpha"],
+                            fallback: 1,
+                            at: metalTime,
+                            settings: settings),
+                        0,
+                        1)))
+                parameters.p1.x = Float(blendMode.rounded())
+                parameters.flags = SIMD4<Float>(
+                    hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0,
+                    effect.bool(["invertmask", "maskinvert", "inversemask"], fallback: false) ? 1 : 0,
+                    0,
+                    0)
+            case .vhs:
+                parameters.p0 = SIMD4<Float>(
+                    Float(clamp(effect.double(["noisealpha", "noise", "grain"], fallback: 0.08, at: metalTime, settings: settings), 0, 0.3)),
+                    Float(clamp(effect.double(["saturation"], fallback: 0.85, at: metalTime, settings: settings), 0, 2.5)),
+                    Float(clamp(effect.double(["contrast"], fallback: 1.08, at: metalTime, settings: settings), 0.2, 3)),
+                    0)
+            case .filmGrain:
+                parameters.p0 = SIMD4<Float>(
+                    Float(clamp(effect.double(["amount", "strength", "intensity", "noisealpha", "grain"], fallback: 0.12, at: metalTime, settings: settings) * settings.overlayStrength, 0, 0.6)),
+                    Float(max(0.25, effect.double(["scale", "size"], fallback: 1, at: metalTime, settings: settings))),
+                    0,
+                    0)
+            case .shine:
+                parameters.p0 = SIMD4<Float>(
+                    Float(max(1, effect.double(["radius", "size", "blurradius"], fallback: 8, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["strength", "intensity", "amount"], fallback: 0.4, at: metalTime, settings: settings) * settings.overlayStrength, 0, 2)),
+                    0,
+                    0)
+            case .iris:
+                let offset = irisOffset(effect: effect, time: metalTime, outputSize: outputSize)
+                parameters.p0 = SIMD4<Float>(offset.x, offset.y, 0, 0)
+                parameters.flags.x = hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0
+            case .refraction:
+                let scale = effect.vector(["scale"], fallback: [1, 1], at: metalTime, settings: settings)
+                let strength = effect.double(["strength"], fallback: 0.08, at: metalTime, settings: settings)
+                let signed = strength >= 0 ? 1.0 : -1.0
+                let magnitude = pow(abs(strength), 2) * 0.9 * signed
+                parameters.p0 = SIMD4<Float>(
+                    Float(magnitude),
+                    Float(magnitude),
+                    Float(max(0.01, scale.value(at: 0, fallback: 1))),
+                    Float(max(0.01, scale.value(at: 1, fallback: scale.value(at: 0, fallback: 1)))))
+                parameters.flags.x = effect.primaryMaskImage == nil ? 0 : 1
+            case .blend:
+                let alpha = clamp(
+                    effect.double(["alphamultiply", "alpha", "opacity"], fallback: 1, at: metalTime, settings: settings)
+                    * effect.double(["multiply"], fallback: 1, at: metalTime, settings: settings),
+                    0,
+                    1)
+                parameters.p0 = SIMD4<Float>(
+                    Float(alpha),
+                    Float(effect.double(["blendmode"], fallback: 0, at: metalTime, settings: settings).rounded()),
+                    0,
+                    0)
+                parameters.flags.x = effect.primaryMaskImage == nil ? 0 : 1
+            case .chromatic:
+                let direction = effect.vector(["direction", "offset"], fallback: [1, 0], at: metalTime, settings: settings)
+                let amount = max(0, effect.double(["amount", "strength", "scale"], fallback: 2, at: metalTime, settings: settings))
+                parameters.p0 = SIMD4<Float>(
+                    Float(direction.value(at: 0, fallback: 1) * amount),
+                    Float(direction.value(at: 1, fallback: 0) * amount),
+                    0,
+                    0)
+            case .contrast:
+                parameters.p0 = SIMD4<Float>(
+                    Float(max(0, effect.double(["amount", "strength", "contrast"], fallback: 1, at: metalTime, settings: settings))),
+                    Float(max(1, effect.double(["radius", "blur", "scale"], fallback: min(outputSize.width, outputSize.height) * 0.08, at: metalTime, settings: settings))),
+                    0,
+                    0)
+            case .godRays:
+                let center = effect.vector(["center", "position", "sourceposition"], fallback: [0.5, 0.5], at: metalTime, settings: settings)
+                parameters.p0 = SIMD4<Float>(
+                    Float(clamp(center.value(at: 0, fallback: 0.5), 0, 1)),
+                    Float(clamp(center.value(at: 1, fallback: 0.5), 0, 1)),
+                    Float(clamp(effect.double(["decay"], fallback: 0.92, at: metalTime, settings: settings), 0.5, 0.99)),
+                    Float(clamp(effect.double(["strength", "intensity", "exposure"], fallback: 0.45, at: metalTime, settings: settings) * settings.overlayStrength, 0, 2)))
+                parameters.p1 = SIMD4<Float>(
+                    Float(clamp(effect.double(["raylength", "length"], fallback: settings.rayBlur, at: metalTime, settings: settings), 0.05, 2)),
+                    Float(clamp(effect.double(["raythreshold", "threshold"], fallback: 0.45, at: metalTime, settings: settings), 0, 1)),
+                    0,
+                    0)
+                parameters.flags.x = effect.primaryMaskImage == nil ? 0 : 1
+            case .baseMask:
+                break
+            }
+            return parameters
+        }
+
+        private func irisOffset(
+            effect: SceneEffectInstance,
+            time: TimeInterval,
+            outputSize: CGSize
+        ) -> SIMD2<Float> {
+            let speed = effect.double(["speed"], fallback: 1, at: time, settings: settings)
+            let rough = max(0.01, effect.double(["rough"], fallback: 0.2, at: time, settings: settings))
+            let noiseAmount = effect.double(["noiseamount"], fallback: 0.5, at: time, settings: settings)
+            let phase = effect.double(["phase"], fallback: 0, at: time, settings: settings)
+            let scalePt = effect.vector(["scale"], fallback: [1, 1], at: time, settings: settings)
+            let t = time * speed + phase
+            let lowDt = floor(t)
+            let fracT = t - lowDt
+            let m2x = sin(1.9 * lowDt)
+            let m2y = sin(1.9 * (lowDt + 1))
+            let moveStartX = m2x + sin(2.5 * lowDt + 1)
+            let moveStartY = m2x + sin(2.5 * lowDt + 2)
+            let moveEndX = m2y + sin(2.5 * (lowDt + 1) + 1)
+            let moveEndY = m2y + sin(2.5 * (lowDt + 1) + 2)
+            let cosVal = cos(fracT * .pi) * -0.5 + 0.5
+            let lo = max(0, 1 - rough)
+            let blend = max(0, min(1, (cosVal - lo) / max(1e-6, 1 - lo)))
+            let smooth = blend * blend * (3 - 2 * blend)
+            var x = moveStartX + (moveEndX - moveStartX) * smooth
+            var y = moveStartY + (moveEndY - moveStartY) * smooth
+            x += sin(t) * noiseAmount
+            y += cos(t) * noiseAmount
+            let scaleX = scalePt.value(at: 0, fallback: 1)
+            let scaleY = scalePt.value(at: 1, fallback: scaleX)
+            return SIMD2<Float>(
+                Float(x * scaleX * 0.001 * outputSize.width),
+                Float(y * scaleY * 0.001 * outputSize.height))
+        }
+
+        private func normalizedRGB(_ values: [Double]) -> SIMD3<Double> {
+            let divisor: Double = values.prefix(3).contains { $0 > 1 } ? 255 : 1
+            return SIMD3<Double>(
+                clamp(values.value(at: 0, fallback: 1) / divisor, 0, 1),
+                clamp(values.value(at: 1, fallback: 1) / divisor, 0, 1),
+                clamp(values.value(at: 2, fallback: 1) / divisor, 0, 1))
+        }
+
+        private func effectTextureImage(_ effect: SceneEffectInstance, at index: Int) -> NSImage? {
+            for runtimePass in effect.shaderPasses.sorted(by: { $0.index < $1.index }) {
+                if case .image(let image) = runtimePass.textureContentsByIndex[index] {
+                    return image
+                }
+            }
+            return effect.textureImage(at: index)
+        }
+
+        private func shaderBlendMode(for effect: SceneEffectInstance, fallback: Double) -> Double {
+            for runtimePass in effect.shaderPasses.sorted(by: { $0.index < $1.index }) {
+                if let combo = runtimePass.combos["blendmode"],
+                    let value = combo.doubleValue
+                {
+                    return value
+                }
+                if let constant = runtimePass.constants["blendmode"],
+                    let value = constant.doubleValue
+                {
+                    return value
+                }
+            }
+            return fallback
+        }
+
+        private func hasEffectTexture(_ effect: SceneEffectInstance, at index: Int) -> Bool {
+            effectTextureImage(effect, at: index) != nil
+        }
+
+        @discardableResult
+        private func ensureSourceTexture(for image: NSImage) -> Bool {
+            let identity = ObjectIdentifier(image)
+            if sourceTexture != nil, sourceTextureIdentity == identity {
+                return true
+            }
+            sourceTextureIdentity = identity
+            sourceTexture = makeTexture(from: image)
+            flowTexture = nil
+            flowTextureIdentity = nil
+            timeOffsetTexture = nil
+            timeOffsetTextureIdentity = nil
+            maskTexture = nil
+            maskTextureIdentity = nil
+            return sourceTexture != nil
+        }
+
+        private func makeShakeParameters(
+            effects: [SceneEffectInstance],
+            time: TimeInterval,
+            outputSize: CGSize
+        ) -> SceneMetalShakeRenderer.Parameters? {
+            let metalTime = time * settings.directMetalAnimationRate
+            let shakeEffects = effects.filter { effect in
+                effect.visible && (effect.kind == .shake || effect.source.lowercased().contains("shake"))
+            }
+            guard !shakeEffects.isEmpty else { return nil }
+
+            let primaryEffect = shakeEffects[0]
+            let speed = primaryEffect.double(
+                ["speed", "frequency", "rate"],
+                fallback: 1,
+                at: metalTime,
+                settings: settings)
+            let amp = primaryEffect.double(
+                ["amp", "amplitude", "strength", "shake"],
+                fallback: 0.1,
+                at: metalTime,
+                settings: settings)
+            let friction = primaryEffect.vector(
+                ["friction"],
+                fallback: [1, 1],
+                at: metalTime,
+                settings: settings)
+            let bounds = primaryEffect.vector(
+                ["bounds"],
+                fallback: [0, 1],
+                at: metalTime,
+                settings: settings)
+            let directionMode = primaryEffect.double(
+                ["directionmode", "direction_mode", "direction"],
+                fallback: 0,
+                at: metalTime,
+                settings: settings)
+
+            updateFlowTexture(primaryEffect.textureImage(at: 1))
+            updateTimeOffsetTexture(primaryEffect.textureImage(at: 2))
+            updateMaskTexture(primaryEffect.textureImage(at: 3) ?? primaryEffect.primaryMaskImage)
+
+            return SceneMetalShakeRenderer.Parameters(
+                outputSize: SIMD2<Float>(Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
+                time: Float(metalTime),
+                speed: Float(speed),
+                amp: Float(amp),
+                friction: SIMD2<Float>(
+                    Float(max(0.01, friction.value(at: 0, fallback: 1))),
+                    Float(max(0.01, friction.value(at: 1, fallback: 1)))),
+                bounds: SIMD2<Float>(
+                    Float(bounds.value(at: 0, fallback: 0)),
+                    Float(bounds.value(at: 1, fallback: 1))),
+                directionMode: Float(directionMode.rounded()),
+                useTimeOffset: timeOffsetTexture == nil ? 0 : 1,
+                useMask: maskTexture == nil ? 0 : 1)
+        }
+
+        private func makeWaterParameters(
+            effects: [SceneEffectInstance],
+            time: TimeInterval,
+            outputSize: CGSize
+        ) -> SceneMetalWaterRenderer.Parameters? {
+            let metalTime = time * settings.directMetalAnimationRate
+            let waterEffects = effects.filter { effect in
+                effect.visible && (effect.kind == .water || effect.kind == .waterFlow
+                    || effect.source.lowercased().contains("water"))
+            }
+            guard let primaryEffect = waterEffects.first else { return nil }
+
+            let speed = primaryEffect.double(
+                ["speed", "flowspeed"],
+                fallback: 1,
+                at: metalTime,
+                settings: settings)
+            let strength = primaryEffect.double(
+                ["strength", "amount", "amp", "flowamp"],
+                fallback: 0.18,
+                at: metalTime,
+                settings: settings)
+            let phaseScale = primaryEffect.double(
+                ["phasescale", "scale"],
+                fallback: 1,
+                at: metalTime,
+                settings: settings)
+
+            updateFlowTexture(primaryEffect.textureImage(at: 1))
+            updateTimeOffsetTexture(primaryEffect.textureImage(at: 2))
+
+            return SceneMetalWaterRenderer.Parameters(
+                outputSize: SIMD2<Float>(Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
+                time: Float(metalTime),
+                speed: Float(speed),
+                strength: Float(clamp(strength, 0.01, 2.0)),
+                phaseScale: Float(clamp(phaseScale, 0.05, 8.0)),
+                usePhase: timeOffsetTexture == nil ? 0 : 1)
+        }
+
+        private func makeVHSParameters(
+            effects: [SceneEffectInstance],
+            time: TimeInterval,
+            outputSize: CGSize
+        ) -> SceneMetalVHSRenderer.Parameters? {
+            let metalTime = time * settings.directMetalAnimationRate
+            let vhsEffects = effects.filter { effect in
+                effect.visible && (effect.kind == .vhs || effect.source.lowercased().contains("vhs"))
+            }
+            guard let primary = vhsEffects.first else { return nil }
+
+            let noiseAlpha = primary.double(["noisealpha", "noise", "grain"], fallback: 0.08, at: metalTime, settings: settings)
+            let saturation = primary.double(["saturation"], fallback: 0.85, at: metalTime, settings: settings)
+            let contrast = primary.double(["contrast"], fallback: 1.08, at: metalTime, settings: settings)
+
+            return SceneMetalVHSRenderer.Parameters(
+                outputSize: SIMD2<Float>(Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
+                time: Float(metalTime),
+                noiseAlpha: Float(clamp(noiseAlpha, 0, 0.3)),
+                saturation: Float(clamp(saturation, 0, 2.5)),
+                contrast: Float(clamp(contrast, 0.2, 3.0)))
+        }
+
+        private func makeIrisParameters(
+            effects: [SceneEffectInstance],
+            time: TimeInterval,
+            outputSize: CGSize
+        ) -> SceneMetalIrisRenderer.Parameters? {
+            let metalTime = time * settings.directMetalAnimationRate
+            let irisEffects = effects.filter { effect in
+                effect.visible && (effect.kind == .iris || effect.source.lowercased().contains("iris"))
+            }
+            guard let primary = irisEffects.first else { return nil }
+
+            let speed = primary.double(["speed"], fallback: 1.0, at: metalTime, settings: settings)
+            let rough = max(0.01, primary.double(["rough"], fallback: 0.2, at: metalTime, settings: settings))
+            let noiseAmount = primary.double(["noiseamount"], fallback: 0.5, at: metalTime, settings: settings)
+            let phase = primary.double(["phase"], fallback: 0.0, at: metalTime, settings: settings)
+            let scalePt = primary.vector(["scale"], fallback: [1, 1], at: metalTime, settings: settings)
+            let scaleX = scalePt.value(at: 0, fallback: 1.0)
+            let scaleY = scalePt.value(at: 1, fallback: scaleX)
+
+            let t = metalTime * speed + phase
+            let lowDt = floor(t)
+            let fracT = t - lowDt
+
+            let m2x = sin(1.9 * lowDt)
+            let m2y = sin(1.9 * (lowDt + 1))
+            let m4_0 = sin(2.5 * lowDt + 1)
+            let m4_1 = sin(2.5 * lowDt + 2)
+            let m4_2 = sin(2.5 * (lowDt + 1) + 1)
+            let m4_3 = sin(2.5 * (lowDt + 1) + 2)
+
+            let moveStartX = m2x + m4_0
+            let moveStartY = m2x + m4_1
+            let moveEndX = m2y + m4_2
+            let moveEndY = m2y + m4_3
+
+            let cosVal = cos(fracT * .pi) * -0.5 + 0.5
+            let lo = max(0, 1.0 - rough)
+            let blend = max(0, min(1, (cosVal - lo) / max(1e-6, 1.0 - lo)))
+            let blend3 = blend * blend * (3 - 2 * blend)
+
+            var daX = moveStartX + (moveEndX - moveStartX) * blend3
+            var daY = moveStartY + (moveEndY - moveStartY) * blend3
+            daX += sin(t) * noiseAmount
+            daY += cos(t) * noiseAmount
+
+            let offsetX = Float(daX * scaleX * 0.001 * outputSize.width)
+            let offsetY = Float(daY * scaleY * 0.001 * outputSize.height)
+
+            updateMaskTexture(primary.textureImage(at: 1) ?? primary.primaryMaskImage)
+
+            return SceneMetalIrisRenderer.Parameters(
+                outputSize: SIMD2<Float>(Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
+                offsetPixels: SIMD2<Float>(offsetX, offsetY),
+                useMask: maskTexture == nil ? 0 : 1)
+        }
+
+        private func updateFlowTexture(_ image: NSImage?) {
+            guard let image else {
+                flowTexture = nil
+                flowTextureIdentity = nil
+                return
+            }
+            let identity = ObjectIdentifier(image)
+            if flowTexture != nil, flowTextureIdentity == identity {
+                return
+            }
+            flowTextureIdentity = identity
+            flowTexture = makeTexture(from: image)
+        }
+
+        private func updateTimeOffsetTexture(_ image: NSImage?) {
+            guard let image else {
+                timeOffsetTexture = nil
+                timeOffsetTextureIdentity = nil
+                return
+            }
+            let identity = ObjectIdentifier(image)
+            if timeOffsetTexture != nil, timeOffsetTextureIdentity == identity {
+                return
+            }
+            timeOffsetTextureIdentity = identity
+            timeOffsetTexture = makeTexture(from: image)
+        }
+
+        private func updateMaskTexture(_ image: NSImage?) {
+            guard let image else {
+                maskTexture = nil
+                maskTextureIdentity = nil
+                return
+            }
+            let identity = ObjectIdentifier(image)
+            if maskTexture != nil, maskTextureIdentity == identity {
+                return
+            }
+            maskTextureIdentity = identity
+            maskTexture = makeTexture(from: image)
+        }
+
+        private func fallbackFlowTexture() -> MTLTexture? {
+            if let neutralFlowTexture {
+                return neutralFlowTexture
+            }
+            let texture = makeSolidTexture(red: 127, green: 127, blue: 0, alpha: 255)
+            neutralFlowTexture = texture
+            return texture
+        }
+
+        private func fallbackPhaseTexture() -> MTLTexture? {
+            if let neutralPhaseTexture {
+                return neutralPhaseTexture
+            }
+            let texture = makeSolidTexture(red: 0, green: 0, blue: 0, alpha: 255)
+            neutralPhaseTexture = texture
+            return texture
+        }
+
+        private func fallbackWhiteTexture() -> MTLTexture? {
+            if let whiteTexture {
+                return whiteTexture
+            }
+            let texture = makeSolidTexture(red: 255, green: 255, blue: 255, alpha: 255)
+            whiteTexture = texture
+            return texture
+        }
+
+        private func fallbackTransparentTexture() -> MTLTexture? {
+            if let transparentTexture {
+                return transparentTexture
+            }
+            let texture = makeSolidTexture(red: 0, green: 0, blue: 0, alpha: 0)
+            transparentTexture = texture
+            return texture
+        }
+
+        private func fallbackFoliageNoiseTexture() -> MTLTexture? {
+            if let fallbackNoiseTexture {
+                return fallbackNoiseTexture
+            }
+            guard let device else { return nil }
+            let size = 64
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm,
+                width: size,
+                height: size,
+                mipmapped: false)
+            descriptor.usage = [.shaderRead]
+            descriptor.storageMode = .managed
+            guard let texture = device.makeTexture(descriptor: descriptor) else {
+                return nil
+            }
+
+            var pixels = [UInt8](repeating: 255, count: size * size * 4)
+            for y in 0..<size {
+                for x in 0..<size {
+                    let fx = Float(x) / Float(size)
+                    let fy = Float(y) / Float(size)
+                    let r = sin((fx * 17.0 + fy * 7.0) * .pi * 2.0) * 0.5 + 0.5
+                    let g = sin((fx * 5.0 - fy * 19.0) * .pi * 2.0 + 1.7) * 0.5 + 0.5
+                    let b = sin((fx * 13.0 + fy * 11.0) * .pi * 2.0 + 3.1) * 0.5 + 0.5
+                    let index = (y * size + x) * 4
+                    pixels[index] = UInt8(clamp(Double(r) * 255, 0, 255))
+                    pixels[index + 1] = UInt8(clamp(Double(g) * 255, 0, 255))
+                    pixels[index + 2] = UInt8(clamp(Double(b) * 255, 0, 255))
+                }
+            }
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, size, size),
+                mipmapLevel: 0,
+                withBytes: pixels,
+                bytesPerRow: size * 4)
+            fallbackNoiseTexture = texture
+            return texture
+        }
+
+        private func texture(from image: NSImage?) -> MTLTexture? {
+            guard let image else { return nil }
+            let identity = ObjectIdentifier(image)
+            if let cached = imageTextureCache[identity] {
+                return cached
+            }
+            guard let texture = makeTexture(from: image) else {
+                return nil
+            }
+            imageTextureCache[identity] = texture
+            return texture
+        }
+
+        private func makeSolidTexture(red: UInt8, green: UInt8, blue: UInt8, alpha: UInt8)
+            -> MTLTexture?
+        {
+            guard let device else { return nil }
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm,
+                width: 1,
+                height: 1,
+                mipmapped: false)
+            descriptor.usage = [.shaderRead]
+            descriptor.storageMode = .managed
+            guard let texture = device.makeTexture(descriptor: descriptor) else {
+                return nil
+            }
+            var pixel = [red, green, blue, alpha]
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, 1, 1),
+                mipmapLevel: 0,
+                withBytes: &pixel,
+                bytesPerRow: 4)
+            return texture
+        }
+
+        private func makeTexture(from image: NSImage) -> MTLTexture? {
+            guard let textureLoader,
+                var cgImage = image.cgImage(
+                    forProposedRect: nil,
+                    context: nil,
+                    hints: nil)
+            else {
+                return nil
+            }
+            let maxDimension = Self.maximumMetalTextureDimension
+            if cgImage.width > maxDimension || cgImage.height > maxDimension,
+                let resized = resizedCGImage(cgImage, maxDimension: maxDimension)
+            {
+                cgImage = resized
+            }
+            let options: [MTKTextureLoader.Option: Any] = [
+                .SRGB: false,
+                .generateMipmaps: false,
+                .textureStorageMode: NSNumber(value: MTLStorageMode.private.rawValue),
+            ]
+            return try? textureLoader.newTexture(cgImage: cgImage, options: options)
+        }
+
+        private func resizedCGImage(_ image: CGImage, maxDimension: Int) -> CGImage? {
+            let width = CGFloat(image.width)
+            let height = CGFloat(image.height)
+            let scale = min(
+                1,
+                CGFloat(maxDimension) / max(1, max(width, height)))
+            let targetWidth = max(1, Int(floor(width * scale)))
+            let targetHeight = max(1, Int(floor(height * scale)))
+            guard let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+                let context = CGContext(
+                    data: nil,
+                    width: targetWidth,
+                    height: targetHeight,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else {
+                return nil
+            }
+            context.interpolationQuality = .high
+            context.draw(
+                image,
+                in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+            return context.makeImage()
         }
     }
 }
@@ -344,6 +2310,14 @@ enum SceneMaskedImageRenderer {
                 continue
             }
             switch effect.kind {
+            case .shake:
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyShake(to: current, effect: effect, time: time, settings: settings)
+                }
+            case .pulse:
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyPulse(to: current, effect: effect, time: time, settings: settings)
+                }
             case .blend:
                 current = timedEffect(effect: effect, settings: settings) {
                     applyBlend(to: current, effect: effect, time: time, settings: settings)
@@ -361,6 +2335,26 @@ enum SceneMaskedImageRenderer {
                 current = timedEffect(effect: effect, settings: settings) {
                     applyFoliage(to: current, effect: effect, time: time, settings: settings)
                 }
+            case .blur:
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyBlur(to: current, effect: effect, time: time, settings: settings)
+                }
+            case .tint:
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyTint(to: current, effect: effect, time: time, settings: settings)
+                }
+            case .vhs:
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyVHS(to: current, effect: effect, time: time, settings: settings)
+                }
+            case .filmGrain:
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyFilmGrain(to: current, effect: effect, time: time, settings: settings)
+                }
+            case .shine:
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyShine(to: current, effect: effect, time: time, settings: settings)
+                }
             case .iris:
                 current = timedEffect(effect: effect, settings: settings) {
                     applyIris(to: current, effect: effect, time: time, settings: settings)
@@ -377,6 +2371,15 @@ enum SceneMaskedImageRenderer {
             case .godRays, .lightShafts:
                 current = timedEffect(effect: effect, settings: settings) {
                     applyGodRays(to: current, effect: effect, time: time, settings: settings)
+                }
+            case .chromatic:
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyChromaticAberration(
+                        to: current, effect: effect, time: time, settings: settings)
+                }
+            case .contrast:
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyLocalContrast(to: current, effect: effect, time: time, settings: settings)
                 }
             default:
                 continue
@@ -2206,40 +4209,50 @@ enum SceneMaskedImageRenderer {
         let extent = image.extent
         let colorVec = runtimeVector(
             effect: effect, runtimePass: runtimePass,
-            materialKeys: ["color", "tint", "tinthigh"],
-            uniformKeys: ["u_color", "g_color", "g_Tint"],
-            fallback: [1, 1, 1], time: time, settings: settings)
+            materialKeys: ["color", "tint", "tinthigh", "tintcolor"],
+            uniformKeys: ["u_color", "g_color", "g_Tint", "g_TintColor"],
+            fallback: [1, 0, 0], time: time, settings: settings)
         let opacity = clamp(
             runtimeDouble(
                 effect: effect, runtimePass: runtimePass,
-                materialKeys: ["opacity", "amount", "strength"],
-                uniformKeys: ["u_opacity", "g_opacity"],
+                materialKeys: ["opacity", "amount", "strength", "alpha", "blendalpha"],
+                uniformKeys: ["u_opacity", "g_opacity", "g_BlendAlpha"],
                 fallback: 1.0, time: time, settings: settings), 0, 1)
 
-        let r = colorVec.value(at: 0, fallback: 1)
-        let g = colorVec.value(at: 1, fallback: 1)
-        let b = colorVec.value(at: 2, fallback: 1)
+        let divisor: Double = colorVec.prefix(3).contains { $0 > 1 } ? 255 : 1
+        let r = clamp(colorVec.value(at: 0, fallback: 1) / divisor, 0, 1)
+        let g = clamp(colorVec.value(at: 1, fallback: 0) / divisor, 0, 1)
+        let b = clamp(colorVec.value(at: 2, fallback: 0) / divisor, 0, 1)
+        let maskSlot = samplerSlot(
+            in: runtimePass, preferredNames: ["g_texture1", "opacitymask", "mask"], fallback: 1)
+        let useMask = runtimeComboEnabled(
+            runtimePass: runtimePass,
+            name: "mask",
+            fallback: runtimePass.textureContentsByIndex[maskSlot] != nil || effect.textureImage(at: maskSlot) != nil)
+        let mask =
+            (useMask
+                ? runtimeTextureImage(
+                    at: maskSlot,
+                    effect: effect,
+                    runtimePass: runtimePass,
+                    extent: extent,
+                    sourceImage: image) : nil)
+            ?? CIImage(color: .white).cropped(to: extent)
+        let blendMode = runtimeBlendMode(
+            effect: effect,
+            runtimePass: runtimePass,
+            time: time,
+            settings: settings)
 
-        if abs(r - 1) < 0.005 && abs(g - 1) < 0.005 && abs(b - 1) < 0.005 { return image }
-
-        let tinted =
-            filterOutput(
-                named: "CIColorMatrix",
-                parameters: [
-                    kCIInputImageKey: image,
-                    "inputRVector": CIVector(x: r, y: 0, z: 0, w: 0),
-                    "inputGVector": CIVector(x: 0, y: g, z: 0, w: 0),
-                    "inputBVector": CIVector(x: 0, y: 0, z: b, w: 0),
-                    "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
-                    "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-                ])?.cropped(to: extent) ?? image
-
-        guard opacity < 0.999 else { return tinted }
-
-        let mask = CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: opacity)).cropped(
-            to: extent)
-        return blendWithMask(input: tinted, background: image, mask: mask)?.cropped(to: extent)
-            ?? tinted
+        return tintApplyKernel.apply(
+            extent: extent,
+            arguments: [
+                image,
+                mask,
+                CIVector(x: r, y: g, z: b),
+                Float(opacity),
+                Float(blendMode),
+            ])?.cropped(to: extent) ?? image
     }
 
     // MARK: - Fluid Simulation
@@ -2817,6 +4830,9 @@ enum SceneMaskedImageRenderer {
         }
 
         for slot in candidates {
+            if case .image(let image) = runtimePass.textureContentsByIndex[slot] {
+                return (slot: slot, image: image)
+            }
             if let image = effect.textureImage(at: slot) {
                 return (slot: slot, image: image)
             }
@@ -2898,6 +4914,10 @@ enum SceneMaskedImageRenderer {
         time: TimeInterval,
         settings: SceneRenderDebugSettings
     ) -> Double {
+        let normalizedKeys = uniformKeys.map { normalizedUniformLookupName($0) }
+        if normalizedKeys.contains(where: { $0.contains("pointerscale") }) {
+            return max(0, settings.cursorParallaxStrength)
+        }
         if let value = runtimeConstantValue(runtimePass: runtimePass, keys: materialKeys) {
             return value.sampledDouble(at: time, settings: settings) ?? value.doubleValue
                 ?? fallback
@@ -2908,12 +4928,6 @@ enum SceneMaskedImageRenderer {
         if let value = runtimeUniformValue(runtimePass: runtimePass, keys: uniformKeys) {
             return value.sampledDouble(at: time, settings: settings) ?? value.doubleValue
                 ?? fallback
-        }
-        let hasPointerScaleUniform = uniformKeys.contains { key in
-            normalizedUniformLookupName(key).contains("pointerscale")
-        }
-        if hasPointerScaleUniform {
-            return max(0, settings.cursorParallaxStrength)
         }
         return fallback
     }
@@ -2927,6 +4941,27 @@ enum SceneMaskedImageRenderer {
         time: TimeInterval,
         settings: SceneRenderDebugSettings
     ) -> [Double] {
+        let normalizedKeys = uniformKeys.map { normalizedUniformLookupName($0) }
+        if normalizedKeys.contains(where: { $0.contains("pointerstate") }) {
+            return SceneMouseTracker.shared.pointerState(
+                referenceFrame: activePointerReferenceFrame())
+        }
+        if normalizedKeys.contains(where: { $0.contains("pointerpositionlast") }) {
+            let pointer = SceneMouseTracker.shared.normalizedPointerPositionLast(
+                referenceFrame: activePointerReferenceFrame())
+            let scale = max(0, settings.cursorParallaxStrength)
+            return [Double(pointer.x * scale), Double(pointer.y * scale)]
+        }
+        if normalizedKeys.contains(where: { normalized in
+            normalized.contains("pointerposition")
+                || normalized.contains("parallaxposition")
+                || normalized.contains("usernewposition")
+        }) {
+            let pointer = SceneMouseTracker.shared.normalizedPointerPosition(
+                referenceFrame: activePointerReferenceFrame())
+            let scale = max(0, settings.cursorParallaxStrength)
+            return [Double(pointer.x * scale), Double(pointer.y * scale)]
+        }
         if let value = runtimeConstantValue(runtimePass: runtimePass, keys: materialKeys) {
             return value.sampledVector(at: time, settings: settings) ?? value.vectorValue
                 ?? fallback
@@ -2937,17 +4972,6 @@ enum SceneMaskedImageRenderer {
         if let value = runtimeUniformValue(runtimePass: runtimePass, keys: uniformKeys) {
             return value.sampledVector(at: time, settings: settings) ?? value.vectorValue
                 ?? fallback
-        }
-        let hasPointerVectorUniform = uniformKeys.contains { key in
-            let normalized = normalizedUniformLookupName(key)
-            return normalized.contains("pointerposition")
-                || normalized.contains("parallaxposition")
-                || normalized.contains("usernewposition")
-        }
-        if hasPointerVectorUniform {
-            let pointer = normalizedPointerPosition()
-            let scale = max(0, settings.cursorParallaxStrength)
-            return [Double(pointer.x * scale), Double(pointer.y * scale)]
         }
         return fallback
     }
@@ -2989,6 +5013,9 @@ enum SceneMaskedImageRenderer {
         if runtimePass.shaderName.lowercased().contains("pulse") {
             // Pulse shaders default BLENDMODE to 9 in authoring metadata.
             return 9
+        }
+        if runtimePass.shaderName.lowercased().contains("tint") {
+            return 30
         }
         return 2
     }
@@ -3200,6 +5227,45 @@ enum SceneMaskedImageRenderer {
             """
         guard let kernel = CIColorKernel(source: source) else {
             fatalError("Failed to compile blend apply kernel")
+        }
+        return kernel
+    }()
+
+    private static let tintApplyKernel: CIColorKernel = {
+        let source = """
+            kernel vec4 tintApply(
+                __sample baseImage,
+                __sample opacityMask,
+                vec3 tintColor,
+                float opacity,
+                float blendMode
+            ) {
+                vec4 base = baseImage;
+                float rgbMask = max(opacityMask.r, max(opacityMask.g, opacityMask.b));
+                float alphaMask = opacityMask.a < 0.999 ? opacityMask.a : 0.0;
+                float factor = clamp(opacity * max(rgbMask, alphaMask) * base.a, 0.0, 1.0);
+                vec3 tint = clamp(tintColor, vec3(0.0), vec3(1.0));
+                vec3 blended;
+
+                if (abs(blendMode - 6.0) < 0.5 || abs(blendMode - 9.0) < 0.5 || abs(blendMode - 11.0) < 0.5) {
+                    blended = 1.0 - (1.0 - base.rgb) * (1.0 - tint);
+                } else if (abs(blendMode - 21.0) < 0.5 || abs(blendMode - 31.0) < 0.5) {
+                    blended = clamp(base.rgb + tint, vec3(0.0), vec3(1.0));
+                } else if (abs(blendMode - 28.0) < 0.5) {
+                    blended = base.rgb * tint;
+                } else if (abs(blendMode - 30.0) < 0.5) {
+                    float baseLuma = dot(base.rgb, vec3(0.299, 0.587, 0.114));
+                    float tintLuma = max(dot(tint, vec3(0.299, 0.587, 0.114)), 0.001);
+                    blended = clamp(tint * (baseLuma / tintLuma), vec3(0.0), vec3(1.0));
+                } else {
+                    blended = tint;
+                }
+
+                return vec4(mix(base.rgb, blended, factor), base.a);
+            }
+            """
+        guard let kernel = CIColorKernel(source: source) else {
+            fatalError("Failed to compile tint apply kernel")
         }
         return kernel
     }()
@@ -3830,6 +5896,127 @@ enum SceneMaskedImageRenderer {
         return nsImage(from: rendered, size: targetSize) ?? image
     }
 
+    private static func applyShake(
+        to image: CIImage,
+        effect: SceneEffectInstance,
+        time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> CIImage {
+        let extent = image.extent
+        let flowMap =
+            effect.textureImage(at: 1).flatMap { ciImage(from: $0) }
+            .map { resized($0, to: extent) }
+            ?? CIImage(color: CIColor(red: 0.498, green: 0.498, blue: 0.0, alpha: 1.0))
+                .cropped(to: extent)
+        let timeOffsetImage =
+            effect.textureImage(at: 2).flatMap { ciImage(from: $0) }
+            .map { resized($0, to: extent) }
+            ?? CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1)).cropped(to: extent)
+        let maskImage =
+            preparedMask(effect.textureImage(at: 3), extent: extent)
+            ?? preparedMask(effect.primaryMaskImage, extent: extent)
+            ?? clearImage(extent: extent)
+
+        let amp = effect.double(
+            ["amp", "amplitude", "strength", "shake"], fallback: 0.1, at: time,
+            settings: settings)
+        let speed = effect.double(
+            ["speed", "frequency", "rate"], fallback: 1, at: time, settings: settings)
+        let friction = effect.vector(["friction"], fallback: [1, 1], at: time, settings: settings)
+        let bounds = effect.vector(["bounds"], fallback: [0, 1], at: time, settings: settings)
+        let directionMode = effect.double(
+            ["directionmode", "direction_mode", "direction"], fallback: 0, at: time,
+            settings: settings)
+        let useTimeOffset = effect.textureImage(at: 2) == nil ? Float(0) : Float(1)
+        let useMask =
+            effect.textureImage(at: 3) != nil || effect.primaryMaskImage != nil ? Float(1) : Float(0)
+
+        guard
+            let shaken = shakeRuntimeKernel.apply(
+                extent: extent,
+                roiCallback: { _, rect in
+                    let expansion = CGFloat(
+                        max(1, extent.width * CGFloat(amp * amp), extent.height * CGFloat(amp * amp))
+                            * 2)
+                    return rect.insetBy(dx: -expansion, dy: -expansion)
+                },
+                arguments: [
+                    image,
+                    flowMap,
+                    timeOffsetImage,
+                    maskImage,
+                    Float(time),
+                    Float(speed),
+                    Float(amp),
+                    Float(max(0.01, friction.value(at: 0, fallback: 1))),
+                    Float(max(0.01, friction.value(at: 1, fallback: 1))),
+                    Float(bounds.value(at: 0, fallback: 0)),
+                    Float(bounds.value(at: 1, fallback: 1)),
+                    Float(directionMode.rounded()),
+                    useTimeOffset,
+                    useMask,
+                    Float(extent.width),
+                    Float(extent.height),
+                ])?.cropped(to: extent)
+        else {
+            return image
+        }
+
+        return shaken
+    }
+
+    private static func applyPulse(
+        to image: CIImage,
+        effect: SceneEffectInstance,
+        time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> CIImage {
+        let extent = image.extent
+        let speed = effect.double(["speed", "frequency"], fallback: 3, at: time, settings: settings)
+        let phase = effect.double(["phase"], fallback: 0, at: time, settings: settings)
+        let amount = effect.double(["amount", "strength"], fallback: 1, at: time, settings: settings)
+        let power = max(0.01, effect.double(["power"], fallback: 1, at: time, settings: settings))
+        let noiseAmount = effect.double(["noiseamount"], fallback: 0, at: time, settings: settings)
+        let noiseSpeed = effect.double(["noisespeed"], fallback: 0.5, at: time, settings: settings)
+        let bounds = effect.vector(["bounds"], fallback: [0, 1], at: time, settings: settings)
+        let pulseInput = sin(time * speed + phase) * 0.5 + 0.5
+        let thresholded = smoothstep(
+            bounds.value(at: 0, fallback: 0), bounds.value(at: 1, fallback: 1), pulseInput)
+        let noise = noiseAmount > 0 ? ((sin(time * noiseSpeed * 6) * 0.5 + 0.5) * noiseAmount) : 0
+        let pulse = clamp(pow(max(0, thresholded * amount + noise), power), 0, 1)
+        let maskImage =
+            preparedMask(effect.textureImage(at: 2), extent: extent)
+            ?? preparedMask(effect.primaryMaskImage, extent: extent)
+            ?? CIImage(color: .white).cropped(to: extent)
+
+        var current = image
+        if effect.bool(["pulsecolor"], fallback: effect.hasValue(["tintlow", "tinthigh"])) {
+            let tintLow = effect.vector(["tintlow", "colorlow"], fallback: [1, 1, 1], at: time, settings: settings)
+            let tintHigh = effect.vector(["tinthigh", "colorhigh"], fallback: [1, 1, 1], at: time, settings: settings)
+            let tintImage = CIImage(
+                color: CIColor(
+                    red: CGFloat(clamp(mix(tintLow.value(at: 0, fallback: 1), tintHigh.value(at: 0, fallback: 1), pulse), 0, 1)),
+                    green: CGFloat(clamp(mix(tintLow.value(at: 1, fallback: 1), tintHigh.value(at: 1, fallback: 1), pulse), 0, 1)),
+                    blue: CGFloat(clamp(mix(tintLow.value(at: 2, fallback: 1), tintHigh.value(at: 2, fallback: 1), pulse), 0, 1)),
+                    alpha: CGFloat(pulse))
+            )
+            .cropped(to: extent)
+            current =
+                blendApplyKernel.apply(
+                    extent: extent,
+                    arguments: [current, tintImage, maskImage, Float(6), Float(1), Float(1), Float(0)]
+                )?.cropped(to: extent) ?? current
+        }
+
+        if effect.bool(["pulsealpha"], fallback: false) {
+            let alphaPulsed = multiplyAlpha(current, alpha: pulse).cropped(to: extent)
+            current = blendWithMask(input: alphaPulsed, background: current, mask: maskImage)?
+                .cropped(to: extent) ?? alphaPulsed
+        }
+
+        return current
+    }
+
     private static func applyBlend(
         to image: CIImage,
         effect: SceneEffectInstance,
@@ -4349,6 +6536,290 @@ enum SceneMaskedImageRenderer {
         return warped
     }
 
+    private static func applyBlur(
+        to image: CIImage,
+        effect: SceneEffectInstance,
+        time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> CIImage {
+        let extent = image.extent
+        let radius = max(
+            0.25,
+            effect.double(
+                ["radius", "sigma", "blur", "strength", "amount"], fallback: 6, at: time,
+                settings: settings))
+        let opacity = clamp(
+            effect.double(["opacity", "alpha", "multiply"], fallback: 1, at: time, settings: settings),
+            0,
+            1)
+
+        guard
+            let blurred = filterOutput(
+                named: "CIGaussianBlur",
+                parameters: [
+                    kCIInputImageKey: image,
+                    kCIInputRadiusKey: radius,
+                ])?.cropped(to: extent)
+        else {
+            return image
+        }
+
+        let mask =
+            preparedMask(effect.textureImage(at: 1), extent: extent)
+            ?? preparedMask(effect.primaryMaskImage, extent: extent)
+        if let mask {
+            let masked = blendWithMask(input: blurred, background: image, mask: mask) ?? blurred
+            guard opacity < 0.999 else { return masked.cropped(to: extent) }
+            let opacityMask = CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: opacity))
+                .cropped(to: extent)
+            return blendWithMask(input: masked, background: image, mask: opacityMask)?
+                .cropped(to: extent) ?? masked
+        }
+
+        guard opacity < 0.999 else { return blurred }
+        let opacityMask = CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: opacity))
+            .cropped(to: extent)
+        return blendWithMask(input: blurred, background: image, mask: opacityMask)?.cropped(to: extent)
+            ?? blurred
+    }
+
+    private static func applyTint(
+        to image: CIImage,
+        effect: SceneEffectInstance,
+        time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> CIImage {
+        let extent = image.extent
+        let colorVec = effect.vector(
+            ["color", "tint", "tinthigh", "tintcolor"], fallback: [1, 0, 0], at: time,
+            settings: settings)
+        let divisor: Double = colorVec.prefix(3).contains { $0 > 1 } ? 255 : 1
+        let r = clamp(colorVec.value(at: 0, fallback: 1) / divisor, 0, 1)
+        let g = clamp(colorVec.value(at: 1, fallback: 0) / divisor, 0, 1)
+        let b = clamp(colorVec.value(at: 2, fallback: 0) / divisor, 0, 1)
+        let opacity = clamp(
+            effect.double(["opacity", "amount", "strength", "alpha"], fallback: 1, at: time, settings: settings),
+            0,
+            1)
+
+        let mask =
+            preparedMask(effect.textureImage(at: 1), extent: extent)
+            ?? preparedMask(effect.primaryMaskImage, extent: extent)
+            ?? CIImage(color: .white).cropped(to: extent)
+        let blendMode = Int(
+            effect.double(["blendmode"], fallback: 30, at: time, settings: settings).rounded())
+
+        return tintApplyKernel.apply(
+            extent: extent,
+            arguments: [
+                image,
+                mask,
+                CIVector(x: r, y: g, z: b),
+                Float(opacity),
+                Float(blendMode),
+            ])?.cropped(to: extent) ?? image
+    }
+
+    private static func applyVHS(
+        to image: CIImage,
+        effect: SceneEffectInstance,
+        time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> CIImage {
+        let extent = image.extent
+        let noiseAlpha = effect.double(
+            ["noisealpha", "noise", "grain"], fallback: 0.08, at: time, settings: settings)
+        let saturation = effect.double(["saturation"], fallback: 0.85, at: time, settings: settings)
+        let contrast = effect.double(["contrast"], fallback: 1.08, at: time, settings: settings)
+
+        let graded =
+            filterOutput(
+                named: "CIColorControls",
+                parameters: [
+                    kCIInputImageKey: image,
+                    kCIInputSaturationKey: saturation,
+                    kCIInputContrastKey: contrast,
+                    kCIInputBrightnessKey: -0.01,
+                ])?.cropped(to: extent) ?? image
+
+        guard noiseAlpha > 0.001 else { return graded }
+        let noise = proceduralNoise(
+            extent: extent, translation: CGPoint(x: time * 34, y: time * 21))
+        let noiseOverlay = multiplyAlpha(noise, alpha: min(0.25, noiseAlpha))
+        return filterOutput(
+            named: "CISoftLightBlendMode",
+            parameters: [
+                kCIInputImageKey: noiseOverlay,
+                kCIInputBackgroundImageKey: graded,
+            ])?.cropped(to: extent) ?? graded
+    }
+
+    private static func applyFilmGrain(
+        to image: CIImage,
+        effect: SceneEffectInstance,
+        time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> CIImage {
+        let extent = image.extent
+        let amount = clamp(
+            effect.double(
+                ["amount", "strength", "intensity", "noisealpha", "grain"], fallback: 0.12,
+                at: time, settings: settings) * settings.overlayStrength,
+            0,
+            0.6)
+        guard amount > 0.001 else { return image }
+
+        let scale = max(0.25, effect.double(["scale", "size"], fallback: 1, at: time, settings: settings))
+        let noise = proceduralNoise(
+            extent: extent,
+            translation: CGPoint(x: time * 41 * scale, y: time * 29 * scale))
+        let monochrome =
+            filterOutput(
+                named: "CIColorControls",
+                parameters: [
+                    kCIInputImageKey: noise,
+                    kCIInputSaturationKey: 0,
+                    kCIInputContrastKey: 1.8,
+                    kCIInputBrightnessKey: -0.08,
+                ])?.cropped(to: extent) ?? noise
+        let overlay = multiplyAlpha(monochrome, alpha: amount)
+        return filterOutput(
+            named: "CISoftLightBlendMode",
+            parameters: [
+                kCIInputImageKey: overlay,
+                kCIInputBackgroundImageKey: image,
+            ])?.cropped(to: extent) ?? image
+    }
+
+    private static func applyShine(
+        to image: CIImage,
+        effect: SceneEffectInstance,
+        time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> CIImage {
+        let extent = image.extent
+        let radius = max(
+            1,
+            effect.double(
+                ["radius", "size", "blurradius"], fallback: 8, at: time, settings: settings))
+        let strength = clamp(
+            effect.double(
+                ["strength", "intensity", "amount"], fallback: 0.4, at: time, settings: settings)
+                * settings.overlayStrength,
+            0,
+            2)
+        guard strength > 0.005 else { return image }
+
+        guard
+            let blurred = filterOutput(
+                named: "CIGaussianBlur",
+                parameters: [
+                    kCIInputImageKey: image,
+                    kCIInputRadiusKey: radius,
+                ])?.cropped(to: extent)
+        else {
+            return image
+        }
+
+        let scaled = colorized(
+            blurred, red: strength * 0.5, green: strength * 0.5, blue: strength * 0.5)
+        return filterOutput(
+            named: "CIScreenBlendMode",
+            parameters: [
+                kCIInputImageKey: scaled,
+                kCIInputBackgroundImageKey: image,
+            ])?.cropped(to: extent) ?? image
+    }
+
+    private static func applyChromaticAberration(
+        to image: CIImage,
+        effect: SceneEffectInstance,
+        time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> CIImage {
+        let extent = image.extent
+        if effect.source.lowercased().contains("tone_mapping")
+            || effect.source.lowercased().contains("hue_shift")
+            || effect.source.lowercased().contains("psyhue")
+            || effect.source.lowercased().contains("color_grading")
+        {
+            let saturation = effect.double(["saturation", "lumasaturation"], fallback: 1, at: time, settings: settings)
+            let brightness = effect.double(["brightness", "exposure"], fallback: 1, at: time, settings: settings) - 1
+            let contrast = effect.double(["contrast", "whiteadjustment"], fallback: 1, at: time, settings: settings)
+            let hue = effect.double(["hue", "hueshift"], fallback: 0, at: time, settings: settings)
+            let adjusted =
+                filterOutput(
+                    named: "CIColorControls",
+                    parameters: [
+                        kCIInputImageKey: image,
+                        kCIInputSaturationKey: saturation,
+                        kCIInputBrightnessKey: brightness,
+                        kCIInputContrastKey: max(0.05, contrast),
+                    ])?.cropped(to: extent) ?? image
+            guard abs(hue) > 0.001 else { return adjusted }
+            return filterOutput(
+                named: "CIHueAdjust",
+                parameters: [
+                    kCIInputImageKey: adjusted,
+                    kCIInputAngleKey: hue,
+                ])?.cropped(to: extent) ?? adjusted
+        }
+
+        let direction = effect.vector(["direction", "offset"], fallback: [1, 0], at: time, settings: settings)
+        let amount = max(
+            0,
+            effect.double(["amount", "strength", "scale"], fallback: 2, at: time, settings: settings))
+        guard amount > 0.1 else { return image }
+
+        let dx = CGFloat(direction.value(at: 0, fallback: 1)) * amount
+        let dy = CGFloat(direction.value(at: 1, fallback: 0)) * amount
+        let red = channel(image, red: 1, green: 0, blue: 0)
+            .transformed(by: CGAffineTransform(translationX: dx, y: dy))
+        let green = channel(image, red: 0, green: 1, blue: 0)
+        let blue = channel(image, red: 0, green: 0, blue: 1)
+            .transformed(by: CGAffineTransform(translationX: -dx, y: -dy))
+        let rg = filterOutput(
+            named: "CIAdditionCompositing",
+            parameters: [
+                kCIInputImageKey: red,
+                kCIInputBackgroundImageKey: green,
+            ])?.cropped(to: extent) ?? green
+        return filterOutput(
+            named: "CIAdditionCompositing",
+            parameters: [
+                kCIInputImageKey: blue,
+                kCIInputBackgroundImageKey: rg,
+            ])?.cropped(to: extent) ?? image
+    }
+
+    private static func applyLocalContrast(
+        to image: CIImage,
+        effect: SceneEffectInstance,
+        time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> CIImage {
+        let extent = image.extent
+        let amount = max(
+            0,
+            effect.double(
+                ["amount", "strength", "contrast"], fallback: 1, at: time, settings: settings))
+        guard amount > 0.001 else { return image }
+
+        let radius = max(
+            1,
+            effect.double(
+                ["radius", "blur", "scale"], fallback: min(extent.width, extent.height) * 0.08,
+                at: time,
+                settings: settings))
+        return filterOutput(
+            named: "CIUnsharpMask",
+            parameters: [
+                kCIInputImageKey: image,
+                kCIInputRadiusKey: radius,
+                kCIInputIntensityKey: amount,
+            ])?.cropped(to: extent) ?? image
+    }
+
     private static func logEffectOnce(_ effect: SceneEffectInstance, message: String) {
         runtimeLogLock.lock()
         if runtimeLoggedPassKeys.contains(effect.cacheKey) {
@@ -4727,6 +7198,20 @@ enum SceneMaskedImageRenderer {
     }
 
     private static func colorized(_ image: CIImage, red: Double, green: Double, blue: Double)
+        -> CIImage
+    {
+        filterOutput(
+            named: "CIColorMatrix",
+            parameters: [
+                kCIInputImageKey: image,
+                "inputRVector": CIVector(x: red, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: green, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: blue, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            ]) ?? image
+    }
+
+    private static func channel(_ image: CIImage, red: CGFloat, green: CGFloat, blue: CGFloat)
         -> CIImage
     {
         filterOutput(
