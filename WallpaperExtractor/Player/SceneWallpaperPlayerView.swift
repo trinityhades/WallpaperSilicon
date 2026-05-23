@@ -2357,7 +2357,8 @@ private final class SceneDecodedAssetCache {
     private var contentByKey: [SceneAssetContentCacheKey: SceneRenderLayer.Content] = [:]
     private var contentMisses: Set<SceneAssetContentCacheKey> = []
     private var contentKeyOrder: [SceneAssetContentCacheKey] = []
-    private var textureResolutionByKey: [SceneAssetContentCacheKey: SceneTextureResolutionMetadata] = [:]
+    private var textureResolutionByKey:
+        [SceneAssetContentCacheKey: SceneTextureResolutionMetadata] = [:]
     private var textureResolutionMisses: Set<SceneAssetContentCacheKey> = []
     private var decodabilityByKey: [SceneAssetContentCacheKey: Bool] = [:]
 
@@ -3161,7 +3162,8 @@ private final class SceneWallpaperModel: ObservableObject {
                 copyCachedFailures(from: cached.document.diagnostics, into: diagnostics)
                 scriptRuntime.configure(controls: cached.scriptControls)
                 try runStage("Audio", diagnostics: diagnostics) {
-                    prepareAudio(from: cached.scene.objects, store: cached.store, diagnostics: diagnostics)
+                    prepareAudio(
+                        from: cached.scene.objects, store: cached.store, diagnostics: diagnostics)
                 }
                 state = .loaded(cached.document.restarted(diagnostics: diagnostics))
                 if !muted {
@@ -5410,7 +5412,7 @@ private struct ScenePlayerStageError: LocalizedError {
 
 private final class SceneAssetStore {
     private static let builtinTransparentPNGBase64 = ""
-        //"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAABDWlDQ1BJQ0MgUHJvZmlsZQAAKJFjYGCSSCwoyGESYGDIzSspCnJ3UoiIjFJgf8XAyiDKwM0gxKCYmFxc4BgQ4MMABDAaFXy7xsAIoi/rgszClMcLuFJSi5OB9B8gTkkuKCphYGBMALKVy0sKQOwWIFskKRvMngFiFwEdCGSvAbHTIewDYDUQ9hWwmpAgZyD7BZDNlwRh/wCx08FsJg4QG2ov2A2OQHenKgB9T6LjCYGS1IoSEO2cX1BZlJmeUaIAsckzL1lPR8HIwMiMgQEU3hDVnwPB4cgodgYhhgAIscq9wJgIYmBg2YkQCwP6b40+A4MsM0JMTYmBQaiegWFjQXJpURnUGEbGswwMhPgAXi5LkaEeu2EAAABsZVhJZk1NACoAAAAIAAQBGgAFAAAAAQAAAD4BGwAFAAAAAQAAAEYBKAADAAAAAQACAACHaQAEAAAAAQAAAE4AAAAAAAAAkAAAAAEAAACQAAAAAQACoAIABAAAAAEAAAACoAMABAAAAAEAAAACAAAAAIcyVawAAAAJcEhZcwAAFiUAABYlAUlSJPAAAAALSURBVAgdY2BABwAAEgABgBTKzAAAAABJRU5ErkJggg=="
+    //"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAABDWlDQ1BJQ0MgUHJvZmlsZQAAKJFjYGCSSCwoyGESYGDIzSspCnJ3UoiIjFJgf8XAyiDKwM0gxKCYmFxc4BgQ4MMABDAaFXy7xsAIoi/rgszClMcLuFJSi5OB9B8gTkkuKCphYGBMALKVy0sKQOwWIFskKRvMngFiFwEdCGSvAbHTIewDYDUQ9hWwmpAgZyD7BZDNlwRh/wCx08FsJg4QG2ov2A2OQHenKgB9T6LjCYGS1IoSEO2cX1BZlJmeUaIAsckzL1lPR8HIwMiMgQEU3hDVnwPB4cgodgYhhgAIscq9wJgIYmBg2YkQCwP6b40+A4MsM0JMTYmBQaiegWFjQXJpURnUGEbGswwMhPgAXi5LkaEeu2EAAABsZVhJZk1NACoAAAAIAAQBGgAFAAAAAQAAAD4BGwAFAAAAAQAAAEYBKAADAAAAAQACAACHaQAEAAAAAQAAAE4AAAAAAAAAkAAAAAEAAACQAAAAAQACoAIABAAAAAEAAAACoAMABAAAAAEAAAACAAAAAIcyVawAAAAJcEhZcwAAFiUAABYlAUlSJPAAAAALSURBVAgdY2BABwAAEgABgBTKzAAAAABJRU5ErkJggg=="
     private static let builtinTransparentPNGData = Data(base64Encoded: builtinTransparentPNGBase64)
     private static let builtinProjectLayerModel = """
         {
