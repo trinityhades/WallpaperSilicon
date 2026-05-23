@@ -159,7 +159,8 @@ final class SceneEffectTimingProfiler: ObservableObject {
         let total = statsByID.values.reduce(0.0) { $0 + $1.emaNanoseconds }
         guard total > 0 else { return [] }
 
-        return statsByID
+        return
+            statsByID
             .map { id, stats in
                 SceneEffectTimingEntry(
                     id: id,
@@ -242,7 +243,8 @@ final class SceneFrameTimingProfiler: ObservableObject {
             guard let self else { return }
             self.frameAverageMilliseconds = snapshot.frameAverageMilliseconds
             self.cadenceFrameMilliseconds = snapshot.cadenceFrameMilliseconds
-            self.cadenceFPS = snapshot.cadenceFrameMilliseconds > 0
+            self.cadenceFPS =
+                snapshot.cadenceFrameMilliseconds > 0
                 ? 1_000 / snapshot.cadenceFrameMilliseconds
                 : 0
             self.stageEntries = snapshot.stageEntries
@@ -301,7 +303,8 @@ final class SceneFrameTimingProfiler: ObservableObject {
             guard let self else { return }
             self.frameAverageMilliseconds = snapshot.frameAverageMilliseconds
             self.cadenceFrameMilliseconds = snapshot.cadenceFrameMilliseconds
-            self.cadenceFPS = snapshot.cadenceFrameMilliseconds > 0
+            self.cadenceFPS =
+                snapshot.cadenceFrameMilliseconds > 0
                 ? 1_000 / snapshot.cadenceFrameMilliseconds
                 : 0
             self.stageEntries = snapshot.stageEntries
@@ -326,12 +329,14 @@ final class SceneFrameTimingProfiler: ObservableObject {
 
     private func snapshotLocked() -> Snapshot {
         let totalStageNanoseconds = stageStats.values.reduce(0.0) { $0 + $1.emaNanoseconds }
-        let entries: [SceneFrameTimingEntry] = stageStats
+        let entries: [SceneFrameTimingEntry] =
+            stageStats
             .map { stage, stats in
                 SceneFrameTimingEntry(
                     id: stage,
                     averageMilliseconds: stats.emaNanoseconds / 1_000_000,
-                    share: totalStageNanoseconds > 0 ? stats.emaNanoseconds / totalStageNanoseconds : 0,
+                    share: totalStageNanoseconds > 0
+                        ? stats.emaNanoseconds / totalStageNanoseconds : 0,
                     samples: stats.samples)
             }
             .sorted { $0.averageMilliseconds > $1.averageMilliseconds }
@@ -491,17 +496,20 @@ final class SceneScriptRuntime: ObservableObject {
     private let lock = NSLock()
 
     var stateFingerprint: String {
-        let valueFingerprint = values
+        let valueFingerprint =
+            values
             .sorted { $0.key < $1.key }
             .map { groupID, groupValues in
-                let properties = groupValues
+                let properties =
+                    groupValues
                     .sorted { $0.key < $1.key }
                     .map { "\($0.key)=\($0.value.fingerprint)" }
                     .joined(separator: ",")
                 return "\(groupID){\(properties)}"
             }
             .joined(separator: "|")
-        let bandFingerprint = audioBands
+        let bandFingerprint =
+            audioBands
             .prefix(4)
             .map { String(format: "%.2f", $0) }
             .joined(separator: ",")
@@ -582,13 +590,16 @@ final class SceneScriptRuntime: ObservableObject {
             (scriptValues["frequency"]?.numberValue
                 ?? scriptValue.propertyValue(named: "frequency")?.numberValue
                 ?? 0).rounded())
-        let smoothing = scriptValues["smoothing"]?.numberValue
+        let smoothing =
+            scriptValues["smoothing"]?.numberValue
             ?? scriptValue.propertyValue(named: "smoothing")?.numberValue
             ?? 15
-        let minValue = scriptValues["minvalue"]?.numberValue
+        let minValue =
+            scriptValues["minvalue"]?.numberValue
             ?? scriptValue.propertyValue(named: "minvalue")?.numberValue
             ?? 0.8
-        let maxValue = scriptValues["maxvalue"]?.numberValue
+        let maxValue =
+            scriptValues["maxvalue"]?.numberValue
             ?? scriptValue.propertyValue(named: "maxvalue")?.numberValue
             ?? 1.2
         let baseValue = scriptValue.baseNumber ?? 0
@@ -662,7 +673,8 @@ struct SceneScriptValue {
         scriptProperties = parsedScriptProperties
         baseValue = parsedBaseValue
         kind = parsedKind
-        id = "script-\([script, parsedScriptProperties.stableSceneDescription, parsedBaseValue?.stableSceneDescription ?? ""].joined(separator: "|").sceneStableHash)"
+        id =
+            "script-\([script, parsedScriptProperties.stableSceneDescription, parsedBaseValue?.stableSceneDescription ?? ""].joined(separator: "|").sceneStableHash)"
     }
 
     var baseNumber: Double? {
@@ -693,7 +705,8 @@ struct SceneScriptValue {
             savedValues: scriptProperties)
         let properties: [SceneScriptProperty]
         if parsedProperties.isEmpty {
-            properties = scriptProperties
+            properties =
+                scriptProperties
                 .sorted { $0.key < $1.key }
                 .compactMap { key, value in
                     guard let defaultValue = SceneScriptPropertyValue(sceneValue: value) else {
@@ -741,15 +754,18 @@ enum SceneScriptPropertyParser {
         savedValues: [String: SceneJSONValue]
     ) -> [SceneScriptProperty] {
         var properties: [SceneScriptProperty] = []
-        properties.append(contentsOf: blocks(named: "addSlider", in: script).compactMap {
-            sliderProperty(from: $0, savedValues: savedValues)
-        })
-        properties.append(contentsOf: blocks(named: "addCheckbox", in: script).compactMap {
-            checkboxProperty(from: $0, savedValues: savedValues)
-        })
-        properties.append(contentsOf: blocks(named: "addText", in: script).compactMap {
-            textProperty(from: $0, savedValues: savedValues)
-        })
+        properties.append(
+            contentsOf: blocks(named: "addSlider", in: script).compactMap {
+                sliderProperty(from: $0, savedValues: savedValues)
+            })
+        properties.append(
+            contentsOf: blocks(named: "addCheckbox", in: script).compactMap {
+                checkboxProperty(from: $0, savedValues: savedValues)
+            })
+        properties.append(
+            contentsOf: blocks(named: "addText", in: script).compactMap {
+                textProperty(from: $0, savedValues: savedValues)
+            })
         return properties
     }
 
@@ -767,10 +783,12 @@ enum SceneScriptPropertyParser {
             return localized
         }
 
-        let trimmed = rawLabel
+        let trimmed =
+            rawLabel
             .replacingOccurrences(of: "ui_editor_properties_", with: "")
             .replacingOccurrences(of: "_", with: " ")
-        return trimmed
+        return
+            trimmed
             .split(separator: " ")
             .map { word in
                 word.prefix(1).uppercased() + String(word.dropFirst())
@@ -783,7 +801,8 @@ enum SceneScriptPropertyParser {
         savedValues: [String: SceneJSONValue]
     ) -> SceneScriptProperty? {
         guard let name = stringField("name", in: block) else { return nil }
-        let defaultNumber = savedValues[name]?.doubleValue
+        let defaultNumber =
+            savedValues[name]?.doubleValue
             ?? numberField("value", in: block)
             ?? 0
         let lowerBound = numberField("min", in: block) ?? min(0, defaultNumber)
@@ -805,7 +824,8 @@ enum SceneScriptPropertyParser {
         savedValues: [String: SceneJSONValue]
     ) -> SceneScriptProperty? {
         guard let name = stringField("name", in: block) else { return nil }
-        let defaultValue = savedValues[name]?.boolValue
+        let defaultValue =
+            savedValues[name]?.boolValue
             ?? boolField("value", in: block)
             ?? false
         return SceneScriptProperty(
@@ -820,7 +840,8 @@ enum SceneScriptPropertyParser {
         savedValues: [String: SceneJSONValue]
     ) -> SceneScriptProperty? {
         guard let name = stringField("name", in: block) else { return nil }
-        let defaultValue = savedValues[name]?.flexibleString
+        let defaultValue =
+            savedValues[name]?.flexibleString
             ?? stringField("value", in: block)
             ?? ""
         return SceneScriptProperty(
@@ -869,14 +890,16 @@ enum SceneScriptPropertyParser {
     private static func numberField(_ name: String, in block: String) -> Double? {
         firstMatch(
             pattern: "\(name)\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?)",
-            in: block)
-            .flatMap(Double.init)
+            in: block
+        )
+        .flatMap(Double.init)
     }
 
     private static func boolField(_ name: String, in block: String) -> Bool? {
-        guard let value = firstMatch(
-            pattern: "\(name)\\s*:\\s*(true|false)",
-            in: block)?.lowercased()
+        guard
+            let value = firstMatch(
+                pattern: "\(name)\\s*:\\s*(true|false)",
+                in: block)?.lowercased()
         else {
             return nil
         }

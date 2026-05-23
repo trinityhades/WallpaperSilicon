@@ -255,15 +255,18 @@ struct SceneSceneSettings {
             cameraShakeSpeedSource?.sampledDouble(at: time, settings: settings) ?? cameraShakeSpeed)
         let roughness = max(
             0.2,
-            cameraShakeRoughnessSource?.sampledDouble(at: time, settings: settings) ?? cameraShakeRoughness)
+            cameraShakeRoughnessSource?.sampledDouble(at: time, settings: settings)
+                ?? cameraShakeRoughness)
         let amplitude = CGFloat(
             cameraShakeAmplitudeSource?.sampledDouble(at: time, settings: settings)
                 ?? cameraShakeAmplitude)
         let primary = amplitude * 8
         let secondary = amplitude * 3 * CGFloat(roughness)
-        let x = sin(time * speed * .pi * 2.1) * primary
+        let x =
+            sin(time * speed * .pi * 2.1) * primary
             + sin(time * speed * roughness * .pi * 5.7 + 1.7) * secondary
-        let y = cos(time * speed * .pi * 1.9 + 0.9) * primary
+        let y =
+            cos(time * speed * .pi * 1.9 + 0.9) * primary
             + cos(time * speed * roughness * .pi * 4.9 + 0.4) * secondary
         return CGSize(width: x, height: y)
     }
@@ -299,7 +302,8 @@ struct SceneSceneSettings {
         settings: SceneRenderDebugSettings
     ) -> (blurRadius: CGFloat, opacity: Double) {
         guard bloomEnabled, bloomStrength > 0 else { return (0, 0) }
-        let currentBloomStrength = bloomStrengthSource?.sampledDouble(at: time, settings: settings)
+        let currentBloomStrength =
+            bloomStrengthSource?.sampledDouble(at: time, settings: settings)
             ?? bloomStrength
         let sizeFactor = max(layerSize.width, layerSize.height)
         let blurRadius = clamp(sizeFactor * 0.018 * currentBloomStrength, 1.5, 40)

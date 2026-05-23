@@ -896,22 +896,22 @@ enum SceneMaskedImageRenderer {
             settings: settings)
         let strength = clamp(
             runtimeDouble(
-            effect: effect,
-            runtimePass: runtimePass,
-            materialKeys: ["strength"],
-            uniformKeys: ["g_flowamp", "g_strength"],
-            fallback: 1.0,
-            time: time,
-            settings: settings), 0.01, 2)
+                effect: effect,
+                runtimePass: runtimePass,
+                materialKeys: ["strength"],
+                uniformKeys: ["g_flowamp", "g_strength"],
+                fallback: 1.0,
+                time: time,
+                settings: settings), 0.01, 2)
         let phaseScale = clamp(
             runtimeDouble(
-            effect: effect,
-            runtimePass: runtimePass,
-            materialKeys: ["phasescale"],
-            uniformKeys: ["g_flowphasescale"],
-            fallback: 2.0,
-            time: time,
-            settings: settings), 0.01, 10)
+                effect: effect,
+                runtimePass: runtimePass,
+                materialKeys: ["phasescale"],
+                uniformKeys: ["g_flowphasescale"],
+                fallback: 2.0,
+                time: time,
+                settings: settings), 0.01, 10)
 
         let flowSlot = samplerSlot(
             in: runtimePass, preferredNames: ["g_texture1", "flow", "flowmap"], fallback: 1)
@@ -1011,7 +1011,8 @@ enum SceneMaskedImageRenderer {
         // so approximate it with UV sway instead of freezing the pass.
         let mode = runtimeComboInt(runtimePass: runtimePass, name: "mode", fallback: 0)
         if mode == 1 {
-            logRuntimePassOnce(runtimePass, message: "foliage mode=vertex, approximating with UV sway")
+            logRuntimePassOnce(
+                runtimePass, message: "foliage mode=vertex, approximating with UV sway")
         }
 
         let strength = clamp(
@@ -1266,7 +1267,8 @@ enum SceneMaskedImageRenderer {
             runtimePass: runtimePass,
             materialKeys: ["exponent2"],
             uniformKeys: ["g_exponent2"],
-            fallback: effect.double(["exponent2"], fallback: primaryExponent, at: time, settings: settings),
+            fallback: effect.double(
+                ["exponent2"], fallback: primaryExponent, at: time, settings: settings),
             time: time,
             settings: settings)
         let secondaryOffset = runtimeDouble(
@@ -1568,11 +1570,14 @@ enum SceneMaskedImageRenderer {
         // Follow per-pass texture bindings from scene/material exactly.
         // In many projects, slot 2/3 defaults are util/white and should not be treated
         // as authored masks unless explicitly overridden by the pass.
-        let timeOffsetReference = runtimePass.rawTextureReferences[timeOffsetSlot]?.lowercased() ?? ""
+        let timeOffsetReference =
+            runtimePass.rawTextureReferences[timeOffsetSlot]?.lowercased() ?? ""
         let maskReference = runtimePass.rawTextureReferences[maskSlot]?.lowercased() ?? ""
-        let useTimeOffset = !timeOffsetReference.isEmpty
+        let useTimeOffset =
+            !timeOffsetReference.isEmpty
             && !timeOffsetReference.contains("util/white")
-        let useMask = !maskReference.isEmpty
+        let useMask =
+            !maskReference.isEmpty
             && !maskReference.contains("util/white")
 
         let explicitMaskImage = runtimeTextureImage(
@@ -1595,7 +1600,7 @@ enum SceneMaskedImageRenderer {
             settings: settings)
         // Keep shake subtle on thin silhouettes (hair/clothes): the shader applies amp^2,
         // so large authored values can quickly become destructive in our CI path.
-        let amp = ampRaw//min(max(ampRaw, 0), 0.5) * 0.35
+        let amp = ampRaw  //min(max(ampRaw, 0), 0.5) * 0.35
         let speed = runtimeDouble(
             effect: effect,
             runtimePass: runtimePass,
@@ -1902,10 +1907,10 @@ enum SceneMaskedImageRenderer {
         let extent = image.extent
         let scale = min(
             max(
-            runtimeDouble(
-                effect: effect, runtimePass: runtimePass,
-                materialKeys: ["scale"], uniformKeys: ["u_scale"],
-                fallback: 1.0, time: time, settings: settings),
+                runtimeDouble(
+                    effect: effect, runtimePass: runtimePass,
+                    materialKeys: ["scale"], uniformKeys: ["u_scale"],
+                    fallback: 1.0, time: time, settings: settings),
                 0.1),
             5)
         let speedScale = runtimeDouble(
@@ -2642,26 +2647,26 @@ enum SceneMaskedImageRenderer {
         let extent = image.extent
         let textureScale = min(
             max(
-            runtimeDouble(
-                effect: effect,
-                runtimePass: runtimePass,
-                materialKeys: ["scale"],
-                uniformKeys: ["g_scale"],
-                fallback: 1,
-                time: time,
-                settings: settings),
+                runtimeDouble(
+                    effect: effect,
+                    runtimePass: runtimePass,
+                    materialKeys: ["scale"],
+                    uniformKeys: ["g_scale"],
+                    fallback: 1,
+                    time: time,
+                    settings: settings),
                 0),
             10)
         let ratio = min(
             max(
-            runtimeDouble(
-                effect: effect,
-                runtimePass: runtimePass,
-                materialKeys: ["ratio"],
-                uniformKeys: ["g_ratio"],
-                fallback: 1,
-                time: time,
-                settings: settings),
+                runtimeDouble(
+                    effect: effect,
+                    runtimePass: runtimePass,
+                    materialKeys: ["ratio"],
+                    uniformKeys: ["g_ratio"],
+                    fallback: 1,
+                    time: time,
+                    settings: settings),
                 0),
             10)
         let animationSpeed = runtimeDouble(
@@ -2691,13 +2696,13 @@ enum SceneMaskedImageRenderer {
         let strength = min(
             max(
                 runtimeDouble(
-            effect: effect,
-            runtimePass: runtimePass,
-            materialKeys: ["ripplestrength", "strength"],
-            uniformKeys: ["g_strength"],
-            fallback: 0.02,
-            time: time,
-            settings: settings),
+                    effect: effect,
+                    runtimePass: runtimePass,
+                    materialKeys: ["ripplestrength", "strength"],
+                    uniformKeys: ["g_strength"],
+                    fallback: 0.02,
+                    time: time,
+                    settings: settings),
                 0),
             1)
 
@@ -4255,13 +4260,15 @@ enum SceneMaskedImageRenderer {
         if let authoredNoise = effect.textureImage(at: 2) {
             let baseScale = max(0.005, abs(noiseScale))
             let noiseAspect = max(0.01, ratio)
-            let noiseTranslation = CGPoint(x: time * effectiveSpeed * 16, y: time * effectiveSpeed * 9)
+            let noiseTranslation = CGPoint(
+                x: time * effectiveSpeed * 16, y: time * effectiveSpeed * 9)
             // Convert texture-pixel scale to screen-UV scale so small authored noise textures
             // do not become overly high-frequency on large output frames.
             let noiseSize = authoredNoise.size
             let normalizedScale = CGSize(
                 width: baseScale * max(0.0001, noiseSize.width / max(extent.width, 1)),
-                height: baseScale * noiseAspect * max(0.0001, noiseSize.height / max(extent.height, 1))
+                height: baseScale * noiseAspect
+                    * max(0.0001, noiseSize.height / max(extent.height, 1))
             )
             noiseImage =
                 tiledTexture(
@@ -4273,7 +4280,8 @@ enum SceneMaskedImageRenderer {
         } else {
             let baseScale = max(0.005, abs(noiseScale))
             let noiseAspect = max(0.01, ratio)
-            let noiseTranslation = CGPoint(x: time * effectiveSpeed * 16, y: time * effectiveSpeed * 9)
+            let noiseTranslation = CGPoint(
+                x: time * effectiveSpeed * 16, y: time * effectiveSpeed * 9)
             let procedural = smoothedProceduralNoise(extent: extent)
             noiseImage =
                 tiledTexture(
@@ -4504,7 +4512,8 @@ enum SceneMaskedImageRenderer {
             y: extent.minY + ((pointer.y + 1) * 0.5 * extent.height))
         let radius = max(10, max(extent.width, extent.height) * size * 0.5)
         let edgeSoftness = clamp(
-            effect.double(["softness", "edge", "smooth"], fallback: 0.18, at: time, settings: settings),
+            effect.double(
+                ["softness", "edge", "smooth"], fallback: 0.18, at: time, settings: settings),
             0.04,
             0.45)
         let multiply = max(
@@ -4592,7 +4601,8 @@ enum SceneMaskedImageRenderer {
         }
 
         if let mask = maskImage,
-            let maskedRays = blendWithMask(input: rays, background: clearImage(extent: halfExtent), mask: mask)
+            let maskedRays = blendWithMask(
+                input: rays, background: clearImage(extent: halfExtent), mask: mask)
         {
             rays = maskedRays
         }
@@ -4601,7 +4611,8 @@ enum SceneMaskedImageRenderer {
             ["raylength", "length"], fallback: 0.5, at: time, settings: settings)
         let intensity = Float(
             effect.double(
-                ["rayintensity", "intensity", "strength"], fallback: 1, at: time, settings: settings))
+                ["rayintensity", "intensity", "strength"], fallback: 1, at: time, settings: settings
+            ))
         let color = effect.vector(["color"], fallback: [1, 1, 1], at: time, settings: settings)
         let centerVector = effect.vector(
             ["center", "origin"], fallback: [0.5, 0.5], at: time, settings: settings)
@@ -4610,13 +4621,16 @@ enum SceneMaskedImageRenderer {
         let directionAngle = Float(
             effect.double(["direction", "angle"], fallback: .pi, at: time, settings: settings))
         let isRadial = effect.hasValue(["center", "origin"]) ? 1.0 as Float : 0.0 as Float
-        let highQuality = effect.double(["quality", "samples"], fallback: 0, at: time, settings: settings) >= 1
+        let highQuality =
+            effect.double(["quality", "samples"], fallback: 0, at: time, settings: settings) >= 1
 
         let castKernel = highQuality ? godRaysCast50Kernel : godRaysCast30Kernel
         guard
             let casted = castKernel.apply(
                 extent: halfExtent,
-                roiCallback: { _, rect in rect.insetBy(dx: -halfExtent.width, dy: -halfExtent.height) },
+                roiCallback: { _, rect in
+                    rect.insetBy(dx: -halfExtent.width, dy: -halfExtent.height)
+                },
                 arguments: [
                     rays,
                     Float(clamp(rayLength, 0.01, 1.0)),
@@ -4637,8 +4651,11 @@ enum SceneMaskedImageRenderer {
         }
         rays = casted
 
-        let blurScale = effect.vector(["blurscale"], fallback: [1, 1], at: time, settings: settings)
-        let blurRadius = max(0.5, 2.5 * max(blurScale.value(at: 0, fallback: 1), blurScale.value(at: 1, fallback: 1)))
+        let blurScale = effect.vector(
+            ["blurscale"], fallback: [1, 1], at: time, settings: settings)
+        let blurRadius = max(
+            0.5, 2.5 * max(blurScale.value(at: 0, fallback: 1), blurScale.value(at: 1, fallback: 1))
+        )
         rays =
             filterOutput(
                 named: "CIGaussianBlur",
@@ -4648,7 +4665,8 @@ enum SceneMaskedImageRenderer {
                 ])?.cropped(to: halfExtent) ?? rays
 
         let upscaledRays = resized(rays, to: extent)
-        return godRaysCombineAddKernel.apply(extent: extent, arguments: [upscaledRays, image]) ?? image
+        return godRaysCombineAddKernel.apply(extent: extent, arguments: [upscaledRays, image])
+            ?? image
     }
 
     private static func radialXRayMask(
@@ -4787,16 +4805,16 @@ enum SceneMaskedImageRenderer {
     }
 
     private static func smoothedProceduralNoise(extent: CGRect) -> CIImage {
-        let noise = filterOutput(named: "CIRandomGenerator", parameters: [:]) ?? clearImage(extent: extent)
+        let noise =
+            filterOutput(named: "CIRandomGenerator", parameters: [:]) ?? clearImage(extent: extent)
         let blurRadius = max(4.0, min(extent.width, extent.height) * 0.015)
-        return (
-            filterOutput(
+        return
+            (filterOutput(
                 named: "CIGaussianBlur",
                 parameters: [
                     kCIInputImageKey: noise,
                     kCIInputRadiusKey: blurRadius,
-                ])?.cropped(to: extent)
-        ) ?? noise.cropped(to: extent)
+                ])?.cropped(to: extent)) ?? noise.cropped(to: extent)
     }
 
     private static func proceduralNoise(extent: CGRect, translation: CGPoint) -> CIImage {

@@ -3451,7 +3451,9 @@ private final class SceneWallpaperModel: ObservableObject {
             )
             return nil
         }
-        guard let content = try await makeLayerContent(texturePath: selectedTexture.path, store: store)
+        guard
+            let content = try await makeLayerContent(
+                texturePath: selectedTexture.path, store: store)
         else {
             diagnostics.warning(
                 "Texture",
@@ -3627,7 +3629,7 @@ private final class SceneWallpaperModel: ObservableObject {
             puppetPath: nil,
             parallaxDepth: CGSize(width: 1, height: 1),
             perspectiveProjection: nil,
-                effects: await effectInstances(from: object.effects, store: store),
+            effects: await effectInstances(from: object.effects, store: store),
             animationLayers: object.animationlayers ?? [],
             zIndex: Double(index))
     }
@@ -3931,8 +3933,12 @@ private final class SceneWallpaperModel: ObservableObject {
             && !lowerPath.contains("flow")
     }
 
-    private func maskImage(from texturePath: String, store: SceneAssetStore) async throws -> NSImage? {
-        guard case .image(let image) = try await makeLayerContent(texturePath: texturePath, store: store)
+    private func maskImage(from texturePath: String, store: SceneAssetStore) async throws
+        -> NSImage?
+    {
+        guard
+            case .image(let image) = try await makeLayerContent(
+                texturePath: texturePath, store: store)
         else {
             return nil
         }
@@ -4087,7 +4093,8 @@ private final class SceneWallpaperModel: ObservableObject {
                     renderTargetContentsByID: renderTargetContentsByID,
                     store: store)
                 shaderPasses.append(contentsOf: runtimePasses)
-                shaderMetadataSources.append(contentsOf: runtimePasses.map { $0.sourceBundle.metadata })
+                shaderMetadataSources.append(
+                    contentsOf: runtimePasses.map { $0.sourceBundle.metadata })
 
                 if shaderPasses.isEmpty {
                     let declaredShaders = (material.passes ?? []).compactMap { $0.shader }
@@ -4098,7 +4105,9 @@ private final class SceneWallpaperModel: ObservableObject {
                         )
                     } else {
                         let unresolved = declaredShaders.filter {
-                            store.resolveShaderSourcePaths(shaderName: $0, materialPath: materialPath).isEmpty
+                            store.resolveShaderSourcePaths(
+                                shaderName: $0, materialPath: materialPath
+                            ).isEmpty
                         }
                         if unresolved.isEmpty {
                             diagnostics?.warning(
@@ -4146,27 +4155,32 @@ private final class SceneWallpaperModel: ObservableObject {
                                 "X-Ray",
                                 "Could not resolve render target \(textureName) for \(ownerName ?? "scene effect"); using transparent fallback"
                             )
-                            texturesByIndex[index] = .image(transparentImage(size: CGSize(width: 4, height: 4)))
+                            texturesByIndex[index] = .image(
+                                transparentImage(size: CGSize(width: 4, height: 4)))
                         }
                         continue
                     }
 
-                    guard let texturePath = store.resolveTexturePath(
-                        textureName: textureName,
-                        materialPath: effect.file ?? "")
+                    guard
+                        let texturePath = store.resolveTexturePath(
+                            textureName: textureName,
+                            materialPath: effect.file ?? "")
                     else {
                         continue
                     }
 
-                    guard let textureContent = try? await sceneEffectTextureContent(
-                        texturePath: texturePath,
-                        store: store)
+                    guard
+                        let textureContent = try? await sceneEffectTextureContent(
+                            texturePath: texturePath,
+                            store: store)
                     else {
                         continue
                     }
 
                     texturesByIndex[index] = textureContent
-                    if let metadata = sceneTextureResolutionMetadata(texturePath: texturePath, store: store) {
+                    if let metadata = sceneTextureResolutionMetadata(
+                        texturePath: texturePath, store: store)
+                    {
                         textureResolutionsByIndex[index] = metadata
                     }
                     if case .image(let image) = textureContent,
@@ -4315,26 +4329,27 @@ private final class SceneWallpaperModel: ObservableObject {
                 rawTextureReferences: rawTextureReferences,
                 resolvedTexturePaths: resolvedTexturePaths)
 
-            passes.append(SceneShaderRuntimePass(
-                index: index,
-                materialPath: materialPath,
-                shaderName: shaderName,
-                blendMode: materialPass.blendMode,
-                sourceBundle: sourceBundle,
-                preprocessedSources: preprocessResult.sourcesByStage,
-                reflection: preprocessResult.reflection,
-                mslTranslation: translation,
-                uniformLayout: uniformLayout,
-                uniformBindings: uniformBindings,
-                samplerBindings: samplerBindings,
-                combos: comboValues,
-                constants: constantValues,
-                rawTextureReferences: rawTextureReferences,
-                resolvedTexturePaths: resolvedTexturePaths,
-                textureContentsByIndex: textureContentsByIndex))
+            passes.append(
+                SceneShaderRuntimePass(
+                    index: index,
+                    materialPath: materialPath,
+                    shaderName: shaderName,
+                    blendMode: materialPass.blendMode,
+                    sourceBundle: sourceBundle,
+                    preprocessedSources: preprocessResult.sourcesByStage,
+                    reflection: preprocessResult.reflection,
+                    mslTranslation: translation,
+                    uniformLayout: uniformLayout,
+                    uniformBindings: uniformBindings,
+                    samplerBindings: samplerBindings,
+                    combos: comboValues,
+                    constants: constantValues,
+                    rawTextureReferences: rawTextureReferences,
+                    resolvedTexturePaths: resolvedTexturePaths,
+                    textureContentsByIndex: textureContentsByIndex))
         }
 
-            return passes
+        return passes
     }
 
     private func mergedShaderTextureReferences(
@@ -4637,9 +4652,10 @@ private final class SceneWallpaperModel: ObservableObject {
         for texturePath in textureCandidates {
             let normalizedPath = texturePath.lowercased()
             guard seenTexturePaths.insert(normalizedPath).inserted else { continue }
-            guard case .image(let image) = try? await makeLayerContent(
-                texturePath: texturePath,
-                store: store)
+            guard
+                case .image(let image) = try? await makeLayerContent(
+                    texturePath: texturePath,
+                    store: store)
             else {
                 continue
             }
@@ -4725,7 +4741,7 @@ private final class SceneWallpaperModel: ObservableObject {
                 }
                 let lum =
                     (Double(color.redComponent) * 0.299 + Double(color.greenComponent) * 0.587
-                    + Double(color.blueComponent) * 0.114)
+                        + Double(color.blueComponent) * 0.114)
                 luminanceSum += lum
                 luminanceSquaredSum += lum * lum
                 sampleCount += 1
@@ -5016,7 +5032,8 @@ private final class SceneWallpaperModel: ObservableObject {
         }
 
         for candidate in prioritized.prefix(maxTracks) {
-            let trackSettings = audioSettings.trackSettings[candidate.id] ?? SceneAudioTrackSettings()
+            let trackSettings =
+                audioSettings.trackSettings[candidate.id] ?? SceneAudioTrackSettings()
             let combinedVolume = max(0, min(1, candidate.defaultVolume * trackSettings.volume))
             do {
                 let data = try store.data(for: candidate.path)
@@ -5049,7 +5066,8 @@ private final class SceneWallpaperModel: ObservableObject {
         if prioritized.count > maxTracks && maxTracks > 0 {
             diagnostics?.info(
                 "Audio",
-                "Prepared \(audioPlayers.count) track(s) (cap: \(maxTracks)); skipping additional scene sounds")
+                "Prepared \(audioPlayers.count) track(s) (cap: \(maxTracks)); skipping additional scene sounds"
+            )
         }
     }
 

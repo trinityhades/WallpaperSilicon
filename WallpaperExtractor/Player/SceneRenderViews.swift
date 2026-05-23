@@ -148,7 +148,9 @@ struct SceneRenderDebugPanel: View {
                             }
                             .pickerStyle(.menu)
 
-                            if let target = labLayerTargets.first(where: { $0.id == layerLabTargetID }) {
+                            if let target = labLayerTargets.first(where: {
+                                $0.id == layerLabTargetID
+                            }) {
                                 Text(target.detail)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -602,7 +604,8 @@ struct SceneCanvasView: View {
                             id: $0.id,
                             title: $0.layer.debugDisplayName,
                             detail: $0.layer.debugAssetPath ?? $0.id)
-                    })
+                    }
+                )
                 .padding(8)
             }
         }
@@ -626,7 +629,8 @@ struct SceneCanvasView: View {
     private func visibleLayerStates(at time: TimeInterval, scale: CGFloat)
         -> [SceneLayerFrameState]
     {
-        let canvasRect = CGRect(origin: .zero, size: document.canvasSize).insetBy(dx: -320, dy: -320)
+        let canvasRect = CGRect(origin: .zero, size: document.canvasSize).insetBy(
+            dx: -320, dy: -320)
         return document.layers.compactMap { layer in
             let geometry = layer.resolvedState(at: time, settings: debugSettings)
             let runtime = layer.runtimeState(at: time, settings: debugSettings)
@@ -705,13 +709,16 @@ struct SceneCanvasView: View {
     {
         guard let point else { return [] }
 
-        return layers
+        return
+            layers
             .sorted { lhs, rhs in lhs.layer.zIndex > rhs.layer.zIndex }
             .compactMap { state in
                 let center = CGPoint(
-                    x: (state.geometry.origin.x + state.runtime.offset.width + state.parallaxOffset.width)
+                    x: (state.geometry.origin.x + state.runtime.offset.width
+                        + state.parallaxOffset.width)
                         * scale,
-                    y: (state.geometry.origin.y + state.runtime.offset.height + state.parallaxOffset.height)
+                    y: (state.geometry.origin.y + state.runtime.offset.height
+                        + state.parallaxOffset.height)
                         * scale)
 
                 var local = CGPoint(x: point.x - center.x, y: point.y - center.y)
@@ -732,7 +739,9 @@ struct SceneCanvasView: View {
                     local.y *= -1
                 }
 
-                let hit = abs(local.x) <= state.layerSize.width / 2 && abs(local.y) <= state.layerSize.height / 2
+                let hit =
+                    abs(local.x) <= state.layerSize.width / 2
+                    && abs(local.y) <= state.layerSize.height / 2
                 return hit ? state.layer.hoverInfo : nil
             }
     }
@@ -1005,8 +1014,8 @@ private struct SceneHoverInspectorRow: View {
     }
 }
 
-private extension SceneRenderLayer {
-    var hoverInfo: SceneLayerHoverInfo {
+extension SceneRenderLayer {
+    fileprivate var hoverInfo: SceneLayerHoverInfo {
         let imageLabel: String
         if let debugAssetPath, !debugAssetPath.isEmpty {
             imageLabel = debugAssetPath
@@ -1024,7 +1033,7 @@ private extension SceneRenderLayer {
         }
 
         var masks: [String] = []
-            for entry in debugMaskPaths + effects.flatMap(\.maskPaths) {
+        for entry in debugMaskPaths + effects.flatMap(\.maskPaths) {
             guard !entry.isEmpty else { continue }
             if !masks.contains(entry) {
                 masks.append(entry)
@@ -1077,7 +1086,8 @@ private struct SceneLayerRenderLabView: View {
                     rasterizedEffects: rasterizedEffects,
                     overlayEffects: overlayEffects,
                     selectedEffect: selectedEffect,
-                    layerSize: layerSize)
+                    layerSize: layerSize
+                )
                 .padding(.vertical, 1)
             }
             .frame(width: 560, height: 700)
@@ -1195,7 +1205,8 @@ private struct SceneLayerRenderLabView: View {
                         ) {
                             ForEach(textureSlots, id: \.self) { slot in
                                 SceneLayerLabCard(title: "Texture \(slot)") {
-                                    SceneLayerLabTexturePreview(content: selectedEffect.textureContent(at: slot))
+                                    SceneLayerLabTexturePreview(
+                                        content: selectedEffect.textureContent(at: slot))
                                 }
                             }
                         }
@@ -1211,7 +1222,8 @@ private struct SceneLayerRenderLabView: View {
                             alignment: .leading,
                             spacing: 12
                         ) {
-                            ForEach(Array(selectedEffect.masks.enumerated()), id: \.offset) { index, mask in
+                            ForEach(Array(selectedEffect.masks.enumerated()), id: \.offset) {
+                                index, mask in
                                 SceneLayerLabCard(title: "Resolved mask \(index + 1)") {
                                     SceneLayerLabTexturePreview(image: mask)
                                 }
@@ -1223,7 +1235,9 @@ private struct SceneLayerRenderLabView: View {
                         }
                     }
 
-                    SceneLayerLabCard(title: "Selected effect result", subtitle: selectedEffect.source) {
+                    SceneLayerLabCard(
+                        title: "Selected effect result", subtitle: selectedEffect.source
+                    ) {
                         if let sourceImage = layer.labSourceImage {
                             SceneProcessedImageView(
                                 image: sourceImage,
@@ -1248,8 +1262,8 @@ private struct SceneLayerRenderLabView: View {
                     ForEach(Array(rasterizedEffects.enumerated()), id: \.offset) { index, effect in
                         SceneLayerLabCard(
                             title: "Effect \(index + 1)",
-                            subtitle: effect.source)
-                        {
+                            subtitle: effect.source
+                        ) {
                             if let sourceImage = layer.labSourceImage {
                                 SceneProcessedImageView(
                                     image: sourceImage,
@@ -1332,28 +1346,32 @@ private struct SceneLayerLabRawPreview: View {
             case .video(let url):
                 LoopingVideoView(url: url, muted: muted, videoGravity: .resize)
             case .text(let text):
-                Text(text.displayString(at: Date(), settings: SceneRenderDebugSettings(
-                    showBaseContent: true,
-                    showEffectOverlays: true,
-                    showParticles: true,
-                    showHoverInspector: false,
-                    showLayerLab: true,
-                    layerLabTargetID: "",
-                    layerLabEffectIndex: 0,
-                    forceNormalBlend: false,
-                    overlayStrength: 1,
-                    rayBlur: 0,
-                    cursorParallaxStrength: 0,
-                    colorAdjustmentStrength: 0,
-                    textScale: 1,
-                    playbackSpeed: 1,
-                    scriptRuntime: nil,
-                    effectTimingProfiler: nil,
-                    frameTimingProfiler: nil)))
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
+                Text(
+                    text.displayString(
+                        at: Date(),
+                        settings: SceneRenderDebugSettings(
+                            showBaseContent: true,
+                            showEffectOverlays: true,
+                            showParticles: true,
+                            showHoverInspector: false,
+                            showLayerLab: true,
+                            layerLabTargetID: "",
+                            layerLabEffectIndex: 0,
+                            forceNormalBlend: false,
+                            overlayStrength: 1,
+                            rayBlur: 0,
+                            cursorParallaxStrength: 0,
+                            colorAdjustmentStrength: 0,
+                            textScale: 1,
+                            playbackSpeed: 1,
+                            scriptRuntime: nil,
+                            effectTimingProfiler: nil,
+                            frameTimingProfiler: nil))
+                )
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1406,8 +1424,8 @@ private struct SceneLayerLabTexturePreview: View {
     }
 }
 
-private extension SceneRenderLayer {
-    var labSourceImage: NSImage? {
+extension SceneRenderLayer {
+    fileprivate var labSourceImage: NSImage? {
         switch content {
         case .image(let image):
             return image
@@ -1675,7 +1693,8 @@ struct SceneEffectOverlay: View {
             let overlayStart = DispatchTime.now().uptimeNanoseconds
             defer {
                 let elapsed = DispatchTime.now().uptimeNanoseconds &- overlayStart
-                settings.frameTimingProfiler?.record(stage: "overlay.canvas", elapsedNanoseconds: elapsed)
+                settings.frameTimingProfiler?.record(
+                    stage: "overlay.canvas", elapsedNanoseconds: elapsed)
             }
             for effect in effects {
                 let start = DispatchTime.now().uptimeNanoseconds
@@ -1692,7 +1711,8 @@ struct SceneEffectOverlay: View {
                     continue
                 }
                 let elapsed = DispatchTime.now().uptimeNanoseconds &- start
-                settings.effectTimingProfiler?.record(kind: effect.kind, elapsedNanoseconds: elapsed)
+                settings.effectTimingProfiler?.record(
+                    kind: effect.kind, elapsedNanoseconds: elapsed)
             }
         }
         .allowsHitTesting(false)
@@ -1809,7 +1829,9 @@ struct SceneEffectOverlay: View {
                 let baseSamples = max(3, Int(3 + round(settings.rayBlur * 2)))
                 let samples = max(
                     2,
-                    Int((Double(baseSamples) * settings.adaptiveRaySampleScale).rounded(.toNearestOrAwayFromZero)))
+                    Int(
+                        (Double(baseSamples) * settings.adaptiveRaySampleScale).rounded(
+                            .toNearestOrAwayFromZero)))
                 for sample in 0..<samples {
                     let t = samples == 1 ? 0 : Double(sample) / Double(samples - 1)
                     var localContext = context
