@@ -1509,12 +1509,14 @@ struct SceneWallpaperPlayerView: View {
 
     @StateObject private var model = SceneWallpaperModel()
     @StateObject private var scriptRuntime = SceneScriptRuntime()
+    @StateObject private var effectTimingProfiler = SceneEffectTimingProfiler()
+    @StateObject private var frameTimingProfiler = SceneFrameTimingProfiler()
     @State private var showingDebugPanel = false
     @AppStorage("sceneRenderShowBaseContent") private var showBaseContent = true
     @AppStorage("sceneRenderShowEffectOverlays") private var showEffectOverlays = true
     @AppStorage("sceneRenderShowParticles") private var showParticles = true
     @AppStorage("sceneRenderShowHoverInspector") private var showHoverInspector = false
-    @AppStorage("sceneRenderShowLayerLab") private var showLayerLab = true
+    @AppStorage("sceneRenderShowLayerLab") private var showLayerLab = false
     @AppStorage("sceneRenderLayerLabTargetID") private var layerLabTargetID = ""
     @AppStorage("sceneRenderLayerLabEffectIndex") private var layerLabEffectIndex = 0
     @AppStorage("sceneRenderForceNormalBlend") private var forceNormalBlend = false
@@ -1575,6 +1577,8 @@ struct SceneWallpaperPlayerView: View {
                     audioSettings: $audioSettings,
                     audioTracks: model.audioTracks,
                     scriptRuntime: scriptRuntime,
+                    effectTimingProfiler: effectTimingProfiler,
+                    frameTimingProfiler: frameTimingProfiler,
                     reset: resetDebugSettings
                 )
             }
@@ -1628,16 +1632,40 @@ struct SceneWallpaperPlayerView: View {
         if showDebugUI {
             return 30
         }
-        return min(60, max(12, wallpaperFPS))
+        let requestedFrameRate = min(60, max(12, wallpaperFPS))
+        return min(requestedFrameRate, normalPlaybackFrameCap)
+    }
+
+    private var normalPlaybackFrameCap: Double {
+        guard case .loaded(let document) = model.state else {
+            return 45
+        }
+        let complexityScore =
+            document.layers.count
+            + (document.effectCount * 2)
+            + (document.videoLayerCount * 4)
+            + (document.particleSystems.count * 3)
+
+        if complexityScore >= 120 {
+            return 24
+        }
+        if complexityScore >= 70 {
+            return 30
+        }
+        if complexityScore >= 35 {
+            return 40
+        }
+        return 50
     }
 
     private var debugSettings: SceneRenderDebugSettings {
-        SceneRenderDebugSettings(
+        let debugPanelExpanded = showDebugUI && showingDebugPanel
+        return SceneRenderDebugSettings(
             showBaseContent: showBaseContent,
             showEffectOverlays: showEffectOverlays,
             showParticles: showParticles,
-            showHoverInspector: showDebugUI ? showHoverInspector : false,
-            showLayerLab: showDebugUI ? showLayerLab : false,
+            showHoverInspector: debugPanelExpanded ? showHoverInspector : false,
+            showLayerLab: debugPanelExpanded ? showLayerLab : false,
             layerLabTargetID: layerLabTargetID,
             layerLabEffectIndex: layerLabEffectIndex,
             forceNormalBlend: forceNormalBlend,
@@ -1647,7 +1675,9 @@ struct SceneWallpaperPlayerView: View {
             colorAdjustmentStrength: colorAdjustmentStrength,
             textScale: textScale,
             playbackSpeed: max(0, playbackSpeed),
-            scriptRuntime: scriptRuntime)
+            scriptRuntime: scriptRuntime,
+            effectTimingProfiler: effectTimingProfiler,
+            frameTimingProfiler: frameTimingProfiler)
     }
 
     private var labLayerTargets: [SceneLayerLabTarget] {
@@ -1701,7 +1731,7 @@ struct SceneWallpaperPlayerView: View {
         showEffectOverlays = true
         showParticles = true
         showHoverInspector = false
-        showLayerLab = true
+        showLayerLab = false
         layerLabTargetID = ""
         layerLabEffectIndex = 0
         forceNormalBlend = false
@@ -1713,6 +1743,8 @@ struct SceneWallpaperPlayerView: View {
         playbackSpeed = 1.0
         textureSelectionModeRaw = SceneTextureSelectionMode.automatic.rawValue
         scriptRuntime.resetControlValues()
+        effectTimingProfiler.reset()
+        frameTimingProfiler.reset()
     }
 }
 

@@ -196,7 +196,9 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             colorAdjustmentStrength: 0.35,
             textScale: 1,
             playbackSpeed: 1.0,
-            scriptRuntime: nil)
+            scriptRuntime: nil,
+            effectTimingProfiler: nil,
+            frameTimingProfiler: nil)
 
         func update(
             image: NSImage,
@@ -237,6 +239,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             }
 
             let drawableSize = drawableSize(for: view)
+            let ciBuildStart = DispatchTime.now().uptimeNanoseconds
             let ciImage = SceneMaskedImageRenderer.renderCIImage(
                 image: image,
                 baseMaskImage: baseMaskImage,
@@ -246,13 +249,23 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 targetSize: drawableSize,
                 time: time,
                 settings: settings)
+            let ciBuildElapsed = DispatchTime.now().uptimeNanoseconds &- ciBuildStart
+            settings.frameTimingProfiler?.record(
+                stage: "image.ci.build",
+                elapsedNanoseconds: ciBuildElapsed)
+
             let bounds = CGRect(origin: .zero, size: drawableSize)
+            let ciRenderStart = DispatchTime.now().uptimeNanoseconds
             ciContext.render(
                 ciImage,
                 to: drawable.texture,
                 commandBuffer: commandBuffer,
                 bounds: bounds,
                 colorSpace: colorSpace)
+            let ciRenderElapsed = DispatchTime.now().uptimeNanoseconds &- ciRenderStart
+            settings.frameTimingProfiler?.record(
+                stage: "image.ci.render",
+                elapsedNanoseconds: ciRenderElapsed)
             commandBuffer.present(drawable)
             commandBuffer.commit()
         }
@@ -311,40 +324,60 @@ enum SceneMaskedImageRenderer {
         let processingScale = recommendedProcessingScale(
             effects: effects,
             renderSize: renderSize)
+        let adaptiveScale = settings.adaptiveImageProcessingScale
+        let effectiveProcessingScale = min(processingScale, adaptiveScale)
         let processingSize = CGSize(
-            width: max(1, (renderSize.width * processingScale).rounded()),
-            height: max(1, (renderSize.height * processingScale).rounded()))
+            width: max(1, (renderSize.width * effectiveProcessingScale).rounded()),
+            height: max(1, (renderSize.height * effectiveProcessingScale).rounded()))
         let processingExtent = CGRect(origin: .zero, size: processingSize)
         var current = resized(sourceImage, to: processingExtent)
 
         for effect in effects where effect.visible {
             if effect.hasAuthoritativeShaderPasses {
-                current = applyAuthoritativeShaderPasses(
-                    to: current,
-                    effect: effect,
-                    time: time,
-                    settings: settings)
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyAuthoritativeShaderPasses(
+                        to: current,
+                        effect: effect,
+                        time: time,
+                        settings: settings)
+                }
                 continue
             }
             switch effect.kind {
             case .blend:
-                current = applyBlend(to: current, effect: effect, time: time, settings: settings)
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyBlend(to: current, effect: effect, time: time, settings: settings)
+                }
             case .water:
-                current = applyWater(to: current, effect: effect, time: time, settings: settings)
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyWater(to: current, effect: effect, time: time, settings: settings)
+                }
             case .waterFlow:
-                current = applyWaterFlow(
-                    to: current, effect: effect, time: time, settings: settings)
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyWaterFlow(
+                        to: current, effect: effect, time: time, settings: settings)
+                }
             case .foliage:
-                current = applyFoliage(to: current, effect: effect, time: time, settings: settings)
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyFoliage(to: current, effect: effect, time: time, settings: settings)
+                }
             case .iris:
-                current = applyIris(to: current, effect: effect, time: time, settings: settings)
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyIris(to: current, effect: effect, time: time, settings: settings)
+                }
             case .refraction:
-                current = applyRefraction(
-                    to: current, effect: effect, time: time, settings: settings)
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyRefraction(
+                        to: current, effect: effect, time: time, settings: settings)
+                }
             case .xray:
-                current = applyXRay(to: current, effect: effect, time: time, settings: settings)
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyXRay(to: current, effect: effect, time: time, settings: settings)
+                }
             case .godRays, .lightShafts:
-                current = applyGodRays(to: current, effect: effect, time: time, settings: settings)
+                current = timedEffect(effect: effect, settings: settings) {
+                    applyGodRays(to: current, effect: effect, time: time, settings: settings)
+                }
             default:
                 continue
             }
@@ -358,11 +391,26 @@ enum SceneMaskedImageRenderer {
             current = masked
         }
 
-        if processingScale < 0.999 {
+        if effectiveProcessingScale < 0.999 {
             current = resized(current, to: extent)
         }
 
         return current.cropped(to: extent)
+    }
+
+    private static func timedEffect(
+        effect: SceneEffectInstance,
+        settings: SceneRenderDebugSettings,
+        operation: () -> CIImage
+    ) -> CIImage {
+        guard let profiler = settings.effectTimingProfiler else {
+            return operation()
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let result = operation()
+        let elapsed = DispatchTime.now().uptimeNanoseconds &- start
+        profiler.record(kind: effect.kind, elapsedNanoseconds: elapsed)
+        return result
     }
 
     private static func recommendedProcessingScale(

@@ -80,6 +80,322 @@ final class ScenePlayerDiagnostics: ObservableObject {
     }
 }
 
+struct SceneEffectTimingEntry: Identifiable {
+    let id: String
+    let averageMilliseconds: Double
+    let share: Double
+    let samples: Int
+}
+
+final class SceneEffectTimingProfiler: ObservableObject {
+    @Published private(set) var topEntries: [SceneEffectTimingEntry] = []
+
+    private struct SampleStats {
+        var emaNanoseconds: Double
+        var samples: Int
+    }
+
+    private let lock = NSLock()
+    private var statsByID: [String: SampleStats] = [:]
+    private var lastPublishNanoseconds: UInt64 = 0
+    private var isPublishing = false
+
+    private let smoothingFactor = 0.18
+    private let publishIntervalNanoseconds: UInt64 = 250_000_000
+
+    func record(kind: SceneEffectKind, elapsedNanoseconds: UInt64) {
+        record(id: kind.timingLabel, elapsedNanoseconds: elapsedNanoseconds)
+    }
+
+    func record(id: String, elapsedNanoseconds: UInt64) {
+        guard elapsedNanoseconds > 0, !id.isEmpty else { return }
+
+        let now = DispatchTime.now().uptimeNanoseconds
+        var snapshotToPublish: [SceneEffectTimingEntry]? = nil
+
+        lock.lock()
+        if let existing = statsByID[id] {
+            let elapsed = Double(elapsedNanoseconds)
+            let smoothed =
+                (existing.emaNanoseconds * (1 - smoothingFactor))
+                + (elapsed * smoothingFactor)
+            statsByID[id] = SampleStats(
+                emaNanoseconds: smoothed,
+                samples: min(existing.samples + 1, 100_000))
+        } else {
+            statsByID[id] = SampleStats(emaNanoseconds: Double(elapsedNanoseconds), samples: 1)
+        }
+
+        let shouldPublish =
+            !isPublishing
+            && (now &- lastPublishNanoseconds >= publishIntervalNanoseconds)
+        if shouldPublish {
+            isPublishing = true
+            lastPublishNanoseconds = now
+            snapshotToPublish = snapshotLocked()
+        }
+        lock.unlock()
+
+        guard let snapshotToPublish else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.topEntries = snapshotToPublish
+            self.lock.lock()
+            self.isPublishing = false
+            self.lock.unlock()
+        }
+    }
+
+    func reset() {
+        lock.lock()
+        statsByID.removeAll()
+        lastPublishNanoseconds = 0
+        isPublishing = false
+        lock.unlock()
+        topEntries = []
+    }
+
+    private func snapshotLocked() -> [SceneEffectTimingEntry] {
+        let total = statsByID.values.reduce(0.0) { $0 + $1.emaNanoseconds }
+        guard total > 0 else { return [] }
+
+        return statsByID
+            .map { id, stats in
+                SceneEffectTimingEntry(
+                    id: id,
+                    averageMilliseconds: stats.emaNanoseconds / 1_000_000,
+                    share: stats.emaNanoseconds / total,
+                    samples: stats.samples)
+            }
+            .sorted { $0.averageMilliseconds > $1.averageMilliseconds }
+            .prefix(8)
+            .map { $0 }
+    }
+}
+
+struct SceneFrameTimingEntry: Identifiable {
+    let id: String
+    let averageMilliseconds: Double
+    let share: Double
+    let samples: Int
+}
+
+final class SceneFrameTimingProfiler: ObservableObject {
+    @Published private(set) var frameAverageMilliseconds: Double = 0
+    @Published private(set) var cadenceFrameMilliseconds: Double = 0
+    @Published private(set) var cadenceFPS: Double = 0
+    @Published private(set) var stageEntries: [SceneFrameTimingEntry] = []
+
+    private struct SampleStats {
+        var emaNanoseconds: Double
+        var samples: Int
+    }
+
+    private struct Snapshot {
+        let frameAverageMilliseconds: Double
+        let cadenceFrameMilliseconds: Double
+        let stageEntries: [SceneFrameTimingEntry]
+    }
+
+    private let lock = NSLock()
+    private var stageStats: [String: SampleStats] = [:]
+    private var frameStats = SampleStats(emaNanoseconds: 0, samples: 0)
+    private var cadenceStats = SampleStats(emaNanoseconds: 0, samples: 0)
+    private var lastTickSeconds: TimeInterval?
+    private var lastPublishNanoseconds: UInt64 = 0
+    private var isPublishing = false
+
+    private let smoothingFactor = 0.2
+    private let publishIntervalNanoseconds: UInt64 = 250_000_000
+
+    func recordFrame(elapsedNanoseconds: UInt64) {
+        recordSample(id: "frame", elapsedNanoseconds: elapsedNanoseconds, isFrameSample: true)
+    }
+
+    func recordTick(timestampSeconds: TimeInterval) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        var snapshot: Snapshot? = nil
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let lastTickSeconds {
+            let delta = timestampSeconds - lastTickSeconds
+            if delta > 0, delta < 1 {
+                let elapsedNanoseconds = UInt64(delta * 1_000_000_000)
+                cadenceStats = updatedStats(cadenceStats, elapsedNanoseconds: elapsedNanoseconds)
+            }
+        }
+        self.lastTickSeconds = timestampSeconds
+
+        let shouldPublish =
+            !isPublishing
+            && (now &- lastPublishNanoseconds >= publishIntervalNanoseconds)
+        if shouldPublish {
+            isPublishing = true
+            lastPublishNanoseconds = now
+            snapshot = snapshotLocked()
+        }
+
+        guard let snapshot else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.frameAverageMilliseconds = snapshot.frameAverageMilliseconds
+            self.cadenceFrameMilliseconds = snapshot.cadenceFrameMilliseconds
+            self.cadenceFPS = snapshot.cadenceFrameMilliseconds > 0
+                ? 1_000 / snapshot.cadenceFrameMilliseconds
+                : 0
+            self.stageEntries = snapshot.stageEntries
+            self.lock.lock()
+            self.isPublishing = false
+            self.lock.unlock()
+        }
+    }
+
+    func record(stage: String, elapsedNanoseconds: UInt64) {
+        guard !stage.isEmpty else { return }
+        recordSample(id: stage, elapsedNanoseconds: elapsedNanoseconds, isFrameSample: false)
+    }
+
+    func reset() {
+        lock.lock()
+        stageStats.removeAll()
+        frameStats = SampleStats(emaNanoseconds: 0, samples: 0)
+        cadenceStats = SampleStats(emaNanoseconds: 0, samples: 0)
+        lastTickSeconds = nil
+        lastPublishNanoseconds = 0
+        isPublishing = false
+        lock.unlock()
+        frameAverageMilliseconds = 0
+        cadenceFrameMilliseconds = 0
+        cadenceFPS = 0
+        stageEntries = []
+    }
+
+    private func recordSample(id: String, elapsedNanoseconds: UInt64, isFrameSample: Bool) {
+        guard elapsedNanoseconds > 0 else { return }
+
+        let now = DispatchTime.now().uptimeNanoseconds
+        var snapshot: Snapshot? = nil
+
+        lock.lock()
+        if isFrameSample {
+            frameStats = updatedStats(frameStats, elapsedNanoseconds: elapsedNanoseconds)
+        } else {
+            let existing = stageStats[id] ?? SampleStats(emaNanoseconds: 0, samples: 0)
+            stageStats[id] = updatedStats(existing, elapsedNanoseconds: elapsedNanoseconds)
+        }
+
+        let shouldPublish =
+            !isPublishing
+            && (now &- lastPublishNanoseconds >= publishIntervalNanoseconds)
+        if shouldPublish {
+            isPublishing = true
+            lastPublishNanoseconds = now
+            snapshot = snapshotLocked()
+        }
+        lock.unlock()
+
+        guard let snapshot else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.frameAverageMilliseconds = snapshot.frameAverageMilliseconds
+            self.cadenceFrameMilliseconds = snapshot.cadenceFrameMilliseconds
+            self.cadenceFPS = snapshot.cadenceFrameMilliseconds > 0
+                ? 1_000 / snapshot.cadenceFrameMilliseconds
+                : 0
+            self.stageEntries = snapshot.stageEntries
+            self.lock.lock()
+            self.isPublishing = false
+            self.lock.unlock()
+        }
+    }
+
+    private func updatedStats(_ stats: SampleStats, elapsedNanoseconds: UInt64) -> SampleStats {
+        let elapsed = Double(elapsedNanoseconds)
+        if stats.samples == 0 {
+            return SampleStats(emaNanoseconds: elapsed, samples: 1)
+        }
+        let smoothed =
+            (stats.emaNanoseconds * (1 - smoothingFactor))
+            + (elapsed * smoothingFactor)
+        return SampleStats(
+            emaNanoseconds: smoothed,
+            samples: min(stats.samples + 1, 100_000))
+    }
+
+    private func snapshotLocked() -> Snapshot {
+        let totalStageNanoseconds = stageStats.values.reduce(0.0) { $0 + $1.emaNanoseconds }
+        let entries: [SceneFrameTimingEntry] = stageStats
+            .map { stage, stats in
+                SceneFrameTimingEntry(
+                    id: stage,
+                    averageMilliseconds: stats.emaNanoseconds / 1_000_000,
+                    share: totalStageNanoseconds > 0 ? stats.emaNanoseconds / totalStageNanoseconds : 0,
+                    samples: stats.samples)
+            }
+            .sorted { $0.averageMilliseconds > $1.averageMilliseconds }
+            .prefix(8)
+            .map { $0 }
+
+        return Snapshot(
+            frameAverageMilliseconds: frameStats.emaNanoseconds / 1_000_000,
+            cadenceFrameMilliseconds: cadenceStats.emaNanoseconds / 1_000_000,
+            stageEntries: entries)
+    }
+}
+
+extension SceneEffectKind {
+    var timingLabel: String {
+        switch self {
+        case .shake:
+            return "shake"
+        case .pulse:
+            return "pulse"
+        case .scroll:
+            return "scroll"
+        case .water:
+            return "water"
+        case .waterFlow:
+            return "waterFlow"
+        case .foliage:
+            return "foliage"
+        case .blur:
+            return "blur"
+        case .tint:
+            return "tint"
+        case .vhs:
+            return "vhs"
+        case .filmGrain:
+            return "filmGrain"
+        case .shine:
+            return "shine"
+        case .godRays:
+            return "godRays"
+        case .lightShafts:
+            return "lightShafts"
+        case .iris:
+            return "iris"
+        case .refraction:
+            return "refraction"
+        case .blend:
+            return "blend"
+        case .nitro:
+            return "nitro"
+        case .spin:
+            return "spin"
+        case .chromatic:
+            return "chromatic"
+        case .contrast:
+            return "contrast"
+        case .xray:
+            return "xray"
+        case .generic:
+            return "generic"
+        }
+    }
+}
+
 enum SceneScriptPropertyKind: Equatable {
     case slider(min: Double, max: Double, integer: Bool)
     case checkbox

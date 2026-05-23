@@ -48,6 +48,75 @@ struct SceneRenderDebugSettings {
     let textScale: Double
     let playbackSpeed: Double
     let scriptRuntime: SceneScriptRuntime?
+    let effectTimingProfiler: SceneEffectTimingProfiler?
+    let frameTimingProfiler: SceneFrameTimingProfiler?
+
+    private var adaptiveBudgetMilliseconds: Double? {
+        guard let profiler = frameTimingProfiler else { return nil }
+        // Use real cadence first (includes GPU/presentation stalls), then CPU frame cost.
+        let cadence = profiler.cadenceFrameMilliseconds
+        let cpu = profiler.frameAverageMilliseconds
+        if cadence > 0 {
+            return max(cadence, cpu)
+        }
+        if cpu > 0 {
+            return cpu
+        }
+        return nil
+    }
+
+    private var adaptiveQualityLevel: Int {
+        guard let frameMs = adaptiveBudgetMilliseconds else {
+            return 0
+        }
+        if frameMs >= 40 {
+            return 3
+        }
+        if frameMs >= 32 {
+            return 2
+        }
+        if frameMs >= 24 {
+            return 1
+        }
+        return 0
+    }
+
+    var adaptiveParticleStride: Int {
+        switch adaptiveQualityLevel {
+        case 3:
+            return 3
+        case 2:
+            return 2
+        default:
+            return 1
+        }
+    }
+
+    var adaptiveRaySampleScale: Double {
+        switch adaptiveQualityLevel {
+        case 3:
+            return 0.5
+        case 2:
+            return 0.65
+        case 1:
+            return 0.8
+        default:
+            return 1.0
+        }
+    }
+
+    var adaptiveImageProcessingScale: CGFloat {
+        switch adaptiveQualityLevel {
+        case 3:
+            return 0.6
+        case 2:
+            return 0.75
+        case 1:
+            return 0.88
+        default:
+            return 1.0
+        }
+    }
 }
 
 struct SceneSceneSettings {

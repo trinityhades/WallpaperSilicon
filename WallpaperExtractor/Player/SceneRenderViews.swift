@@ -88,6 +88,8 @@ struct SceneRenderDebugPanel: View {
     @Binding var audioSettings: SceneAudioSettings
     let audioTracks: [SceneAudioTrackDescriptor]
     @ObservedObject var scriptRuntime: SceneScriptRuntime
+    @ObservedObject var effectTimingProfiler: SceneEffectTimingProfiler
+    @ObservedObject var frameTimingProfiler: SceneFrameTimingProfiler
     let reset: () -> Void
 
     var body: some View {
@@ -196,6 +198,10 @@ struct SceneRenderDebugPanel: View {
 
                         SceneAudioControlPanel(audioSettings: $audioSettings, tracks: audioTracks)
 
+                        SceneFrameTimingSection(profiler: frameTimingProfiler)
+
+                        SceneEffectTimingSection(profiler: effectTimingProfiler)
+
                         SceneScriptDebugSection(runtime: scriptRuntime)
 
                         HStack {
@@ -266,6 +272,87 @@ struct SceneScriptDebugSection: View {
             } label: {
                 Label("Scene Scripts (\(runtime.controls.count))", systemImage: "curlybraces")
             }
+        }
+    }
+}
+
+struct SceneEffectTimingSection: View {
+    @ObservedObject var profiler: SceneEffectTimingProfiler
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                if profiler.topEntries.isEmpty {
+                    Text("Collecting samples...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(profiler.topEntries) { entry in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(entry.id)
+                                .font(.caption)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(String(format: "%.2f ms", entry.averageMilliseconds))
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.9))
+                            Text(String(format: "%.0f%%", entry.share * 100))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label("Effect timing", systemImage: "timer")
+        }
+    }
+}
+
+struct SceneFrameTimingSection: View {
+    @ObservedObject var profiler: SceneFrameTimingProfiler
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                if profiler.cadenceFrameMilliseconds > 0 {
+                    HStack(spacing: 10) {
+                        Text(String(format: "Cadence %.2f ms", profiler.cadenceFrameMilliseconds))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.92))
+                        Text(String(format: "%.1f fps", profiler.cadenceFPS))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("Collecting samples...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if profiler.frameAverageMilliseconds > 0 {
+                    Text(String(format: "CPU frame %.2f ms", profiler.frameAverageMilliseconds))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+
+                ForEach(profiler.stageEntries) { entry in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(entry.id)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(String(format: "%.2f ms", entry.averageMilliseconds))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.9))
+                        Text(String(format: "%.0f%%", entry.share * 100))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } label: {
+            Label("Frame timing", systemImage: "speedometer")
         }
     }
 }
@@ -388,154 +475,171 @@ struct SceneCanvasView: View {
     @State private var hoverLocation: CGPoint?
 
     var body: some View {
-        // Keep shader/image processing on a fixed cadence to avoid saturating CPU/GPU
-        // when high-resolution multi-pass effects are active.
-        let cadence = 1.0 / max(1, frameRate)
-        TimelineView(.periodic(from: .now, by: cadence)) { timeline in
-            let rawElapsed = timeline.date.timeIntervalSince(document.startedAt)
-            let elapsed = rawElapsed * max(0, debugSettings.playbackSpeed)
-            let cameraScale = CGFloat(document.cameraTransforms?.zoomScale ?? 1)
-            let sceneScale =
-                CGFloat(
-                    max(0.1, document.sceneSettings.zoomScale(at: elapsed, settings: debugSettings))
-                ) * cameraScale
-            let cameraOffset = document.cameraTransforms?.screenOffset ?? .zero
-            let cameraRoll = document.cameraTransforms?.rollRadians ?? 0
-
+        TimelineView(.periodic(from: Date(), by: 1.0 / max(1.0, frameRate))) { timeline in
             GeometryReader { proxy in
-                let fitScale = min(
-                    proxy.size.width / max(document.canvasSize.width, 1),
-                    proxy.size.height / max(document.canvasSize.height, 1))
-                let scaledSize = CGSize(
-                    width: document.canvasSize.width * fitScale,
-                    height: document.canvasSize.height * fitScale)
-                let shouldTrackHover = debugSettings.showHoverInspector
-                let visibleLayers = visibleLayers(at: elapsed)
-                let hoverInfos: [SceneLayerHoverInfo] =
-                    shouldTrackHover
-                    ? hoveredLayers(at: hoverLocation, scale: fitScale, time: elapsed)
-                    : []
-                let labLayer = selectedLabLayer(
-                    in: visibleLayers,
-                    targetID: debugSettings.layerLabTargetID)
+                sceneContent(proxy: proxy, timelineDate: timeline.date)
+            }
+        }
+    }
 
-                ZStack {
-                    Color.black
-                    ZStack {
-                        document.backgroundColor
-                        SceneLightingOverlay(
-                            ambientColor: document.sceneSettings.ambientColor,
-                            skylightColor: document.sceneSettings.skylightColor,
-                            fadeEnabled: document.sceneSettings.cameraFadeEnabled)
-                        ForEach(visibleLayers) { layer in
-                            SceneLayerView(
-                                layer: layer,
-                                canvasSize: document.canvasSize,
-                                sceneBackgroundColor: document.backgroundColor,
-                                scale: fitScale,
-                                time: elapsed,
-                                muted: muted,
-                                sceneSettings: document.sceneSettings,
-                                debugSettings: debugSettings)
-                        }
-                        if debugSettings.showParticles {
-                            ForEach(document.particleSystems) { system in
-                                SceneParticleSystemView(
-                                    system: system,
-                                    canvasSize: document.canvasSize,
-                                    scale: fitScale,
-                                    time: elapsed)
-                            }
-                        }
-                    }
-                    .frame(width: scaledSize.width, height: scaledSize.height)
-                    .clipped()
-                    .contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        guard shouldTrackHover else { return }
-                        switch phase {
-                        case .active(let location):
-                            hoverLocation = location
-                        case .ended:
-                            hoverLocation = nil
-                        }
-                    }
-                    .onTapGesture {
-                        guard debugSettings.showHoverInspector else { return }
-                        copyHoverInfoToClipboard(hoverInfos)
-                    }
+    private func sceneContent(proxy: GeometryProxy, timelineDate: Date) -> some View {
+        let frameStart = DispatchTime.now().uptimeNanoseconds
+        debugSettings.frameTimingProfiler?.recordTick(
+            timestampSeconds: timelineDate.timeIntervalSinceReferenceDate)
+        let rawElapsed = timelineDate.timeIntervalSince(document.startedAt)
+        let elapsed = rawElapsed * max(0, debugSettings.playbackSpeed)
+        let cameraScale = CGFloat(document.cameraTransforms?.zoomScale ?? 1)
+        let sceneScale =
+            CGFloat(
+                max(
+                    0.1,
+                    document.sceneSettings.zoomScale(at: elapsed, settings: debugSettings)
+                )) * cameraScale
+        let cameraOffset = document.cameraTransforms?.screenOffset ?? .zero
+        let cameraRoll = document.cameraTransforms?.rollRadians ?? 0
 
+        let fitScale = min(
+            proxy.size.width / max(document.canvasSize.width, 1),
+            proxy.size.height / max(document.canvasSize.height, 1))
+        let scaledSize = CGSize(
+            width: document.canvasSize.width * fitScale,
+            height: document.canvasSize.height * fitScale)
+        let shouldTrackHover = debugSettings.showHoverInspector
+        let visibleLayers = timedStage("layers.resolve") {
+            visibleLayerStates(at: elapsed, scale: fitScale)
+        }
+        let hoverInfos: [SceneLayerHoverInfo] =
+            shouldTrackHover
+            ? timedStage("hover.hitTest") {
+                hoveredLayers(at: hoverLocation, scale: fitScale, layers: visibleLayers)
+            }
+            : []
+        let labLayer = selectedLabLayer(
+            in: visibleLayers,
+            targetID: debugSettings.layerLabTargetID)
+
+        let frameElapsed = DispatchTime.now().uptimeNanoseconds &- frameStart
+        debugSettings.frameTimingProfiler?.recordFrame(elapsedNanoseconds: frameElapsed)
+
+        return ZStack {
+            Color.black
+            ZStack {
+                document.backgroundColor
+                SceneLightingOverlay(
+                    ambientColor: document.sceneSettings.ambientColor,
+                    skylightColor: document.sceneSettings.skylightColor,
+                    fadeEnabled: document.sceneSettings.cameraFadeEnabled)
+                ForEach(visibleLayers) { layer in
+                    SceneLayerView(
+                        state: layer,
+                        canvasSize: document.canvasSize,
+                        sceneBackgroundColor: document.backgroundColor,
+                        scale: fitScale,
+                        time: elapsed,
+                        muted: muted,
+                        sceneSettings: document.sceneSettings,
+                        debugSettings: debugSettings)
                 }
-                .rotationEffect(.radians(cameraRoll), anchor: .center)
-                .scaleEffect(sceneScale, anchor: .center)
-                .offset(
-                    x: cameraOffset.width * fitScale * 0.02,
-                    y: cameraOffset.height * fitScale * 0.02
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .topTrailing) {
-                    if debugSettings.showHoverInspector {
-                        SceneHoverInspectorView(infos: hoverInfos)
-                            .padding(8)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .overlay(alignment: .bottomLeading) {
-                    if debugSettings.showLayerLab, let labLayer {
-                        SceneLayerRenderLabView(
-                            layer: labLayer,
+                if debugSettings.showParticles {
+                    ForEach(document.particleSystems) { system in
+                        SceneParticleSystemView(
+                            system: system,
                             canvasSize: document.canvasSize,
-                            sceneBackgroundColor: document.backgroundColor,
                             scale: fitScale,
                             time: elapsed,
-                            muted: muted,
-                            sceneSettings: document.sceneSettings,
-                            debugSettings: debugSettings,
-                            layerLabTargetID: $layerLabTargetID,
-                            layerLabEffectIndex: $layerLabEffectIndex,
-                            labLayerTargets: visibleLayers.map {
-                                SceneLayerLabTarget(
-                                    id: $0.id,
-                                    title: $0.debugDisplayName,
-                                    detail: $0.debugAssetPath ?? $0.id)
-                            })
-                        .padding(8)
+                            frameTimingProfiler: debugSettings.frameTimingProfiler,
+                            particleStride: debugSettings.adaptiveParticleStride)
                     }
                 }
-                .onChange(of: debugSettings.showHoverInspector) { _, enabled in
-                    if !enabled {
-                        hoverLocation = nil
-                    }
+            }
+            .frame(width: scaledSize.width, height: scaledSize.height)
+            .clipped()
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                guard shouldTrackHover else { return }
+                switch phase {
+                case .active(let location):
+                    hoverLocation = location
+                case .ended:
+                    hoverLocation = nil
                 }
+            }
+            .onTapGesture {
+                guard debugSettings.showHoverInspector else { return }
+                copyHoverInfoToClipboard(hoverInfos)
+            }
+
+        }
+        .rotationEffect(.radians(cameraRoll), anchor: .center)
+        .scaleEffect(sceneScale, anchor: .center)
+        .offset(
+            x: cameraOffset.width * fitScale * 0.02,
+            y: cameraOffset.height * fitScale * 0.02
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topTrailing) {
+            if debugSettings.showHoverInspector {
+                SceneHoverInspectorView(infos: hoverInfos)
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if debugSettings.showLayerLab, let labLayer {
+                SceneLayerRenderLabView(
+                    state: labLayer,
+                    canvasSize: document.canvasSize,
+                    sceneBackgroundColor: document.backgroundColor,
+                    scale: fitScale,
+                    time: elapsed,
+                    muted: muted,
+                    sceneSettings: document.sceneSettings,
+                    debugSettings: debugSettings,
+                    layerLabTargetID: $layerLabTargetID,
+                    layerLabEffectIndex: $layerLabEffectIndex,
+                    labLayerTargets: visibleLayers.map {
+                        SceneLayerLabTarget(
+                            id: $0.id,
+                            title: $0.layer.debugDisplayName,
+                            detail: $0.layer.debugAssetPath ?? $0.id)
+                    })
+                .padding(8)
+            }
+        }
+        .onChange(of: debugSettings.showHoverInspector) { _, enabled in
+            if !enabled {
+                hoverLocation = nil
             }
         }
     }
 
     private func selectedLabLayer(
-        in layers: [SceneRenderLayer],
+        in layers: [SceneLayerFrameState],
         targetID: String
-    ) -> SceneRenderLayer? {
+    ) -> SceneLayerFrameState? {
         if let targetLayer = layers.first(where: { $0.id == targetID }) {
             return targetLayer
         }
         return layers.first
     }
 
-    private func visibleLayers(at time: TimeInterval) -> [SceneRenderLayer] {
+    private func visibleLayerStates(at time: TimeInterval, scale: CGFloat)
+        -> [SceneLayerFrameState]
+    {
         let canvasRect = CGRect(origin: .zero, size: document.canvasSize).insetBy(dx: -320, dy: -320)
-        return document.layers.filter { layer in
+        return document.layers.compactMap { layer in
             let geometry = layer.resolvedState(at: time, settings: debugSettings)
             let runtime = layer.runtimeState(at: time, settings: debugSettings)
 
             // Skip fully faded or degenerate layers.
             if geometry.opacity * runtime.opacity <= 0.001 {
-                return false
+                return nil
             }
 
             let width = abs(geometry.size.width * runtime.scale.width)
             let height = abs(geometry.size.height * runtime.scale.height)
             if width < 0.5 || height < 0.5 {
-                return false
+                return nil
             }
 
             let parallaxOffset = document.sceneSettings.parallaxOffset(
@@ -554,52 +658,82 @@ struct SceneCanvasView: View {
                 y: center.y - halfHeight,
                 width: halfWidth * 2,
                 height: halfHeight * 2)
-            return layerRect.intersects(canvasRect)
+            guard layerRect.intersects(canvasRect) else { return nil }
+
+            let layerSize = CGSize(
+                width: max(1, abs(geometry.size.width * runtime.scale.width * scale)),
+                height: max(1, abs(geometry.size.height * runtime.scale.height * scale)))
+            let baseTextSize = CGSize(
+                width: max(1, layer.fallbackSize.width * scale),
+                height: max(1, layer.fallbackSize.height * scale))
+            let rasterizedEffects = layer.rasterizedEffects(
+                showEffectOverlays: debugSettings.showEffectOverlays)
+            let overlayEffects = layer.overlayEffects(
+                showEffectOverlays: debugSettings.showEffectOverlays)
+
+            return SceneLayerFrameState(
+                layer: layer,
+                geometry: geometry,
+                runtime: runtime,
+                layerSize: layerSize,
+                textLayerScale: CGSize(
+                    width: layerSize.width / baseTextSize.width,
+                    height: layerSize.height / baseTextSize.height),
+                rasterizedEffects: rasterizedEffects,
+                overlayEffects: overlayEffects,
+                parallaxOffset: parallaxOffset,
+                bloomParameters: document.sceneSettings.bloomParameters(
+                    for: layerSize,
+                    at: time,
+                    settings: debugSettings),
+                usesPlatformViewContent: {
+                    switch layer.content {
+                    case .video:
+                        return true
+                    case .image:
+                        return !rasterizedEffects.isEmpty || layer.baseMaskImage != nil
+                            || layer.copyBackground
+                    case .puppet, .text:
+                        return false
+                    }
+                }())
         }
     }
 
-    private func hoveredLayers(at point: CGPoint?, scale: CGFloat, time: TimeInterval)
+    private func hoveredLayers(at point: CGPoint?, scale: CGFloat, layers: [SceneLayerFrameState])
         -> [SceneLayerHoverInfo]
     {
         guard let point else { return [] }
 
-        return document.layers
-            .sorted { lhs, rhs in lhs.zIndex > rhs.zIndex }
-            .compactMap { layer in
-                let geometry = layer.resolvedState(at: time, settings: debugSettings)
-                let runtime = layer.runtimeState(at: time, settings: debugSettings)
-                let layerSize = CGSize(
-                    width: max(1, abs(geometry.size.width * runtime.scale.width * scale)),
-                    height: max(1, abs(geometry.size.height * runtime.scale.height * scale)))
-                let parallaxOffset = document.sceneSettings.parallaxOffset(
-                    for: layer,
-                    canvasSize: document.canvasSize,
-                    at: time,
-                    settings: debugSettings)
+        return layers
+            .sorted { lhs, rhs in lhs.layer.zIndex > rhs.layer.zIndex }
+            .compactMap { state in
                 let center = CGPoint(
-                    x: (geometry.origin.x + runtime.offset.width + parallaxOffset.width) * scale,
-                    y: (geometry.origin.y + runtime.offset.height + parallaxOffset.height) * scale)
+                    x: (state.geometry.origin.x + state.runtime.offset.width + state.parallaxOffset.width)
+                        * scale,
+                    y: (state.geometry.origin.y + state.runtime.offset.height + state.parallaxOffset.height)
+                        * scale)
 
                 var local = CGPoint(x: point.x - center.x, y: point.y - center.y)
-                local.x -= layer.cropOffset.width * scale
-                local.y -= -layer.cropOffset.height * scale
+                local.x -= state.layer.cropOffset.width * scale
+                local.y -= -state.layer.cropOffset.height * scale
 
-                let angle = -(geometry.rotation + runtime.rotation)
+                let angle = -(state.geometry.rotation + state.runtime.rotation)
                 let cosA = cos(angle)
                 let sinA = sin(angle)
                 local = CGPoint(
                     x: local.x * cosA - local.y * sinA,
                     y: local.x * sinA + local.y * cosA)
 
-                if geometry.flipX {
+                if state.geometry.flipX {
                     local.x *= -1
                 }
-                if geometry.flipY {
+                if state.geometry.flipY {
                     local.y *= -1
                 }
 
-                let hit = abs(local.x) <= layerSize.width / 2 && abs(local.y) <= layerSize.height / 2
-                return hit ? layer.hoverInfo : nil
+                let hit = abs(local.x) <= state.layerSize.width / 2 && abs(local.y) <= state.layerSize.height / 2
+                return hit ? state.layer.hoverInfo : nil
             }
     }
 
@@ -618,6 +752,17 @@ struct SceneCanvasView: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(payload, forType: .string)
+    }
+
+    private func timedStage<T>(_ stage: String, operation: () -> T) -> T {
+        guard let profiler = debugSettings.frameTimingProfiler else {
+            return operation()
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let result = operation()
+        let elapsed = DispatchTime.now().uptimeNanoseconds &- start
+        profiler.record(stage: stage, elapsedNanoseconds: elapsed)
+        return result
     }
 }
 
@@ -656,8 +801,23 @@ struct SceneLightingOverlay: View {
     }
 }
 
-struct SceneLayerView: View {
+private struct SceneLayerFrameState: Identifiable {
     let layer: SceneRenderLayer
+    let geometry: SceneLayerResolvedState
+    let runtime: SceneLayerRuntimeState
+    let layerSize: CGSize
+    let textLayerScale: CGSize
+    let rasterizedEffects: [SceneEffectInstance]
+    let overlayEffects: [SceneEffectInstance]
+    let parallaxOffset: CGSize
+    let bloomParameters: (blurRadius: CGFloat, opacity: Double)
+    let usesPlatformViewContent: Bool
+
+    var id: String { layer.id }
+}
+
+struct SceneLayerView: View {
+    fileprivate let state: SceneLayerFrameState
     let canvasSize: CGSize
     let sceneBackgroundColor: Color
     let scale: CGFloat
@@ -667,44 +827,30 @@ struct SceneLayerView: View {
     let debugSettings: SceneRenderDebugSettings
 
     var body: some View {
-        let geometry = layer.resolvedState(at: time, settings: debugSettings)
-        let runtime = layer.runtimeState(at: time, settings: debugSettings)
-        let layerSize = CGSize(
-            width: max(1, abs(geometry.size.width * runtime.scale.width * scale)),
-            height: max(1, abs(geometry.size.height * runtime.scale.height * scale)))
-        let baseTextSize = CGSize(
-            width: max(1, layer.fallbackSize.width * scale),
-            height: max(1, layer.fallbackSize.height * scale))
-        let textLayerScale = CGSize(
-            width: layerSize.width / baseTextSize.width,
-            height: layerSize.height / baseTextSize.height)
+        let layer = state.layer
+        let geometry = state.geometry
+        let runtime = state.runtime
+        let layerSize = state.layerSize
+        let textLayerScale = state.textLayerScale
         let effectiveBlendMode = debugSettings.forceNormalBlend ? BlendMode.normal : layer.blendMode
-        let rasterizedEffects = layer.rasterizedEffects(
-            showEffectOverlays: debugSettings.showEffectOverlays)
-        let overlayEffects = layer.overlayEffects(
-            showEffectOverlays: debugSettings.showEffectOverlays)
-        let parallaxOffset = sceneSettings.parallaxOffset(
-            for: layer,
-            canvasSize: canvasSize,
-            at: time,
-            settings: debugSettings)
-        let bloomParameters = sceneSettings.bloomParameters(
-            for: layerSize,
-            at: time,
-            settings: debugSettings)
-        let usesPlatformViewContent: Bool = {
-            switch layer.content {
-            case .video:
-                return true
-            case .image:
-                return !rasterizedEffects.isEmpty || layer.baseMaskImage != nil
-                    || layer.copyBackground
-            case .puppet:
-                return false
-            case .text:
-                return false
-            }
-        }()
+        let rasterizedEffects = state.rasterizedEffects
+        let overlayEffects = state.overlayEffects
+        let parallaxOffset = state.parallaxOffset
+        let bloomParameters = state.bloomParameters
+        let usesPlatformViewContent = state.usesPlatformViewContent
+        let effectiveOpacity = geometry.opacity * runtime.opacity
+        let shouldRenderBloom =
+            sceneSettings.bloomEnabled
+            && bloomParameters.opacity > 0.03
+            && effectiveOpacity > 0.12
+            && (layerSize.width * layerSize.height) > 5_200
+        let requiresOffscreenGroup =
+            !rasterizedEffects.isEmpty
+            || !overlayEffects.isEmpty
+            || layer.baseMaskImage != nil
+            || layer.copyBackground
+            || runtime.blur > 0.01
+            || shouldRenderBloom
         let contentStack = ZStack {
             if debugSettings.showBaseContent {
                 SceneLayerContentView(
@@ -728,7 +874,7 @@ struct SceneLayerView: View {
         .frame(width: layerSize.width, height: layerSize.height)
 
         Group {
-            if usesPlatformViewContent {
+            if usesPlatformViewContent || !requiresOffscreenGroup {
                 contentStack
             } else {
                 contentStack
@@ -737,7 +883,7 @@ struct SceneLayerView: View {
         }
         .offset(x: layer.cropOffset.width * scale, y: -layer.cropOffset.height * scale)
         .overlay(alignment: .center) {
-            if sceneSettings.bloomEnabled && bloomParameters.opacity > 0 {
+            if shouldRenderBloom {
                 SceneLayerContentView(
                     content: layer.content,
                     baseMaskImage: layer.baseMaskImage,
@@ -903,7 +1049,7 @@ private extension SceneRenderLayer {
 }
 
 private struct SceneLayerRenderLabView: View {
-    let layer: SceneRenderLayer
+    fileprivate let state: SceneLayerFrameState
     let canvasSize: CGSize
     let sceneBackgroundColor: Color
     let scale: CGFloat
@@ -915,14 +1061,12 @@ private struct SceneLayerRenderLabView: View {
     @Binding var layerLabEffectIndex: Int
     let labLayerTargets: [SceneLayerLabTarget]
 
+    private var layer: SceneRenderLayer { state.layer }
+
     var body: some View {
-        let geometry = layer.resolvedState(at: time, settings: debugSettings)
-        let runtime = layer.runtimeState(at: time, settings: debugSettings)
-        let layerSize = CGSize(
-            width: max(1, abs(geometry.size.width * runtime.scale.width * scale)),
-            height: max(1, abs(geometry.size.height * runtime.scale.height * scale)))
-        let rasterizedEffects = layer.rasterizedEffects(showEffectOverlays: true)
-        let overlayEffects = layer.overlayEffects(showEffectOverlays: true)
+        let layerSize = state.layerSize
+        let rasterizedEffects = state.rasterizedEffects
+        let overlayEffects = state.overlayEffects
         let selectedEffect = selectedEffectInstance(in: rasterizedEffects)
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -1203,7 +1347,9 @@ private struct SceneLayerLabRawPreview: View {
                     colorAdjustmentStrength: 0,
                     textScale: 1,
                     playbackSpeed: 1,
-                    scriptRuntime: nil)))
+                    scriptRuntime: nil,
+                    effectTimingProfiler: nil,
+                    frameTimingProfiler: nil)))
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
@@ -1526,7 +1672,13 @@ struct SceneEffectOverlay: View {
 
     var body: some View {
         Canvas { context, size in
+            let overlayStart = DispatchTime.now().uptimeNanoseconds
+            defer {
+                let elapsed = DispatchTime.now().uptimeNanoseconds &- overlayStart
+                settings.frameTimingProfiler?.record(stage: "overlay.canvas", elapsedNanoseconds: elapsed)
+            }
             for effect in effects {
+                let start = DispatchTime.now().uptimeNanoseconds
                 switch effect.kind {
                 case .vhs:
                     drawScanlines(context: &context, size: size, effect: effect, time: time)
@@ -1539,6 +1691,8 @@ struct SceneEffectOverlay: View {
                 default:
                     continue
                 }
+                let elapsed = DispatchTime.now().uptimeNanoseconds &- start
+                settings.effectTimingProfiler?.record(kind: effect.kind, elapsedNanoseconds: elapsed)
             }
         }
         .allowsHitTesting(false)
@@ -1652,7 +1806,10 @@ struct SceneEffectOverlay: View {
 
         if !effect.masks.isEmpty {
             for mask in effect.masks {
-                let samples = max(3, Int(3 + round(settings.rayBlur * 2)))
+                let baseSamples = max(3, Int(3 + round(settings.rayBlur * 2)))
+                let samples = max(
+                    2,
+                    Int((Double(baseSamples) * settings.adaptiveRaySampleScale).rounded(.toNearestOrAwayFromZero)))
                 for sample in 0..<samples {
                     let t = samples == 1 ? 0 : Double(sample) / Double(samples - 1)
                     var localContext = context
@@ -1705,12 +1862,24 @@ struct SceneParticleSystemView: View {
     let canvasSize: CGSize
     let scale: CGFloat
     let time: TimeInterval
+    let frameTimingProfiler: SceneFrameTimingProfiler?
+    let particleStride: Int
 
     var body: some View {
         Canvas { context, _ in
-            for index in 0..<system.maxCount {
+            let particlesStart = DispatchTime.now().uptimeNanoseconds
+            defer {
+                let elapsed = DispatchTime.now().uptimeNanoseconds &- particlesStart
+                frameTimingProfiler?.record(stage: "particles.canvas", elapsedNanoseconds: elapsed)
+            }
+            var index = 0
+            let stride = max(1, particleStride)
+            while index < system.maxCount {
                 let particle = system.snapshot(index: index, time: time, canvasSize: canvasSize)
-                guard particle.opacity > 0 else { continue }
+                guard particle.opacity > 0 else {
+                    index += stride
+                    continue
+                }
 
                 switch system.style {
                 case .lightShaft:
@@ -1728,6 +1897,7 @@ struct SceneParticleSystemView: View {
                 default:
                     drawParticle(context: &context, particle: particle)
                 }
+                index += stride
             }
         }
         .frame(width: canvasSize.width * scale, height: canvasSize.height * scale)
