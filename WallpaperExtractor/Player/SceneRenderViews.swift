@@ -1,0 +1,1955 @@
+import AVFoundation
+import AppKit
+import SwiftUI
+
+struct SceneStatusView: View {
+    let document: SceneRenderDocument
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label(
+                "\(document.supportedObjectCount)/\(document.objectCount)",
+                systemImage: "square.3.layers.3d")
+            if document.videoLayerCount > 0 {
+                Label("\(document.videoLayerCount)", systemImage: "film")
+            }
+            if document.soundCount > 0 {
+                Label("\(document.soundCount)", systemImage: "speaker.wave.2")
+            }
+            if document.effectCount > 0 {
+                Label("\(document.effectCount)", systemImage: "sparkles")
+            }
+            if document.particleCount > 0 {
+                Label("\(document.particleCount)", systemImage: "circle.hexagongrid")
+            }
+            SceneDiagnosticIndicator(diagnostics: document.diagnostics)
+        }
+        .font(.caption)
+        .foregroundStyle(.white.opacity(0.86))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+struct SceneDiagnosticIndicator: View {
+    @ObservedObject var diagnostics: ScenePlayerDiagnostics
+
+    var body: some View {
+        let errorCount = diagnostics.count(for: .error)
+        let warningCount = diagnostics.count(for: .warning)
+        if errorCount > 0 || warningCount > 0 {
+            Button {
+                copyDiagnostics()
+            } label: {
+                Label(
+                    "\(errorCount > 0 ? errorCount : warningCount)",
+                    systemImage: errorCount > 0 ? "xmark.octagon" : "exclamationmark.triangle")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(errorCount > 0 ? .red : .yellow)
+            .help(helpText(errorCount: errorCount, warningCount: warningCount))
+        }
+    }
+
+    private func helpText(errorCount: Int, warningCount: Int) -> String {
+        if errorCount > 0 {
+            return
+                "\(errorCount) scene player error(s), \(warningCount) warning(s). Click to copy diagnostics."
+        }
+        return "\(warningCount) scene player warning(s). Click to copy diagnostics."
+    }
+
+    private func copyDiagnostics() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(diagnostics.failureReport, forType: .string)
+    }
+}
+
+struct SceneRenderDebugPanel: View {
+    @Binding var isExpanded: Bool
+    @Binding var showBaseContent: Bool
+    @Binding var showEffectOverlays: Bool
+    @Binding var showParticles: Bool
+    @Binding var showHoverInspector: Bool
+    @Binding var showLayerLab: Bool
+    @Binding var layerLabTargetID: String
+    @Binding var layerLabEffectIndex: Int
+    @Binding var forceNormalBlend: Bool
+    @Binding var overlayStrength: Double
+    @Binding var rayBlur: Double
+    @Binding var cursorParallaxStrength: Double
+    @Binding var colorAdjustmentStrength: Double
+    @Binding var textScale: Double
+    @Binding var playbackSpeed: Double
+    @Binding var textureSelectionMode: SceneTextureSelectionMode
+    let labLayerTargets: [SceneLayerLabTarget]
+    @Binding var audioSettings: SceneAudioSettings
+    let audioTracks: [SceneAudioTrackDescriptor]
+    @ObservedObject var scriptRuntime: SceneScriptRuntime
+    let reset: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Button {
+                    isExpanded.toggle()
+                } label: {
+                    Image(systemName: isExpanded ? "sidebar.right" : "slider.horizontal.3")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 48, height: 48)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white.opacity(0.92))
+                .help("Scene render debug controls")
+
+                if isExpanded {
+                    Text("Scene Tools")
+                        .font(.headline)
+                        .padding(.leading, 2)
+                    Spacer(minLength: 0)
+                }
+            }
+            .frame(height: 48)
+            .background(.black.opacity(0.55))
+
+            if isExpanded {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Scene Render Debug")
+                            .font(.headline)
+
+                        Picker("Texture", selection: $textureSelectionMode) {
+                            ForEach(SceneTextureSelectionMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.menu)
+
+                        Text(textureSelectionMode.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Toggle("Show base content", isOn: $showBaseContent)
+                        Toggle("Show effect overlays", isOn: $showEffectOverlays)
+                        Toggle("Show particles", isOn: $showParticles)
+                        Toggle("Hover inspector", isOn: $showHoverInspector)
+                        Toggle("Layer lab", isOn: $showLayerLab)
+
+                        if showLayerLab {
+                            Picker("Lab target", selection: $layerLabTargetID) {
+                                Text("Auto / first layer").tag("")
+                                ForEach(labLayerTargets) { target in
+                                    Text(target.displayTitle).tag(target.id)
+                                }
+                            }
+                            .pickerStyle(.menu)
+
+                            if let target = labLayerTargets.first(where: { $0.id == layerLabTargetID }) {
+                                Text(target.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+
+                        Toggle("Force normal blend", isOn: $forceNormalBlend)
+
+                        SceneDebugSliderRow(
+                            title: "Overlay strength",
+                            value: $overlayStrength,
+                            range: 0...1,
+                            format: "%.2f")
+
+                        SceneDebugSliderRow(
+                            title: "Ray blur",
+                            value: $rayBlur,
+                            range: 0...1,
+                            format: "%.2f")
+
+                        SceneDebugSliderRow(
+                            title: "Cursor parallax",
+                            value: $cursorParallaxStrength,
+                            range: 0...2,
+                            format: "%.2f")
+
+                        SceneDebugSliderRow(
+                            title: "Color adjustments",
+                            value: $colorAdjustmentStrength,
+                            range: 0...1,
+                            format: "%.2f")
+
+                        SceneDebugSliderRow(
+                            title: "Text scale",
+                            value: $textScale,
+                            range: 0.5...3,
+                            format: "%.2f")
+
+                        Divider()
+
+                        SceneDebugSliderRow(
+                            title: "Playback speed",
+                            value: $playbackSpeed,
+                            range: 0...3,
+                            format: "%.2f")
+
+                        SceneAudioControlPanel(audioSettings: $audioSettings, tracks: audioTracks)
+
+                        SceneScriptDebugSection(runtime: scriptRuntime)
+
+                        HStack {
+                            Spacer()
+                            Button("Reset", action: reset)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(width: isExpanded ? 360 : 48)
+        .background(.regularMaterial)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(.white.opacity(0.08))
+                .frame(width: 1)
+        }
+    }
+}
+
+struct SceneDebugSliderRow: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let format: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(String(format: format, value))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: $value, in: range)
+        }
+    }
+}
+
+struct SceneScriptDebugSection: View {
+    @ObservedObject var runtime: SceneScriptRuntime
+
+    var body: some View {
+        if !runtime.controls.isEmpty {
+            Divider()
+
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Enable SceneScript values", isOn: $runtime.enabled)
+
+                    SceneAudioMeterView(levels: runtime.audioBands)
+
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(runtime.controls) { control in
+                                SceneScriptControlGroupView(
+                                    control: control,
+                                    runtime: runtime)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 360)
+                }
+            } label: {
+                Label("Scene Scripts (\(runtime.controls.count))", systemImage: "curlybraces")
+            }
+        }
+    }
+}
+
+struct SceneAudioMeterView: View {
+    let levels: [Double]
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 2) {
+            ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(.green.opacity(0.85))
+                    .frame(width: 5, height: CGFloat(max(2, 28 * level)))
+            }
+        }
+        .frame(height: 30, alignment: .bottom)
+        .help("Audio levels used by SceneScript audio buffer values")
+    }
+}
+
+struct SceneScriptControlGroupView: View {
+    let control: SceneScriptControlGroup
+    @ObservedObject var runtime: SceneScriptRuntime
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(control.displayTitle)
+                    .font(.subheadline)
+                    .lineLimit(2)
+                Text(control.kind)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            ForEach(control.properties) { property in
+                SceneScriptPropertyControl(
+                    groupID: control.id,
+                    property: property,
+                    runtime: runtime)
+            }
+        }
+        .padding(8)
+        .background(.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+struct SceneScriptPropertyControl: View {
+    let groupID: String
+    let property: SceneScriptProperty
+    @ObservedObject var runtime: SceneScriptRuntime
+
+    var body: some View {
+        switch property.kind {
+        case .slider(let min, let max, let integer):
+            SceneDebugSliderRow(
+                title: property.label,
+                value: numberBinding(integer: integer),
+                range: min...max,
+                format: integer ? "%.0f" : "%.2f")
+        case .checkbox:
+            Toggle(property.label, isOn: boolBinding)
+        case .text:
+            TextField(property.label, text: textBinding)
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+
+    private func numberBinding(integer: Bool) -> Binding<Double> {
+        Binding(
+            get: {
+                runtime.values[groupID]?[property.name]?.numberValue
+                    ?? property.defaultValue.numberValue
+                    ?? 0
+            },
+            set: { newValue in
+                setValue(.number(integer ? newValue.rounded() : newValue))
+            })
+    }
+
+    private var boolBinding: Binding<Bool> {
+        Binding(
+            get: {
+                runtime.values[groupID]?[property.name]?.boolValue
+                    ?? property.defaultValue.boolValue
+                    ?? false
+            },
+            set: { newValue in
+                setValue(.bool(newValue))
+            })
+    }
+
+    private var textBinding: Binding<String> {
+        Binding(
+            get: {
+                runtime.values[groupID]?[property.name]?.textValue
+                    ?? property.defaultValue.textValue
+            },
+            set: { newValue in
+                setValue(.text(newValue))
+            })
+    }
+
+    private func setValue(_ value: SceneScriptPropertyValue) {
+        var values = runtime.values
+        var groupValues = values[groupID] ?? [:]
+        groupValues[property.name] = value
+        values[groupID] = groupValues
+        runtime.values = values
+    }
+}
+
+struct SceneCanvasView: View {
+    let document: SceneRenderDocument
+    let muted: Bool
+    let debugSettings: SceneRenderDebugSettings
+    let frameRate: Double
+    @Binding var layerLabTargetID: String
+    @Binding var layerLabEffectIndex: Int
+    @State private var hoverLocation: CGPoint?
+
+    var body: some View {
+        // Keep shader/image processing on a fixed cadence to avoid saturating CPU/GPU
+        // when high-resolution multi-pass effects are active.
+        let cadence = 1.0 / max(1, frameRate)
+        TimelineView(.periodic(from: .now, by: cadence)) { timeline in
+            let rawElapsed = timeline.date.timeIntervalSince(document.startedAt)
+            let elapsed = rawElapsed * max(0, debugSettings.playbackSpeed)
+            let cameraScale = CGFloat(document.cameraTransforms?.zoomScale ?? 1)
+            let sceneScale =
+                CGFloat(
+                    max(0.1, document.sceneSettings.zoomScale(at: elapsed, settings: debugSettings))
+                ) * cameraScale
+            let cameraOffset = document.cameraTransforms?.screenOffset ?? .zero
+            let cameraRoll = document.cameraTransforms?.rollRadians ?? 0
+
+            GeometryReader { proxy in
+                let fitScale = min(
+                    proxy.size.width / max(document.canvasSize.width, 1),
+                    proxy.size.height / max(document.canvasSize.height, 1))
+                let scaledSize = CGSize(
+                    width: document.canvasSize.width * fitScale,
+                    height: document.canvasSize.height * fitScale)
+                let shouldTrackHover = debugSettings.showHoverInspector
+                let visibleLayers = visibleLayers(at: elapsed)
+                let hoverInfos: [SceneLayerHoverInfo] =
+                    shouldTrackHover
+                    ? hoveredLayers(at: hoverLocation, scale: fitScale, time: elapsed)
+                    : []
+                let labLayer = selectedLabLayer(
+                    in: visibleLayers,
+                    targetID: debugSettings.layerLabTargetID)
+
+                ZStack {
+                    Color.black
+                    ZStack {
+                        document.backgroundColor
+                        SceneLightingOverlay(
+                            ambientColor: document.sceneSettings.ambientColor,
+                            skylightColor: document.sceneSettings.skylightColor,
+                            fadeEnabled: document.sceneSettings.cameraFadeEnabled)
+                        ForEach(visibleLayers) { layer in
+                            SceneLayerView(
+                                layer: layer,
+                                canvasSize: document.canvasSize,
+                                sceneBackgroundColor: document.backgroundColor,
+                                scale: fitScale,
+                                time: elapsed,
+                                muted: muted,
+                                sceneSettings: document.sceneSettings,
+                                debugSettings: debugSettings)
+                        }
+                        if debugSettings.showParticles {
+                            ForEach(document.particleSystems) { system in
+                                SceneParticleSystemView(
+                                    system: system,
+                                    canvasSize: document.canvasSize,
+                                    scale: fitScale,
+                                    time: elapsed)
+                            }
+                        }
+                    }
+                    .frame(width: scaledSize.width, height: scaledSize.height)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        guard shouldTrackHover else { return }
+                        switch phase {
+                        case .active(let location):
+                            hoverLocation = location
+                        case .ended:
+                            hoverLocation = nil
+                        }
+                    }
+                    .onTapGesture {
+                        guard debugSettings.showHoverInspector else { return }
+                        copyHoverInfoToClipboard(hoverInfos)
+                    }
+
+                }
+                .rotationEffect(.radians(cameraRoll), anchor: .center)
+                .scaleEffect(sceneScale, anchor: .center)
+                .offset(
+                    x: cameraOffset.width * fitScale * 0.02,
+                    y: cameraOffset.height * fitScale * 0.02
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .topTrailing) {
+                    if debugSettings.showHoverInspector {
+                        SceneHoverInspectorView(infos: hoverInfos)
+                            .padding(8)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if debugSettings.showLayerLab, let labLayer {
+                        SceneLayerRenderLabView(
+                            layer: labLayer,
+                            canvasSize: document.canvasSize,
+                            sceneBackgroundColor: document.backgroundColor,
+                            scale: fitScale,
+                            time: elapsed,
+                            muted: muted,
+                            sceneSettings: document.sceneSettings,
+                            debugSettings: debugSettings,
+                            layerLabTargetID: $layerLabTargetID,
+                            layerLabEffectIndex: $layerLabEffectIndex,
+                            labLayerTargets: visibleLayers.map {
+                                SceneLayerLabTarget(
+                                    id: $0.id,
+                                    title: $0.debugDisplayName,
+                                    detail: $0.debugAssetPath ?? $0.id)
+                            })
+                        .padding(8)
+                    }
+                }
+                .onChange(of: debugSettings.showHoverInspector) { _, enabled in
+                    if !enabled {
+                        hoverLocation = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func selectedLabLayer(
+        in layers: [SceneRenderLayer],
+        targetID: String
+    ) -> SceneRenderLayer? {
+        if let targetLayer = layers.first(where: { $0.id == targetID }) {
+            return targetLayer
+        }
+        return layers.first
+    }
+
+    private func visibleLayers(at time: TimeInterval) -> [SceneRenderLayer] {
+        let canvasRect = CGRect(origin: .zero, size: document.canvasSize).insetBy(dx: -320, dy: -320)
+        return document.layers.filter { layer in
+            let geometry = layer.resolvedState(at: time, settings: debugSettings)
+            let runtime = layer.runtimeState(at: time, settings: debugSettings)
+
+            // Skip fully faded or degenerate layers.
+            if geometry.opacity * runtime.opacity <= 0.001 {
+                return false
+            }
+
+            let width = abs(geometry.size.width * runtime.scale.width)
+            let height = abs(geometry.size.height * runtime.scale.height)
+            if width < 0.5 || height < 0.5 {
+                return false
+            }
+
+            let parallaxOffset = document.sceneSettings.parallaxOffset(
+                for: layer,
+                canvasSize: document.canvasSize,
+                at: time,
+                settings: debugSettings)
+
+            let center = CGPoint(
+                x: geometry.origin.x + runtime.offset.width + parallaxOffset.width,
+                y: geometry.origin.y + runtime.offset.height + parallaxOffset.height)
+            let halfWidth = width * 0.5 + max(0, runtime.blur) * 8 + 80
+            let halfHeight = height * 0.5 + max(0, runtime.blur) * 8 + 80
+            let layerRect = CGRect(
+                x: center.x - halfWidth,
+                y: center.y - halfHeight,
+                width: halfWidth * 2,
+                height: halfHeight * 2)
+            return layerRect.intersects(canvasRect)
+        }
+    }
+
+    private func hoveredLayers(at point: CGPoint?, scale: CGFloat, time: TimeInterval)
+        -> [SceneLayerHoverInfo]
+    {
+        guard let point else { return [] }
+
+        return document.layers
+            .sorted { lhs, rhs in lhs.zIndex > rhs.zIndex }
+            .compactMap { layer in
+                let geometry = layer.resolvedState(at: time, settings: debugSettings)
+                let runtime = layer.runtimeState(at: time, settings: debugSettings)
+                let layerSize = CGSize(
+                    width: max(1, abs(geometry.size.width * runtime.scale.width * scale)),
+                    height: max(1, abs(geometry.size.height * runtime.scale.height * scale)))
+                let parallaxOffset = document.sceneSettings.parallaxOffset(
+                    for: layer,
+                    canvasSize: document.canvasSize,
+                    at: time,
+                    settings: debugSettings)
+                let center = CGPoint(
+                    x: (geometry.origin.x + runtime.offset.width + parallaxOffset.width) * scale,
+                    y: (geometry.origin.y + runtime.offset.height + parallaxOffset.height) * scale)
+
+                var local = CGPoint(x: point.x - center.x, y: point.y - center.y)
+                local.x -= layer.cropOffset.width * scale
+                local.y -= -layer.cropOffset.height * scale
+
+                let angle = -(geometry.rotation + runtime.rotation)
+                let cosA = cos(angle)
+                let sinA = sin(angle)
+                local = CGPoint(
+                    x: local.x * cosA - local.y * sinA,
+                    y: local.x * sinA + local.y * cosA)
+
+                if geometry.flipX {
+                    local.x *= -1
+                }
+                if geometry.flipY {
+                    local.y *= -1
+                }
+
+                let hit = abs(local.x) <= layerSize.width / 2 && abs(local.y) <= layerSize.height / 2
+                return hit ? layer.hoverInfo : nil
+            }
+    }
+
+    private func copyHoverInfoToClipboard(_ infos: [SceneLayerHoverInfo]) {
+        guard !infos.isEmpty else { return }
+        let lines: [String] = infos.enumerated().flatMap { index, info in
+            [
+                "Layer \(index + 1): \(info.name)",
+                "Image: \(info.image)",
+                "Masks: \(info.masks.isEmpty ? "none" : info.masks.joined(separator: ", "))",
+                "Effects: \(info.effects.isEmpty ? "none" : info.effects.joined(separator: ", "))",
+                "",
+            ]
+        }
+        let payload = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(payload, forType: .string)
+    }
+}
+
+struct SceneLightingOverlay: View {
+    let ambientColor: Color?
+    let skylightColor: Color?
+    let fadeEnabled: Bool
+
+    var body: some View {
+        ZStack {
+            if let ambientColor, let skylightColor {
+                LinearGradient(
+                    colors: [
+                        skylightColor.opacity(0.16),
+                        ambientColor.opacity(0.10),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .blendMode(.multiply)
+            }
+            if fadeEnabled {
+                RadialGradient(
+                    colors: [
+                        Color.clear,
+                        Color.black.opacity(0.20),
+                    ],
+                    center: .center,
+                    startRadius: 0,
+                    endRadius: 1000
+                )
+                .blendMode(.multiply)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+struct SceneLayerView: View {
+    let layer: SceneRenderLayer
+    let canvasSize: CGSize
+    let sceneBackgroundColor: Color
+    let scale: CGFloat
+    let time: TimeInterval
+    let muted: Bool
+    let sceneSettings: SceneSceneSettings
+    let debugSettings: SceneRenderDebugSettings
+
+    var body: some View {
+        let geometry = layer.resolvedState(at: time, settings: debugSettings)
+        let runtime = layer.runtimeState(at: time, settings: debugSettings)
+        let layerSize = CGSize(
+            width: max(1, abs(geometry.size.width * runtime.scale.width * scale)),
+            height: max(1, abs(geometry.size.height * runtime.scale.height * scale)))
+        let baseTextSize = CGSize(
+            width: max(1, layer.fallbackSize.width * scale),
+            height: max(1, layer.fallbackSize.height * scale))
+        let textLayerScale = CGSize(
+            width: layerSize.width / baseTextSize.width,
+            height: layerSize.height / baseTextSize.height)
+        let effectiveBlendMode = debugSettings.forceNormalBlend ? BlendMode.normal : layer.blendMode
+        let rasterizedEffects = layer.rasterizedEffects(
+            showEffectOverlays: debugSettings.showEffectOverlays)
+        let overlayEffects = layer.overlayEffects(
+            showEffectOverlays: debugSettings.showEffectOverlays)
+        let parallaxOffset = sceneSettings.parallaxOffset(
+            for: layer,
+            canvasSize: canvasSize,
+            at: time,
+            settings: debugSettings)
+        let bloomParameters = sceneSettings.bloomParameters(
+            for: layerSize,
+            at: time,
+            settings: debugSettings)
+        let usesPlatformViewContent: Bool = {
+            switch layer.content {
+            case .video:
+                return true
+            case .image:
+                return !rasterizedEffects.isEmpty || layer.baseMaskImage != nil
+                    || layer.copyBackground
+            case .puppet:
+                return false
+            case .text:
+                return false
+            }
+        }()
+        let contentStack = ZStack {
+            if debugSettings.showBaseContent {
+                SceneLayerContentView(
+                    content: layer.content,
+                    baseMaskImage: layer.baseMaskImage,
+                    effects: rasterizedEffects,
+                    copyBackground: layer.copyBackground,
+                    sceneBackgroundColor: sceneBackgroundColor,
+                    muted: muted,
+                    animationLayers: layer.animationLayers,
+                    layerSize: layerSize,
+                    textLayerScale: textLayerScale,
+                    renderScale: scale,
+                    time: time,
+                    debugSettings: debugSettings)
+            }
+            if !overlayEffects.isEmpty {
+                SceneEffectOverlay(effects: overlayEffects, time: time, settings: debugSettings)
+            }
+        }
+        .frame(width: layerSize.width, height: layerSize.height)
+
+        Group {
+            if usesPlatformViewContent {
+                contentStack
+            } else {
+                contentStack
+                    .drawingGroup(opaque: false, colorMode: .linear)
+            }
+        }
+        .offset(x: layer.cropOffset.width * scale, y: -layer.cropOffset.height * scale)
+        .overlay(alignment: .center) {
+            if sceneSettings.bloomEnabled && bloomParameters.opacity > 0 {
+                SceneLayerContentView(
+                    content: layer.content,
+                    baseMaskImage: layer.baseMaskImage,
+                    effects: rasterizedEffects,
+                    copyBackground: layer.copyBackground,
+                    sceneBackgroundColor: sceneBackgroundColor,
+                    muted: muted,
+                    animationLayers: layer.animationLayers,
+                    layerSize: layerSize,
+                    textLayerScale: textLayerScale,
+                    renderScale: scale,
+                    time: time,
+                    debugSettings: debugSettings
+                )
+                .frame(width: layerSize.width, height: layerSize.height)
+                .blur(radius: bloomParameters.blurRadius)
+                .opacity(bloomParameters.opacity)
+                .brightness(0.08)
+                .saturation(1.06)
+                .blendMode(.screen)
+                .allowsHitTesting(false)
+            }
+        }
+        .scaleEffect(x: geometry.flipX ? -1 : 1, y: geometry.flipY ? -1 : 1)
+        .rotationEffect(.radians(geometry.rotation + runtime.rotation))
+        .opacity(geometry.opacity * runtime.opacity)
+        .blur(radius: runtime.blur)
+        .brightness(layer.baseBrightness + runtime.brightness)
+        .contrast(runtime.contrast)
+        .saturation(runtime.saturation)
+        .colorMultiply(runtime.tint ?? layer.baseTint ?? .white)
+        .blendMode(effectiveBlendMode)
+        .position(
+            x: (geometry.origin.x + runtime.offset.width + parallaxOffset.width) * scale,
+            y: (geometry.origin.y + runtime.offset.height + parallaxOffset.height) * scale
+        )
+        .zIndex(layer.zIndex)
+    }
+}
+
+struct SceneLayerHoverInfo {
+    let id: String
+    let name: String
+    let image: String
+    let masks: [String]
+    let effects: [String]
+}
+
+struct SceneLayerLabTarget: Identifiable {
+    let id: String
+    let title: String
+    let detail: String
+
+    var displayTitle: String {
+        if detail.isEmpty || detail == title {
+            return title
+        }
+        return "\(title) · \(detail)"
+    }
+}
+
+private struct SceneHoverInspectorView: View {
+    let infos: [SceneLayerHoverInfo]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if infos.isEmpty {
+                Text("Hover inspector")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                Text("Move cursor over a layer")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.white.opacity(0.65))
+            } else {
+                Text("Hover inspector (\(infos.count) layers)")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                Text("Click to copy hovered layers")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.white.opacity(0.65))
+                ForEach(infos, id: \.id) { info in
+                    SceneHoverInspectorRow(title: "Layer", value: info.name)
+                    SceneHoverInspectorRow(title: "Image", value: info.image)
+                    SceneHoverInspectorRow(
+                        title: "Mask",
+                        value: info.masks.isEmpty ? "none" : info.masks.joined(separator: ", "))
+                    SceneHoverInspectorRow(
+                        title: "Effect",
+                        value: info.effects.isEmpty ? "none" : info.effects.joined(separator: ", "))
+                    if info.id != infos.last?.id {
+                        Divider().overlay(.white.opacity(0.14))
+                    }
+                }
+            }
+        }
+        .font(.system(size: 9))
+        .foregroundStyle(.white.opacity(0.88))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .frame(maxWidth: 300, alignment: .leading)
+        .background(.black.opacity(0.44), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+private struct SceneHoverInspectorRow: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text("\(title):")
+                .fontWeight(.semibold)
+                .foregroundStyle(.white.opacity(0.95))
+            Text(value)
+                .foregroundStyle(.white.opacity(0.84))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+}
+
+private extension SceneRenderLayer {
+    var hoverInfo: SceneLayerHoverInfo {
+        let imageLabel: String
+        if let debugAssetPath, !debugAssetPath.isEmpty {
+            imageLabel = debugAssetPath
+        } else {
+            switch content {
+            case .video(let url):
+                imageLabel = url.lastPathComponent
+            case .text:
+                imageLabel = "text"
+            case .puppet:
+                imageLabel = "puppet texture"
+            case .image:
+                imageLabel = "image"
+            }
+        }
+
+        var masks: [String] = []
+            for entry in debugMaskPaths + effects.flatMap(\.maskPaths) {
+            guard !entry.isEmpty else { continue }
+            if !masks.contains(entry) {
+                masks.append(entry)
+            }
+        }
+
+        var effectsList: [String] = []
+        for effect in effects {
+            let source = effect.source.isEmpty ? "<unknown>" : effect.source
+            if !effectsList.contains(source) {
+                effectsList.append(source)
+            }
+        }
+
+        return SceneLayerHoverInfo(
+            id: id,
+            name: debugDisplayName,
+            image: imageLabel,
+            masks: masks,
+            effects: effectsList)
+    }
+}
+
+private struct SceneLayerRenderLabView: View {
+    let layer: SceneRenderLayer
+    let canvasSize: CGSize
+    let sceneBackgroundColor: Color
+    let scale: CGFloat
+    let time: TimeInterval
+    let muted: Bool
+    let sceneSettings: SceneSceneSettings
+    let debugSettings: SceneRenderDebugSettings
+    @Binding var layerLabTargetID: String
+    @Binding var layerLabEffectIndex: Int
+    let labLayerTargets: [SceneLayerLabTarget]
+
+    var body: some View {
+        let geometry = layer.resolvedState(at: time, settings: debugSettings)
+        let runtime = layer.runtimeState(at: time, settings: debugSettings)
+        let layerSize = CGSize(
+            width: max(1, abs(geometry.size.width * runtime.scale.width * scale)),
+            height: max(1, abs(geometry.size.height * runtime.scale.height * scale)))
+        let rasterizedEffects = layer.rasterizedEffects(showEffectOverlays: true)
+        let overlayEffects = layer.overlayEffects(showEffectOverlays: true)
+        let selectedEffect = selectedEffectInstance(in: rasterizedEffects)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            headerSection(rasterizedEffects: rasterizedEffects)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                labContent(
+                    rasterizedEffects: rasterizedEffects,
+                    overlayEffects: overlayEffects,
+                    selectedEffect: selectedEffect,
+                    layerSize: layerSize)
+                .padding(.vertical, 1)
+            }
+            .frame(width: 560, height: 700)
+        }
+        .padding(10)
+        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(.white.opacity(0.12), lineWidth: 1)
+        )
+    }
+
+    private func selectedEffectInstance(in effects: [SceneEffectInstance]) -> SceneEffectInstance? {
+        guard !effects.isEmpty else { return nil }
+        guard effects.indices.contains(layerLabEffectIndex) else { return effects.first }
+        return effects[layerLabEffectIndex]
+    }
+
+    @ViewBuilder
+    private func headerSection(rasterizedEffects: [SceneEffectInstance]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(layer.debugDisplayName)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.95))
+            Text(layer.debugAssetPath ?? layer.id)
+                .font(.system(size: 9))
+                .foregroundStyle(.white.opacity(0.64))
+                .lineLimit(1)
+
+            Picker("Layer", selection: $layerLabTargetID) {
+                Text("Auto / first layer").tag("")
+                ForEach(labLayerTargets) { target in
+                    Text(target.displayTitle).tag(target.id)
+                }
+            }
+            .pickerStyle(.menu)
+
+            if !rasterizedEffects.isEmpty {
+                Picker("Effect", selection: $layerLabEffectIndex) {
+                    Text("Auto / first effect").tag(0)
+                    ForEach(Array(rasterizedEffects.enumerated()), id: \.offset) { index, effect in
+                        Text("Effect \(index + 1) · \(effect.source)").tag(index)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+
+            if let selected = labLayerTargets.first(where: { $0.id == layerLabTargetID }) {
+                Text(selected.detail)
+                    .font(.system(size: 8))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func labContent(
+        rasterizedEffects: [SceneEffectInstance],
+        overlayEffects: [SceneEffectInstance],
+        selectedEffect: SceneEffectInstance?,
+        layerSize: CGSize
+    ) -> some View {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 12) {
+                SceneLayerLabCard(title: "Raw source") {
+                    SceneLayerLabRawPreview(layer: layer, muted: muted)
+                }
+
+                SceneLayerLabCard(title: "Base mask") {
+                    SceneLayerLabTexturePreview(image: layer.baseMaskImage)
+                }
+            }
+
+            SceneLayerLabCard(title: "Combined final") {
+                ZStack {
+                    if let sourceImage = layer.labSourceImage {
+                        SceneProcessedImageView(
+                            image: sourceImage,
+                            baseMaskImage: layer.baseMaskImage,
+                            effects: rasterizedEffects,
+                            targetSize: layerSize,
+                            time: time,
+                            settings: debugSettings,
+                            copyBackground: layer.copyBackground,
+                            sceneBackgroundColor: sceneBackgroundColor)
+                    }
+                    SceneEffectOverlay(
+                        effects: overlayEffects,
+                        time: time,
+                        settings: debugSettings)
+                }
+            }
+
+            if let selectedEffect {
+                let textureSlots = effectTextureSlots(selectedEffect)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Selected effect inputs")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+
+                    if textureSlots.isEmpty {
+                        SceneLayerLabCard(title: "Textures") {
+                            SceneLayerLabTexturePreview(content: nil)
+                        }
+                    } else {
+                        LazyVGrid(
+                            columns: [
+                                GridItem(.flexible(minimum: 0), spacing: 12),
+                                GridItem(.flexible(minimum: 0), spacing: 12),
+                                GridItem(.flexible(minimum: 0), spacing: 12),
+                            ],
+                            alignment: .leading,
+                            spacing: 12
+                        ) {
+                            ForEach(textureSlots, id: \.self) { slot in
+                                SceneLayerLabCard(title: "Texture \(slot)") {
+                                    SceneLayerLabTexturePreview(content: selectedEffect.textureContent(at: slot))
+                                }
+                            }
+                        }
+                    }
+
+                    if !selectedEffect.masks.isEmpty {
+                        LazyVGrid(
+                            columns: [
+                                GridItem(.flexible(minimum: 0), spacing: 12),
+                                GridItem(.flexible(minimum: 0), spacing: 12),
+                                GridItem(.flexible(minimum: 0), spacing: 12),
+                            ],
+                            alignment: .leading,
+                            spacing: 12
+                        ) {
+                            ForEach(Array(selectedEffect.masks.enumerated()), id: \.offset) { index, mask in
+                                SceneLayerLabCard(title: "Resolved mask \(index + 1)") {
+                                    SceneLayerLabTexturePreview(image: mask)
+                                }
+                            }
+                        }
+                    } else if let combinedMask = selectedEffect.primaryMaskImage {
+                        SceneLayerLabCard(title: "Resolved mask") {
+                            SceneLayerLabTexturePreview(image: combinedMask)
+                        }
+                    }
+
+                    SceneLayerLabCard(title: "Selected effect result", subtitle: selectedEffect.source) {
+                        if let sourceImage = layer.labSourceImage {
+                            SceneProcessedImageView(
+                                image: sourceImage,
+                                baseMaskImage: layer.baseMaskImage,
+                                effects: [selectedEffect],
+                                targetSize: layerSize,
+                                time: time,
+                                settings: debugSettings,
+                                copyBackground: layer.copyBackground,
+                                sceneBackgroundColor: sceneBackgroundColor)
+                        }
+                    }
+                }
+            }
+
+            if !rasterizedEffects.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("All rasterized effects")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+
+                    ForEach(Array(rasterizedEffects.enumerated()), id: \.offset) { index, effect in
+                        SceneLayerLabCard(
+                            title: "Effect \(index + 1)",
+                            subtitle: effect.source)
+                        {
+                            if let sourceImage = layer.labSourceImage {
+                                SceneProcessedImageView(
+                                    image: sourceImage,
+                                    baseMaskImage: layer.baseMaskImage,
+                                    effects: [effect],
+                                    targetSize: layerSize,
+                                    time: time,
+                                    settings: debugSettings,
+                                    copyBackground: layer.copyBackground,
+                                    sceneBackgroundColor: sceneBackgroundColor)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func effectTextureSlots(_ effect: SceneEffectInstance) -> [Int] {
+        effect.texturesByIndex.keys
+            .filter { $0 > 0 }
+            .sorted()
+    }
+}
+
+private struct SceneLayerLabCard<Content: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    let content: () -> Content
+
+    init(title: String, subtitle: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.subtitle = subtitle
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 8))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .lineLimit(1)
+                }
+            }
+
+            content()
+                .frame(maxWidth: .infinity)
+                .frame(height: 118)
+                .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(.white.opacity(0.08), lineWidth: 1)
+                )
+        }
+    }
+}
+
+private struct SceneLayerLabRawPreview: View {
+    let layer: SceneRenderLayer
+    let muted: Bool
+
+    var body: some View {
+        Group {
+            switch layer.content {
+            case .image(let image):
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+            case .puppet(let puppet):
+                Image(nsImage: puppet.textureImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+            case .video(let url):
+                LoopingVideoView(url: url, muted: muted, videoGravity: .resize)
+            case .text(let text):
+                Text(text.displayString(at: Date(), settings: SceneRenderDebugSettings(
+                    showBaseContent: true,
+                    showEffectOverlays: true,
+                    showParticles: true,
+                    showHoverInspector: false,
+                    showLayerLab: true,
+                    layerLabTargetID: "",
+                    layerLabEffectIndex: 0,
+                    forceNormalBlend: false,
+                    overlayStrength: 1,
+                    rayBlur: 0,
+                    cursorParallaxStrength: 0,
+                    colorAdjustmentStrength: 0,
+                    textScale: 1,
+                    playbackSpeed: 1,
+                    scriptRuntime: nil)))
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black.opacity(0.2))
+    }
+}
+
+private struct SceneLayerLabTexturePreview: View {
+    let image: NSImage?
+    let content: SceneEffectTextureContent?
+
+    init(image: NSImage?) {
+        self.image = image
+        self.content = nil
+    }
+
+    init(content: SceneEffectTextureContent?) {
+        self.image = nil
+        self.content = content
+    }
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+            } else if let content {
+                switch content {
+                case .image(let image):
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                case .video(let url):
+                    LoopingVideoView(url: url, muted: true, videoGravity: .resize)
+                }
+            } else {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(.white.opacity(0.06))
+                    .overlay(
+                        Text("none")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.5))
+                    )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black.opacity(0.2))
+    }
+}
+
+private extension SceneRenderLayer {
+    var labSourceImage: NSImage? {
+        switch content {
+        case .image(let image):
+            return image
+        case .puppet(let puppet):
+            return puppet.textureImage
+        case .video, .text:
+            return nil
+        }
+    }
+}
+
+struct SceneLayerContentView: View {
+    let content: SceneRenderLayer.Content
+    let baseMaskImage: NSImage?
+    let effects: [SceneEffectInstance]
+    let copyBackground: Bool
+    let sceneBackgroundColor: Color
+    let muted: Bool
+    let animationLayers: [SceneObjectAnimationLayer]
+    let layerSize: CGSize
+    let textLayerScale: CGSize
+    let renderScale: CGFloat
+    let time: TimeInterval
+    let debugSettings: SceneRenderDebugSettings
+
+    var body: some View {
+        let videoBackedXRayEffects = effects.filter {
+            $0.kind == .xray && $0.textureVideoURL(at: 1) != nil
+        }
+        let imageBackedEffects = effects.filter {
+            !($0.kind == .xray && $0.textureVideoURL(at: 1) != nil)
+        }
+        let puppetEffects = imageBackedEffects.map { effect in
+            ScenePuppetEffectInput(
+                kind: puppetEffectKind(for: effect.kind),
+                resolveDouble: { keys, fallback, sampleTime, settings in
+                    effect.double(keys, fallback: fallback, at: sampleTime, settings: settings)
+                })
+        }
+        let puppetAnimationLayers = animationLayers.map { layer in
+            ScenePuppetAnimationLayerInput(
+                name: layer.name,
+                blend: layer.blend,
+                rate: layer.rate,
+                visible: layer.visible)
+        }
+
+        switch content {
+        case .image(let image):
+            ZStack {
+                if imageBackedEffects.isEmpty && baseMaskImage == nil && copyBackground == false {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                } else {
+                    SceneProcessedImageView(
+                        image: image,
+                        baseMaskImage: baseMaskImage,
+                        effects: imageBackedEffects,
+                        targetSize: layerSize,
+                        time: time,
+                        settings: debugSettings,
+                        copyBackground: copyBackground,
+                        sceneBackgroundColor: sceneBackgroundColor)
+                }
+
+                ForEach(Array(videoBackedXRayEffects.enumerated()), id: \.offset) { _, effect in
+                    SceneXRayTextureOverlay(
+                        effect: effect,
+                        layerSize: layerSize,
+                        muted: muted,
+                        time: time,
+                        settings: debugSettings)
+                }
+            }
+        case .puppet(let puppet):
+            ZStack {
+                if shouldUseImageFallback(for: puppet) {
+                    // Temporary containment: keep fallback puppets on direct texture rendering
+                    // until shader-runtime texture binding is stabilized.
+                    Image(
+                        nsImage: NSImage(
+                            cgImage: puppet.textureCGImage,
+                            size: NSSize(width: layerSize.width, height: layerSize.height))
+                    )
+                    .resizable()
+                    .interpolation(.high)
+                } else {
+                    ScenePuppetMeshView(
+                        content: puppet,
+                        effects: puppetEffects,
+                        animationLayers: puppetAnimationLayers,
+                        layerSize: layerSize,
+                        time: time,
+                        debugSettings: debugSettings)
+                }
+
+                ForEach(Array(videoBackedXRayEffects.enumerated()), id: \.offset) { _, effect in
+                    SceneXRayTextureOverlay(
+                        effect: effect,
+                        layerSize: layerSize,
+                        muted: muted,
+                        time: time,
+                        settings: debugSettings)
+                }
+            }
+        case .video(let url):
+            ZStack {
+                LoopingVideoView(url: url, muted: muted, videoGravity: .resize)
+
+                ForEach(Array(effects.enumerated()), id: \.offset) { _, effect in
+                    if effect.kind == .xray {
+                        SceneXRayTextureOverlay(
+                            effect: effect,
+                            layerSize: layerSize,
+                            muted: muted,
+                            time: time,
+                            settings: debugSettings)
+                    }
+                }
+            }
+        case .text(let text):
+            Text(text.displayString(at: Date(), settings: debugSettings))
+                .font(
+                    text.font(
+                        renderScale: renderScale,
+                        layerScale: textLayerScale,
+                        textScale: debugSettings.textScale)
+                )
+                .foregroundStyle(text.color)
+                .multilineTextAlignment(text.textAlignment)
+                .lineLimit(text.lineLimit)
+                .fixedSize(horizontal: !text.limitWidth, vertical: !text.limitRows)
+                .minimumScaleFactor(text.limitWidth || text.limitRows ? 0.25 : 1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: text.alignment)
+        }
+    }
+
+    private func puppetEffectKind(for kind: SceneEffectKind) -> ScenePuppetEffectKind {
+        switch kind {
+        case .water:
+            return .water
+        case .foliage:
+            return .foliage
+        case .iris:
+            return .iris
+        default:
+            return .other
+        }
+    }
+
+    private func shouldUseImageFallback(for puppet: ScenePuppetLayerContent) -> Bool {
+        let materialPath = puppet.model.materialPath.lowercased()
+        if materialPath.contains("lid") || materialPath.contains("eyelid") {
+            return false
+        }
+        return false
+    }
+}
+
+private struct SceneXRayTextureOverlay: View {
+    let effect: SceneEffectInstance
+    let layerSize: CGSize
+    let muted: Bool
+    let time: TimeInterval
+    let settings: SceneRenderDebugSettings
+
+    var body: some View {
+        guard let targetContent = effect.textureContent(at: 1) else {
+            return AnyView(EmptyView())
+        }
+
+        let multiply = clamp(
+            effect.double(
+                ["multiply", "opacity", "strength"], fallback: 1, at: time, settings: settings),
+            0,
+            1)
+
+        return AnyView(
+            SceneEffectTextureView(content: targetContent, muted: muted)
+                .frame(width: layerSize.width, height: layerSize.height)
+                .mask {
+                    SceneXRayMaskView(
+                        effect: effect, layerSize: layerSize, time: time, settings: settings)
+                }
+                .opacity(multiply)
+                .allowsHitTesting(false)
+        )
+    }
+}
+
+private struct SceneEffectTextureView: View {
+    let content: SceneEffectTextureContent
+    let muted: Bool
+
+    var body: some View {
+        switch content {
+        case .image(let image):
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+        case .video(let url):
+            LoopingVideoView(url: url, muted: muted, videoGravity: .resize)
+        }
+    }
+}
+
+private struct SceneXRayMaskView: View {
+    let effect: SceneEffectInstance
+    let layerSize: CGSize
+    let time: TimeInterval
+    let settings: SceneRenderDebugSettings
+
+    var body: some View {
+        let size = clamp(
+            effect.double(["size", "pointerscale"], fallback: 0.2, at: time, settings: settings), 0,
+            1)
+        let radius = max(10, max(layerSize.width, layerSize.height) * size * 0.5)
+        let pointer = sceneNormalizedPointerPosition()
+        let center = CGPoint(
+            x: ((pointer.x + 1) * 0.5 * layerSize.width),
+            y: ((1 - pointer.y) * 0.5 * layerSize.height))
+
+        Group {
+            if let sprite = effect.textureImage(at: 2) {
+                Image(nsImage: sprite)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: radius * 2, height: radius * 2)
+                    .position(center)
+            } else {
+                RadialGradient(
+                    colors: [.white, .white, .clear],
+                    center: .center,
+                    startRadius: radius * 0.28,
+                    endRadius: radius
+                )
+                .frame(width: radius * 2, height: radius * 2)
+                .position(center)
+            }
+        }
+        .frame(width: layerSize.width, height: layerSize.height)
+        .compositingGroup()
+        .mask {
+            if let opacityMask = effect.primaryMaskImage {
+                Image(nsImage: opacityMask)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: layerSize.width, height: layerSize.height)
+            } else {
+                Rectangle()
+                    .fill(.white)
+            }
+        }
+    }
+}
+
+struct SceneEffectOverlay: View {
+    let effects: [SceneEffectInstance]
+    let time: TimeInterval
+    let settings: SceneRenderDebugSettings
+
+    var body: some View {
+        Canvas { context, size in
+            for effect in effects {
+                switch effect.kind {
+                case .vhs:
+                    drawScanlines(context: &context, size: size, effect: effect, time: time)
+                case .filmGrain:
+                    drawGrain(context: &context, size: size, effect: effect, time: time)
+                case .godRays, .lightShafts:
+                    drawMaskedRays(context: &context, size: size, effect: effect, time: time)
+                case .shine, .nitro:
+                    drawSweep(context: &context, size: size, effect: effect, time: time)
+                default:
+                    continue
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func drawScanlines(
+        context: inout GraphicsContext,
+        size: CGSize,
+        effect: SceneEffectInstance,
+        time: TimeInterval
+    ) {
+        let spacing = max(
+            3, effect.double(["spacing", "size"], fallback: 7, at: time, settings: settings))
+        let opacity = clamp(
+            effect.double(["opacity", "strength"], fallback: 0.07, at: time, settings: settings)
+                * settings.overlayStrength,
+            0.01,
+            0.14)
+        let yOffset = (time * effect.double(["speed"], fallback: 24, at: time, settings: settings))
+            .truncatingRemainder(dividingBy: spacing)
+
+        var y = CGFloat(yOffset)
+        while y < size.height {
+            let rect = CGRect(x: 0, y: y, width: size.width, height: 1)
+            context.fill(Path(rect), with: .color(.white.opacity(opacity)))
+            y += CGFloat(spacing)
+        }
+    }
+
+    private func drawGrain(
+        context: inout GraphicsContext,
+        size: CGSize,
+        effect: SceneEffectInstance,
+        time: TimeInterval
+    ) {
+        let strength = clamp(
+            effect.double(["strength", "opacity"], fallback: 0.06, at: time, settings: settings)
+                * settings.overlayStrength,
+            0.01,
+            0.12)
+        let count = Int(max(24, min(110, size.width * size.height / 18_000)))
+        let frame = floor(time * 18)
+
+        for index in 0..<count {
+            let seed = Double(index) * 31.337 + frame
+            let x = unitRandom(seed) * size.width
+            let y = unitRandom(seed + 4.1) * size.height
+            let side = CGFloat(1 + unitRandom(seed + 8.2) * 2)
+            let rect = CGRect(x: x, y: y, width: side, height: side)
+            context.fill(Path(rect), with: .color(.white.opacity(strength)))
+        }
+    }
+
+    private func drawSweep(
+        context: inout GraphicsContext,
+        size: CGSize,
+        effect: SceneEffectInstance,
+        time: TimeInterval
+    ) {
+        let speed = effect.double(["speed"], fallback: 0.18, at: time, settings: settings)
+        let strength = clamp(
+            effect.double(["strength", "opacity"], fallback: 0.13, at: time, settings: settings)
+                * settings.overlayStrength,
+            0.02,
+            0.22)
+        let width = max(80, size.width * 0.18)
+        let travel = size.width + width * 2
+        let x =
+            CGFloat((time * speed * Double(travel)).truncatingRemainder(dividingBy: Double(travel)))
+            - width
+        let rect = CGRect(x: x, y: -size.height * 0.1, width: width, height: size.height * 1.2)
+        let gradient = Gradient(colors: [
+            .white.opacity(0),
+            .white.opacity(strength),
+            .white.opacity(0),
+        ])
+        context.fill(
+            Path(rect),
+            with: .linearGradient(
+                gradient,
+                startPoint: CGPoint(x: rect.minX, y: rect.midY),
+                endPoint: CGPoint(x: rect.maxX, y: rect.midY)))
+    }
+
+    private func drawMaskedRays(
+        context: inout GraphicsContext,
+        size: CGSize,
+        effect: SceneEffectInstance,
+        time: TimeInterval
+    ) {
+        let intensity = clamp(
+            effect.double(
+                ["rayintensity", "intensity", "strength", "opacity"],
+                fallback: 0.22,
+                at: time,
+                settings: settings)
+                * settings.overlayStrength,
+            0,
+            1.2)
+        guard intensity > 0.001 else { return }
+
+        let rayLength = clamp(
+            effect.double(["raylength", "length"], fallback: 0.28, at: time, settings: settings),
+            0.02,
+            1.0)
+        let direction = effect.double(
+            ["direction", "angle"], fallback: -.pi / 2, at: time, settings: settings)
+        let unit = CGPoint(x: cos(direction), y: -sin(direction))
+        let travel = max(size.width, size.height) * CGFloat(rayLength)
+        let rect = CGRect(origin: .zero, size: size)
+
+        if !effect.masks.isEmpty {
+            for mask in effect.masks {
+                let samples = max(3, Int(3 + round(settings.rayBlur * 2)))
+                for sample in 0..<samples {
+                    let t = samples == 1 ? 0 : Double(sample) / Double(samples - 1)
+                    var localContext = context
+                    localContext.blendMode = .screen
+                    localContext.opacity = intensity * pow(1 - t, 1.55) * 0.06
+                    localContext.addFilter(
+                        .blur(radius: CGFloat((0.8 + t * 6) * max(0.1, settings.rayBlur))))
+                    let offset = travel * CGFloat(t)
+                    let target = rect.offsetBy(dx: unit.x * offset, dy: unit.y * offset)
+                    localContext.draw(Image(nsImage: mask), in: target)
+                }
+            }
+            return
+        }
+
+        let centerVector = effect.vector(
+            ["center", "origin"], fallback: [0.5, 0.5], at: time, settings: settings)
+        let center = CGPoint(
+            x: size.width * CGFloat(centerVector.value(at: 0, fallback: 0.5)),
+            y: size.height * CGFloat(1 - centerVector.value(at: 1, fallback: 0.5)))
+        let glowRect = CGRect(
+            x: center.x - travel,
+            y: center.y - travel,
+            width: travel * 2,
+            height: travel * 2)
+        context.fill(
+            Path(ellipseIn: glowRect),
+            with: .radialGradient(
+                Gradient(colors: [
+                    .white.opacity(intensity * 0.12),
+                    .white.opacity(0),
+                ]),
+                center: center,
+                startRadius: 0,
+                endRadius: travel))
+    }
+}
+
+private func sceneNormalizedPointerPosition() -> CGPoint {
+    let location = NSEvent.mouseLocation
+    let screen = NSScreen.screens.first { $0.frame.contains(location) } ?? NSScreen.main
+    let frame = screen?.frame ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+    let normalizedX = ((location.x - frame.minX) / max(frame.width, 1)) * 2 - 1
+    let normalizedY = ((location.y - frame.minY) / max(frame.height, 1)) * 2 - 1
+    return CGPoint(x: normalizedX, y: normalizedY)
+}
+
+struct SceneParticleSystemView: View {
+    let system: SceneParticleSystem
+    let canvasSize: CGSize
+    let scale: CGFloat
+    let time: TimeInterval
+
+    var body: some View {
+        Canvas { context, _ in
+            for index in 0..<system.maxCount {
+                let particle = system.snapshot(index: index, time: time, canvasSize: canvasSize)
+                guard particle.opacity > 0 else { continue }
+
+                switch system.style {
+                case .lightShaft:
+                    drawLightShaft(context: &context, particle: particle)
+                case .rain:
+                    drawRain(context: &context, particle: particle)
+                case .splash:
+                    drawSplash(context: &context, particle: particle)
+                case .droplet:
+                    drawDroplet(context: &context, particle: particle)
+                case .snow:
+                    drawSnow(context: &context, particle: particle)
+                case .fog, .smoke:
+                    drawFog(context: &context, particle: particle)
+                default:
+                    drawParticle(context: &context, particle: particle)
+                }
+            }
+        }
+        .frame(width: canvasSize.width * scale, height: canvasSize.height * scale)
+        .zIndex(system.zIndex)
+        .allowsHitTesting(false)
+    }
+
+    private func drawParticle(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
+        let rect = CGRect(
+            x: particle.position.x * scale - particle.size.width * scale / 2,
+            y: particle.position.y * scale - particle.size.height * scale / 2,
+            width: max(1, particle.size.width * scale),
+            height: max(1, particle.size.height * scale))
+
+        if let sprite = system.sprite {
+            var localContext = context
+            localContext.opacity = particle.opacity
+            localContext.draw(Image(nsImage: sprite), in: rect)
+        } else {
+            context.fill(
+                Path(ellipseIn: rect),
+                with: .color(particle.color.opacity(particle.opacity)))
+        }
+    }
+
+    private func drawSnow(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
+        if let sprite = system.sprite {
+            var localContext = context
+            localContext.opacity = particle.opacity
+            let rect = CGRect(
+                x: particle.position.x * scale - particle.size.width * scale / 2,
+                y: particle.position.y * scale - particle.size.height * scale / 2,
+                width: max(1, particle.size.width * scale),
+                height: max(1, particle.size.height * scale))
+            localContext.draw(Image(nsImage: sprite), in: rect)
+            return
+        }
+
+        let center = CGPoint(x: particle.position.x * scale, y: particle.position.y * scale)
+        let velocityMagnitude = hypot(particle.velocity.dx, particle.velocity.dy)
+        let flakeRadius = clamp(particle.size.width * scale * 0.22, 0.7, 2.8)
+        let tailLength = clamp(velocityMagnitude * scale * 0.008, 1.2, 5.5)
+        let tail = CGPoint(x: center.x - tailLength * 0.45, y: center.y - tailLength)
+
+        var streak = Path()
+        streak.move(to: center)
+        streak.addLine(to: tail)
+        context.stroke(
+            streak,
+            with: .color(particle.color.opacity(particle.opacity * 0.32)),
+            lineWidth: max(0.7, flakeRadius * 0.65))
+
+        let rect = CGRect(
+            x: center.x - flakeRadius,
+            y: center.y - flakeRadius,
+            width: flakeRadius * 2,
+            height: flakeRadius * 2)
+        context.fill(
+            Path(ellipseIn: rect),
+            with: .color(particle.color.opacity(min(1, particle.opacity * 1.08))))
+    }
+
+    private func drawFog(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
+        let width = max(8, particle.size.width * scale * 0.7)
+        let height = max(4, particle.size.height * scale * 0.35)
+        let rect = CGRect(
+            x: particle.position.x * scale - width / 2,
+            y: particle.position.y * scale - height / 2,
+            width: width,
+            height: height)
+        var localContext = context
+        localContext.addFilter(.blur(radius: max(1, width * 0.08)))
+        localContext.fill(
+            Path(ellipseIn: rect),
+            with: .color(particle.color.opacity(particle.opacity * 0.1)))
+    }
+
+    private func drawRain(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
+        if let sprite = system.sprite {
+            let center = CGPoint(x: particle.position.x * scale, y: particle.position.y * scale)
+            let velocityMagnitude = hypot(particle.velocity.dx, particle.velocity.dy)
+            let width = clamp(particle.size.width * scale * 0.05, 0.75, 4.2)
+            let height = clamp(
+                max(width * 2.2, velocityMagnitude * scale * 0.02),
+                8 * scale,
+                64 * scale)
+            let angle = atan2(particle.velocity.dx, -particle.velocity.dy)
+
+            var localContext = context
+            localContext.opacity = particle.opacity
+            localContext.translateBy(x: center.x, y: center.y)
+            localContext.rotate(by: .radians(angle))
+            localContext.draw(
+                Image(nsImage: sprite),
+                in: CGRect(x: -width / 2, y: -height / 2, width: width, height: height))
+            return
+        }
+
+        var path = Path()
+        let start = CGPoint(x: particle.position.x * scale, y: particle.position.y * scale)
+        let unscaledLength = clamp(
+            max(
+                particle.size.height * 0.7,
+                hypot(particle.velocity.dx, particle.velocity.dy) * 0.035),
+            10,
+            82)
+        let fallbackSlant = -unscaledLength * 0.16
+        let unscaledSlant = clamp(
+            abs(particle.velocity.dx) > 0.001
+                ? -particle.velocity.dx * 0.025
+                : fallbackSlant,
+            -22,
+            22)
+        let end = CGPoint(
+            x: start.x + unscaledSlant * scale,
+            y: start.y + unscaledLength * scale)
+        let lineWidth = clamp(particle.size.width * 0.025 * scale, 0.65, 2.8)
+        path.move(to: start)
+        path.addLine(to: end)
+        context.stroke(
+            path,
+            with: .color(particle.color.opacity(particle.opacity * 0.78)),
+            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+    }
+
+    private func drawSplash(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
+        if let sprite = system.sprite {
+            let width = clamp(particle.size.width * scale * 0.22, 2.5, 22)
+            let height = clamp(particle.size.height * scale * 0.38, 1.5, 12)
+            let rect = CGRect(
+                x: particle.position.x * scale - width / 2,
+                y: particle.position.y * scale - height / 2,
+                width: width,
+                height: height)
+            var localContext = context
+            localContext.opacity = particle.opacity
+            localContext.draw(Image(nsImage: sprite), in: rect)
+            return
+        }
+
+        let width = max(4, particle.size.width * scale)
+        let height = max(2, particle.size.height * scale)
+        let rect = CGRect(
+            x: particle.position.x * scale - width / 2,
+            y: particle.position.y * scale - height / 2,
+            width: width,
+            height: height)
+        let path = Path(ellipseIn: rect)
+        context.fill(path, with: .color(particle.color.opacity(particle.opacity * 0.08)))
+        context.stroke(
+            path,
+            with: .color(particle.color.opacity(particle.opacity * 0.82)),
+            lineWidth: max(1, 1.2 * scale))
+    }
+
+    private func drawDroplet(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
+        var path = Path()
+        let start = CGPoint(x: particle.position.x * scale, y: particle.position.y * scale)
+        let end = CGPoint(
+            x: (particle.position.x - particle.velocity.dx * 0.035) * scale,
+            y: (particle.position.y - particle.velocity.dy * 0.035) * scale)
+        path.move(to: start)
+        path.addLine(to: end)
+        context.stroke(
+            path,
+            with: .color(particle.color.opacity(particle.opacity)),
+            lineWidth: max(1, particle.size.width * 0.45 * scale))
+    }
+
+    private func drawLightShaft(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
+        let center = CGPoint(x: particle.position.x * scale, y: particle.position.y * scale)
+        let rawSize = max(particle.size.width, particle.size.height) * scale
+        let maxLength = max(220 * scale, max(canvasSize.width, canvasSize.height) * scale * 1.35)
+        let length = clamp(rawSize * 1.15, 180 * scale, maxLength)
+        let width = clamp(rawSize * 0.11, 28 * scale, 115 * scale)
+        let velocityAngle: Double? = {
+            let dx = Double(particle.velocity.dx)
+            let dy = Double(particle.velocity.dy)
+            guard abs(dx) > 0.001 || abs(dy) > 0.001 else { return nil }
+            return atan2(dx, dy)
+        }()
+        let angle = velocityAngle ?? -0.35
+        let axis = CGPoint(x: CGFloat(sin(angle)), y: CGFloat(cos(angle)))
+        let halfLength = length / 2
+        let start = CGPoint(
+            x: center.x - axis.x * halfLength,
+            y: center.y - axis.y * halfLength)
+        let end = CGPoint(
+            x: center.x + axis.x * halfLength,
+            y: center.y + axis.y * halfLength)
+        var path = Path()
+        path.move(to: start)
+        path.addLine(to: end)
+
+        let baseOpacity = clamp(particle.opacity, 0.025, 0.22)
+        let gradient = Gradient(colors: [
+            particle.color.opacity(0),
+            particle.color.opacity(baseOpacity * 0.48),
+            particle.color.opacity(0),
+        ])
+
+        var glowContext = context
+        glowContext.blendMode = .plusLighter
+        glowContext.addFilter(.blur(radius: max(8, width * 0.38)))
+        glowContext.stroke(
+            path,
+            with: .linearGradient(gradient, startPoint: start, endPoint: end),
+            style: StrokeStyle(lineWidth: width, lineCap: .round))
+
+        var coreContext = context
+        coreContext.blendMode = .plusLighter
+        coreContext.addFilter(.blur(radius: max(2, width * 0.12)))
+        coreContext.stroke(
+            path,
+            with: .linearGradient(
+                Gradient(colors: [
+                    particle.color.opacity(0),
+                    particle.color.opacity(baseOpacity * 0.26),
+                    particle.color.opacity(0),
+                ]),
+                startPoint: start,
+                endPoint: end),
+            style: StrokeStyle(lineWidth: max(2, width * 0.28), lineCap: .round))
+    }
+}

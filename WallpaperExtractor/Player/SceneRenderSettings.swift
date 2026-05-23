@@ -1,0 +1,253 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+enum SceneTextureSelectionMode: String, CaseIterable, Identifiable {
+    case automatic
+    case preferBaseColor
+    case firstResolved
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .automatic:
+            return "Automatic"
+        case .preferBaseColor:
+            return "Base Color"
+        case .firstResolved:
+            return "First Resolved"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .automatic:
+            return "Score textures and avoid masks and helper maps."
+        case .preferBaseColor:
+            return "Bias hard toward diffuse and albedo-like textures."
+        case .firstResolved:
+            return "Use the first texture path exactly as found."
+        }
+    }
+}
+
+struct SceneRenderDebugSettings {
+    let showBaseContent: Bool
+    let showEffectOverlays: Bool
+    let showParticles: Bool
+    let showHoverInspector: Bool
+    let showLayerLab: Bool
+    let layerLabTargetID: String
+    let layerLabEffectIndex: Int
+    let forceNormalBlend: Bool
+    let overlayStrength: Double
+    let rayBlur: Double
+    let cursorParallaxStrength: Double
+    let colorAdjustmentStrength: Double
+    let textScale: Double
+    let playbackSpeed: Double
+    let scriptRuntime: SceneScriptRuntime?
+}
+
+struct SceneSceneSettings {
+    let bloomEnabled: Bool
+    let bloomStrength: Double
+    let bloomThreshold: Double
+    let bloomHdrFeather: Double
+    let bloomHdrIterations: Int
+    let bloomHdrScatter: Double
+    let bloomHdrStrength: Double
+    let bloomHdrThreshold: Double
+    let cameraParallaxEnabled: Bool
+    let cameraParallaxAmount: Double
+    let cameraParallaxDelay: Double
+    let cameraParallaxMouseInfluence: Double
+    let cameraFadeEnabled: Bool
+    let cameraPreviewEnabled: Bool
+    let cameraShakeEnabled: Bool
+    let cameraShakeAmplitude: Double
+    let cameraShakeRoughness: Double
+    let cameraShakeSpeed: Double
+    let zoom: Double
+    let ambientColor: Color?
+    let skylightColor: Color?
+    private let bloomStrengthSource: SceneJSONValue?
+    private let bloomThresholdSource: SceneJSONValue?
+    private let cameraParallaxAmountSource: SceneJSONValue?
+    private let cameraParallaxMouseInfluenceSource: SceneJSONValue?
+    private let cameraShakeAmplitudeSource: SceneJSONValue?
+    private let cameraShakeRoughnessSource: SceneJSONValue?
+    private let cameraShakeSpeedSource: SceneJSONValue?
+    private let zoomSource: SceneJSONValue?
+
+    init(
+        bloomEnabled: Bool = false,
+        bloomStrength: Double = 0,
+        bloomThreshold: Double = 0,
+        bloomHdrFeather: Double = 0,
+        bloomHdrIterations: Int = 0,
+        bloomHdrScatter: Double = 0,
+        bloomHdrStrength: Double = 0,
+        bloomHdrThreshold: Double = 0,
+        cameraParallaxEnabled: Bool = false,
+        cameraParallaxAmount: Double = 0,
+        cameraParallaxDelay: Double = 0,
+        cameraParallaxMouseInfluence: Double = 0,
+        cameraFadeEnabled: Bool = false,
+        cameraPreviewEnabled: Bool = false,
+        cameraShakeEnabled: Bool = false,
+        cameraShakeAmplitude: Double = 0,
+        cameraShakeRoughness: Double = 0,
+        cameraShakeSpeed: Double = 0,
+        zoom: Double = 1,
+        ambientColor: Color? = nil,
+        skylightColor: Color? = nil,
+        bloomStrengthSource: SceneJSONValue? = nil,
+        bloomThresholdSource: SceneJSONValue? = nil,
+        cameraParallaxAmountSource: SceneJSONValue? = nil,
+        cameraParallaxMouseInfluenceSource: SceneJSONValue? = nil,
+        cameraShakeAmplitudeSource: SceneJSONValue? = nil,
+        cameraShakeRoughnessSource: SceneJSONValue? = nil,
+        cameraShakeSpeedSource: SceneJSONValue? = nil,
+        zoomSource: SceneJSONValue? = nil
+    ) {
+        self.bloomEnabled = bloomEnabled
+        self.bloomStrength = bloomStrength
+        self.bloomThreshold = bloomThreshold
+        self.bloomHdrFeather = bloomHdrFeather
+        self.bloomHdrIterations = bloomHdrIterations
+        self.bloomHdrScatter = bloomHdrScatter
+        self.bloomHdrStrength = bloomHdrStrength
+        self.bloomHdrThreshold = bloomHdrThreshold
+        self.cameraParallaxEnabled = cameraParallaxEnabled
+        self.cameraParallaxAmount = cameraParallaxAmount
+        self.cameraParallaxDelay = cameraParallaxDelay
+        self.cameraParallaxMouseInfluence = cameraParallaxMouseInfluence
+        self.cameraFadeEnabled = cameraFadeEnabled
+        self.cameraPreviewEnabled = cameraPreviewEnabled
+        self.cameraShakeEnabled = cameraShakeEnabled
+        self.cameraShakeAmplitude = cameraShakeAmplitude
+        self.cameraShakeRoughness = cameraShakeRoughness
+        self.cameraShakeSpeed = cameraShakeSpeed
+        self.zoom = zoom
+        self.ambientColor = ambientColor
+        self.skylightColor = skylightColor
+        self.bloomStrengthSource = bloomStrengthSource
+        self.bloomThresholdSource = bloomThresholdSource
+        self.cameraParallaxAmountSource = cameraParallaxAmountSource
+        self.cameraParallaxMouseInfluenceSource = cameraParallaxMouseInfluenceSource
+        self.cameraShakeAmplitudeSource = cameraShakeAmplitudeSource
+        self.cameraShakeRoughnessSource = cameraShakeRoughnessSource
+        self.cameraShakeSpeedSource = cameraShakeSpeedSource
+        self.zoomSource = zoomSource
+    }
+
+    init(general: SceneGeneral?) {
+        bloomEnabled = general?.bloom ?? false
+        bloomStrength = general?.bloomstrength?.doubleValue ?? 0
+        bloomThreshold = general?.bloomthreshold?.doubleValue ?? 0
+        bloomHdrFeather = general?.bloomhdrfeather?.doubleValue ?? 0
+        bloomHdrIterations = Int(general?.bloomhdriterations?.doubleValue ?? 0)
+        bloomHdrScatter = general?.bloomhdrscatter?.doubleValue ?? 0
+        bloomHdrStrength = general?.bloomhdrstrength?.doubleValue ?? 0
+        bloomHdrThreshold = general?.bloomhdrthreshold?.doubleValue ?? 0
+        cameraParallaxEnabled = general?.cameraparallax ?? false
+        cameraParallaxAmount = general?.cameraparallaxamount?.doubleValue ?? 0
+        cameraParallaxDelay = general?.cameraparallaxdelay?.doubleValue ?? 0
+        cameraParallaxMouseInfluence = general?.cameraparallaxmouseinfluence?.doubleValue ?? 0
+        cameraFadeEnabled = general?.camerafade ?? false
+        cameraPreviewEnabled = general?.camerapreview ?? false
+        cameraShakeEnabled = general?.camerashake ?? false
+        cameraShakeAmplitude = general?.camerashakeamplitude?.doubleValue ?? 0
+        cameraShakeRoughness = general?.camerashakeroughness?.doubleValue ?? 0
+        cameraShakeSpeed = general?.camerashakespeed?.doubleValue ?? 0
+        zoom = general?.zoom?.doubleValue ?? 1
+        ambientColor = general?.ambientColor
+        skylightColor = general?.skylightColor
+        bloomStrengthSource = general?.bloomstrength
+        bloomThresholdSource = general?.bloomthreshold
+        cameraParallaxAmountSource = general?.cameraparallaxamount
+        cameraParallaxMouseInfluenceSource = general?.cameraparallaxmouseinfluence
+        cameraShakeAmplitudeSource = general?.camerashakeamplitude
+        cameraShakeRoughnessSource = general?.camerashakeroughness
+        cameraShakeSpeedSource = general?.camerashakespeed
+        zoomSource = general?.zoom
+    }
+
+    func zoomScale(at time: TimeInterval, settings: SceneRenderDebugSettings) -> Double {
+        zoomSource?.sampledDouble(at: time, settings: settings) ?? zoom
+    }
+
+    func shakeOffset(at time: TimeInterval, settings: SceneRenderDebugSettings) -> CGSize {
+        guard cameraShakeEnabled, cameraShakeAmplitude > 0 else { return .zero }
+        let speed = max(
+            0.1,
+            cameraShakeSpeedSource?.sampledDouble(at: time, settings: settings) ?? cameraShakeSpeed)
+        let roughness = max(
+            0.2,
+            cameraShakeRoughnessSource?.sampledDouble(at: time, settings: settings) ?? cameraShakeRoughness)
+        let amplitude = CGFloat(
+            cameraShakeAmplitudeSource?.sampledDouble(at: time, settings: settings)
+                ?? cameraShakeAmplitude)
+        let primary = amplitude * 8
+        let secondary = amplitude * 3 * CGFloat(roughness)
+        let x = sin(time * speed * .pi * 2.1) * primary
+            + sin(time * speed * roughness * .pi * 5.7 + 1.7) * secondary
+        let y = cos(time * speed * .pi * 1.9 + 0.9) * primary
+            + cos(time * speed * roughness * .pi * 4.9 + 0.4) * secondary
+        return CGSize(width: x, height: y)
+    }
+
+    func parallaxOffset(
+        for layer: SceneRenderLayer,
+        canvasSize: CGSize,
+        at time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> CGSize {
+        guard cameraParallaxEnabled, cameraParallaxAmount > 0 else { return .zero }
+        let pointer = sceneNormalizedPointerPosition()
+        let influence = max(
+            0,
+            cameraParallaxMouseInfluenceSource?.sampledDouble(at: time, settings: settings)
+                ?? cameraParallaxMouseInfluence)
+        let amount = max(
+            0,
+            cameraParallaxAmountSource?.sampledDouble(at: time, settings: settings)
+                ?? cameraParallaxAmount)
+        let depth = layer.parallaxDepth
+        let cursorScale = max(0, settings.cursorParallaxStrength)
+        let width = canvasSize.width * 0.012 * amount * influence * depth.width * cursorScale
+        let height = canvasSize.height * 0.012 * amount * influence * depth.height * cursorScale
+        return CGSize(
+            width: -pointer.x * width,
+            height: -pointer.y * height)
+    }
+
+    func bloomParameters(
+        for layerSize: CGSize,
+        at time: TimeInterval,
+        settings: SceneRenderDebugSettings
+    ) -> (blurRadius: CGFloat, opacity: Double) {
+        guard bloomEnabled, bloomStrength > 0 else { return (0, 0) }
+        let currentBloomStrength = bloomStrengthSource?.sampledDouble(at: time, settings: settings)
+            ?? bloomStrength
+        let sizeFactor = max(layerSize.width, layerSize.height)
+        let blurRadius = clamp(sizeFactor * 0.018 * currentBloomStrength, 1.5, 40)
+        let threshold = clamp(
+            bloomThresholdSource?.sampledDouble(at: time, settings: settings) ?? bloomThreshold,
+            0,
+            1)
+        let opacity = clamp((currentBloomStrength * 0.12) * (1 - threshold * 0.65), 0.02, 0.55)
+        return (blurRadius, opacity)
+    }
+}
+
+private func sceneNormalizedPointerPosition() -> CGPoint {
+    let location = NSEvent.mouseLocation
+    let screen = NSScreen.screens.first { $0.frame.contains(location) } ?? NSScreen.main
+    let frame = screen?.frame ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+    let x = ((location.x - frame.minX) / max(frame.width, 1)) * 2 - 1
+    let y = ((location.y - frame.minY) / max(frame.height, 1)) * 2 - 1
+    return CGPoint(x: x, y: y)
+}

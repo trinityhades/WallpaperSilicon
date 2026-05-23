@@ -1,0 +1,7659 @@
+import AVFoundation
+import AppKit
+import Combine
+import CoreImage
+import CoreText
+import Metal
+import MetalKit
+import SwiftUI
+
+enum SceneShaderStage: String {
+    case fragment
+    case vertex
+}
+
+struct SceneShaderSourceDescriptor {
+    let stage: SceneShaderStage
+    let path: String
+}
+
+struct SceneShaderPassDescriptor {
+    let index: Int
+    let shaderName: String
+    let sources: [SceneShaderSourceDescriptor]
+    let blending: String?
+    let blendMode: BlendMode
+    let textures: [String?]
+    let combos: [String: SceneJSONValue]
+    let constantShaderValues: [String: SceneJSONValue]
+    let metadata: SceneShaderMetadata?
+
+    var vertexSourcePath: String? {
+        sources.first { $0.stage == .vertex }?.path
+    }
+
+    var fragmentSourcePath: String? {
+        sources.first { $0.stage == .fragment }?.path
+    }
+
+    var fingerprint: String {
+        let sourceFingerprint =
+            sources
+            .sorted { $0.stage.rawValue < $1.stage.rawValue }
+            .map { "\($0.stage.rawValue):\($0.path.lowercased())" }
+            .joined(separator: ",")
+        let textureFingerprint = textures.enumerated()
+            .compactMap { index, texture in
+                guard let texture else { return nil }
+                return "\(index):\(texture.lowercased())"
+            }
+            .joined(separator: ",")
+        return [
+            "shader=\(shaderName.lowercased())",
+            "sources=\(sourceFingerprint)",
+            "textures=\(textureFingerprint)",
+            "combos=\(combos.stableSceneDescription)",
+            "constants=\(constantShaderValues.stableSceneDescription)",
+        ].joined(separator: "|")
+    }
+}
+
+struct SceneShaderProgramDescriptor {
+    let materialPath: String
+    let passes: [SceneShaderPassDescriptor]
+
+    var hasExecutablePasses: Bool {
+        passes.contains { $0.fragmentSourcePath != nil && $0.vertexSourcePath != nil }
+    }
+
+    var fingerprint: String {
+        let passFingerprint =
+            passes
+            .sorted { $0.index < $1.index }
+            .map(\.fingerprint)
+            .joined(separator: "||")
+        return "material=\(materialPath.lowercased())|passes=\(passFingerprint)"
+    }
+}
+
+struct SceneShaderSourceFile {
+    let stage: SceneShaderStage
+    let path: String
+    let source: String
+}
+
+struct SceneShaderSourceBundle {
+    let shaderName: String
+    let materialPath: String
+    let files: [SceneShaderSourceFile]
+    let metadata: SceneShaderMetadata
+
+    func file(for stage: SceneShaderStage) -> SceneShaderSourceFile? {
+        files.first { $0.stage == stage }
+    }
+
+    func source(for stage: SceneShaderStage) -> String? {
+        file(for: stage)?.source
+    }
+
+    func path(for stage: SceneShaderStage) -> String? {
+        file(for: stage)?.path
+    }
+}
+
+struct SceneShaderReflectionEntry: Hashable {
+    enum Kind: String {
+        case attribute
+        case varying
+        case uniform
+        case sampler
+    }
+
+    let kind: Kind
+    let stage: SceneShaderStage
+    let typeName: String
+    let name: String
+    let arrayLength: Int?
+
+    var fingerprint: String {
+        [kind.rawValue, stage.rawValue, typeName, name, arrayLength.map(String.init) ?? ""]
+            .joined(separator: ":")
+    }
+}
+
+struct SceneShaderReflection {
+    let attributes: [SceneShaderReflectionEntry]
+    let varyings: [SceneShaderReflectionEntry]
+    let uniforms: [SceneShaderReflectionEntry]
+    let samplers: [SceneShaderReflectionEntry]
+    let diagnostics: [String]
+
+    static let empty = SceneShaderReflection(
+        attributes: [],
+        varyings: [],
+        uniforms: [],
+        samplers: [],
+        diagnostics: [])
+
+    var hasVertexStage: Bool {
+        (attributes + varyings + uniforms + samplers).contains { $0.stage == .vertex }
+    }
+
+    var hasFragmentStage: Bool {
+        (attributes + varyings + uniforms + samplers).contains { $0.stage == .fragment }
+    }
+
+    var hasBlockingDiagnostics: Bool {
+        diagnostics.contains { $0.localizedCaseInsensitiveContains("missing") }
+    }
+
+    var isExecutableCandidate: Bool {
+        hasVertexStage && hasFragmentStage && !hasBlockingDiagnostics
+    }
+
+    var fingerprint: String {
+        let sections = [attributes, varyings, uniforms, samplers]
+            .map { entries in
+                entries
+                    .sorted { $0.fingerprint < $1.fingerprint }
+                    .map(\.fingerprint)
+                    .joined(separator: ",")
+            }
+            .joined(separator: "|")
+        let diagnosticsFingerprint = diagnostics.sorted().joined(separator: ",")
+        return [sections, diagnosticsFingerprint].joined(separator: "|")
+    }
+
+    static func build(from sourcesByStage: [SceneShaderStage: String], diagnostics: [String] = [])
+        -> SceneShaderReflection
+    {
+        var attributes: [SceneShaderReflectionEntry] = []
+        var varyings: [SceneShaderReflectionEntry] = []
+        var uniforms: [SceneShaderReflectionEntry] = []
+        var samplers: [SceneShaderReflectionEntry] = []
+        var mergedDiagnostics = diagnostics
+        let fragmentSource = sourcesByStage[.fragment] ?? ""
+
+        for (stage, source) in sourcesByStage {
+            let declarations = parseDeclarations(in: source, stage: stage)
+            attributes.append(contentsOf: declarations.filter { $0.kind == .attribute })
+            varyings.append(contentsOf: declarations.filter { $0.kind == .varying })
+            uniforms.append(contentsOf: declarations.filter { $0.kind == .uniform })
+            samplers.append(contentsOf: declarations.filter { $0.kind == .sampler })
+        }
+
+        let vertexVaryings = Dictionary(
+            uniqueKeysWithValues: varyings.filter { $0.stage == .vertex }.map { ($0.name, $0) })
+        let fragmentVaryings = Dictionary(
+            uniqueKeysWithValues: varyings.filter { $0.stage == .fragment }.map { ($0.name, $0) })
+        for (name, fragmentVarying) in fragmentVaryings {
+            guard isReferenced(name: name, in: fragmentSource) else { continue }
+            guard let vertexVarying = vertexVaryings[name] else {
+                mergedDiagnostics.append(
+                    "varying mismatch: fragment expects \(name) but vertex stage does not emit it")
+                continue
+            }
+            if vertexVarying.arrayLength != fragmentVarying.arrayLength
+                || !areCompatibleVaryingTypes(
+                    vertexVarying.typeName,
+                    fragmentVarying.typeName,
+                    varyingName: name)
+            {
+                mergedDiagnostics.append(
+                    "varying mismatch: \(name) differs between vertex and fragment stages")
+            }
+        }
+
+        return SceneShaderReflection(
+            attributes: attributes,
+            varyings: varyings,
+            uniforms: uniforms,
+            samplers: samplers,
+            diagnostics: Array(Set(mergedDiagnostics)).sorted())
+    }
+
+    private static func parseDeclarations(in source: String, stage: SceneShaderStage)
+        -> [SceneShaderReflectionEntry]
+    {
+        let patterns: [(SceneShaderReflectionEntry.Kind, String)] = [
+            (
+                .attribute,
+                #"(?m)^\s*attribute\s+(?:(?:lowp|mediump|highp)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[(\d+)\])?\s*;"#
+            ),
+            (
+                .varying,
+                #"(?m)^\s*varying\s+(?:(?:lowp|mediump|highp)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[(\d+)\])?\s*;"#
+            ),
+            (
+                .uniform,
+                #"(?m)^\s*uniform\s+(?:(?:lowp|mediump|highp)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[(\d+)\])?\s*;"#
+            ),
+        ]
+
+        var entries: [SceneShaderReflectionEntry] = []
+        for (kind, pattern) in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let fullRange = NSRange(source.startIndex..<source.endIndex, in: source)
+            regex.enumerateMatches(in: source, range: fullRange) { match, _, _ in
+                guard let match,
+                    let typeRange = Range(match.range(at: 1), in: source),
+                    let nameRange = Range(match.range(at: 2), in: source)
+                else {
+                    return
+                }
+                let typeName = String(source[typeRange])
+                let name = String(source[nameRange])
+                let arrayLength: Int?
+                if match.numberOfRanges > 3,
+                    let range = Range(match.range(at: 3), in: source)
+                {
+                    arrayLength = Int(source[range])
+                } else {
+                    arrayLength = nil
+                }
+                let entryKind: SceneShaderReflectionEntry.Kind =
+                    typeName.lowercased().hasPrefix("sampler") ? .sampler : kind
+                entries.append(
+                    SceneShaderReflectionEntry(
+                        kind: entryKind,
+                        stage: stage,
+                        typeName: typeName,
+                        name: name,
+                        arrayLength: arrayLength))
+            }
+        }
+        return entries
+    }
+
+    private static func isReferenced(name: String, in source: String) -> Bool {
+        guard
+            let regex = try? NSRegularExpression(
+                pattern: #"\b"# + NSRegularExpression.escapedPattern(for: name) + #"\b"#)
+        else {
+            return true
+        }
+        let matches = regex.matches(
+            in: source, range: NSRange(source.startIndex..<source.endIndex, in: source))
+        return matches.count > 1
+    }
+
+    private static func areCompatibleVaryingTypes(
+        _ vertexType: String,
+        _ fragmentType: String,
+        varyingName: String
+    ) -> Bool {
+        let v = normalizedGLSLType(vertexType)
+        let f = normalizedGLSLType(fragmentType)
+        if v == f { return true }
+
+        // Some workshop shaders declare texcoords with different vector widths
+        // across stages but only read xy in practice.
+        let name = varyingName.lowercased()
+        if name.contains("texcoord") && isFloatVectorType(v) && isFloatVectorType(f) {
+            return true
+        }
+
+        return false
+    }
+
+    private static func normalizedGLSLType(_ typeName: String) -> String {
+        typeName
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isFloatVectorType(_ typeName: String) -> Bool {
+        typeName == "vec2" || typeName == "vec3" || typeName == "vec4"
+    }
+}
+
+struct SceneShaderUniformLayoutEntry {
+    let name: String
+    let typeName: String
+    let arrayLength: Int?
+    let stages: Set<SceneShaderStage>
+    let offset: Int
+    let size: Int
+    let alignment: Int
+
+    var fingerprint: String {
+        [
+            name.lowercased(),
+            typeName.lowercased(),
+            arrayLength.map(String.init) ?? "",
+            stages.map(\.rawValue).sorted().joined(separator: ","),
+            String(offset),
+            String(size),
+            String(alignment),
+        ].joined(separator: ":")
+    }
+}
+
+struct SceneShaderUniformLayout {
+    let entries: [SceneShaderUniformLayoutEntry]
+    let totalBufferSize: Int
+    let diagnostics: [String]
+
+    var fingerprint: String {
+        [
+            entries.map(\.fingerprint).joined(separator: "|"),
+            String(totalBufferSize),
+            diagnostics.sorted().joined(separator: ","),
+        ].joined(separator: "#")
+    }
+
+    static func build(reflection: SceneShaderReflection) -> SceneShaderUniformLayout {
+        struct MergedDecl {
+            var name: String
+            var typeName: String
+            var arrayLength: Int?
+            var stages: Set<SceneShaderStage>
+        }
+
+        var diagnostics: [String] = []
+        var mergedByName: [String: MergedDecl] = [:]
+
+        for uniform in reflection.uniforms {
+            let key = uniform.name.lowercased()
+            if var existing = mergedByName[key] {
+                if existing.typeName.lowercased() != uniform.typeName.lowercased()
+                    || existing.arrayLength != uniform.arrayLength
+                {
+                    diagnostics.append(
+                        "uniform mismatch: \(uniform.name) differs between shader stages")
+                    continue
+                }
+                existing.stages.insert(uniform.stage)
+                mergedByName[key] = existing
+                continue
+            }
+
+            mergedByName[key] = MergedDecl(
+                name: uniform.name,
+                typeName: uniform.typeName,
+                arrayLength: uniform.arrayLength,
+                stages: [uniform.stage])
+        }
+
+        let sortedDecls = mergedByName.values.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+
+        var offset = 0
+        var entries: [SceneShaderUniformLayoutEntry] = []
+
+        for decl in sortedDecls {
+            guard let info = typeInfo(for: decl.typeName, arrayLength: decl.arrayLength) else {
+                diagnostics.append("unsupported uniform type: \(decl.typeName) for \(decl.name)")
+                continue
+            }
+
+            offset = align(offset, to: info.alignment)
+            entries.append(
+                SceneShaderUniformLayoutEntry(
+                    name: decl.name,
+                    typeName: decl.typeName,
+                    arrayLength: decl.arrayLength,
+                    stages: decl.stages,
+                    offset: offset,
+                    size: info.size,
+                    alignment: info.alignment))
+            offset += info.size
+        }
+
+        return SceneShaderUniformLayout(
+            entries: entries,
+            totalBufferSize: align(offset, to: 16),
+            diagnostics: Array(Set(diagnostics)).sorted())
+    }
+
+    private static func align(_ value: Int, to alignment: Int) -> Int {
+        guard alignment > 1 else { return value }
+        let remainder = value % alignment
+        if remainder == 0 { return value }
+        return value + alignment - remainder
+    }
+
+    private static func typeInfo(for typeName: String, arrayLength: Int?) -> (
+        size: Int, alignment: Int
+    )? {
+        let lower = typeName.lowercased()
+
+        let scalarLike: Set<String> = ["float", "int", "uint", "bool"]
+        let base: (size: Int, alignment: Int)?
+        switch lower {
+        case _ where scalarLike.contains(lower):
+            base = (size: 4, alignment: 4)
+        case "vec2", "ivec2", "uvec2", "bvec2":
+            base = (size: 8, alignment: 8)
+        case "vec3", "vec4", "ivec3", "ivec4", "uvec3", "uvec4", "bvec3", "bvec4":
+            base = (size: 16, alignment: 16)
+        case "mat2":
+            base = (size: 32, alignment: 16)
+        case "mat3":
+            base = (size: 48, alignment: 16)
+        case "mat4":
+            base = (size: 64, alignment: 16)
+        default:
+            base = nil
+        }
+
+        guard let base else { return nil }
+        guard let arrayLength, arrayLength > 0 else {
+            return base
+        }
+
+        let stride = align(base.size, to: 16)
+        return (size: stride * arrayLength, alignment: 16)
+    }
+}
+
+enum SceneShaderUniformValueSource: String {
+    case constant
+    case combo
+    case metadataDefault
+    case systemDefault
+    case unresolved
+}
+
+struct SceneShaderUniformBindingEntry {
+    let layout: SceneShaderUniformLayoutEntry
+    let source: SceneShaderUniformValueSource
+    let value: SceneJSONValue?
+
+    var fingerprint: String {
+        [
+            layout.fingerprint,
+            source.rawValue,
+            value?.stableSceneDescription ?? "",
+        ].joined(separator: "~")
+    }
+}
+
+struct SceneShaderUniformBindings {
+    let entries: [SceneShaderUniformBindingEntry]
+    let diagnostics: [String]
+
+    var fingerprint: String {
+        [
+            entries.map(\.fingerprint).joined(separator: "|"),
+            diagnostics.sorted().joined(separator: ","),
+        ].joined(separator: "#")
+    }
+
+    static func build(
+        layout: SceneShaderUniformLayout,
+        constants: [String: SceneJSONValue],
+        combos: [String: SceneJSONValue],
+        metadata: SceneShaderMetadata
+    ) -> SceneShaderUniformBindings {
+        var diagnostics: [String] = []
+        let normalizedConstants = normalizedBindingMap(constants)
+        let normalizedCombos = normalizedBindingMap(combos)
+
+        let entries: [SceneShaderUniformBindingEntry] = layout.entries.map { entry in
+            let lookupKeys = uniformLookupKeys(for: entry.name, metadata: metadata)
+            if let value = firstValue(in: normalizedConstants, keys: lookupKeys) {
+                return SceneShaderUniformBindingEntry(
+                    layout: entry, source: .constant, value: value)
+            }
+            if let value = firstValue(in: normalizedCombos, keys: lookupKeys) {
+                return SceneShaderUniformBindingEntry(layout: entry, source: .combo, value: value)
+            }
+            if let value = metadata.value(for: [entry.name]) {
+                return SceneShaderUniformBindingEntry(
+                    layout: entry, source: .metadataDefault, value: value)
+            }
+            if let value = systemDefault(for: entry.name) {
+                return SceneShaderUniformBindingEntry(
+                    layout: entry, source: .systemDefault, value: value)
+            }
+
+            diagnostics.append("uniform unresolved: \(entry.name)")
+            return SceneShaderUniformBindingEntry(layout: entry, source: .unresolved, value: nil)
+        }
+
+        return SceneShaderUniformBindings(
+            entries: entries,
+            diagnostics: Array(Set(diagnostics)).sorted())
+    }
+
+    private static func normalizedBindingMap(_ values: [String: SceneJSONValue]) -> [String:
+        SceneJSONValue]
+    {
+        var normalized: [String: SceneJSONValue] = [:]
+        for (key, value) in values {
+            let normalizedKey = normalizedUniformName(key)
+            if normalized[normalizedKey] == nil || key == normalizedKey {
+                normalized[normalizedKey] = value
+            }
+        }
+        return normalized
+    }
+
+    private static func firstValue(in map: [String: SceneJSONValue], keys: [String])
+        -> SceneJSONValue?
+    {
+        for key in keys {
+            if let value = map[key] {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func uniformLookupKeys(for name: String, metadata: SceneShaderMetadata)
+        -> [String]
+    {
+        var keys: [String] = []
+
+        func appendKey(_ raw: String?) {
+            guard let raw, !raw.isEmpty else { return }
+            let normalized = normalizedUniformName(raw)
+            guard !normalized.isEmpty, !keys.contains(normalized) else { return }
+            keys.append(normalized)
+        }
+
+        appendKey(name)
+        let stripped = strippedUniformPrefix(name)
+        appendKey(stripped)
+        appendKey("g_\(stripped)")
+
+        if let property = metadata.property(for: [name, stripped, "g_\(stripped)"]) {
+            appendKey(property.name)
+            appendKey(property.material)
+            appendKey(property.combo)
+            appendKey(property.label)
+        }
+
+        return keys
+    }
+
+    private static func strippedUniformPrefix(_ value: String) -> String {
+        let lower = value.lowercased()
+        if lower.hasPrefix("g_") || lower.hasPrefix("u_") {
+            return String(lower.dropFirst(2))
+        }
+        return lower
+    }
+
+    private static func systemDefault(for name: String) -> SceneJSONValue? {
+        let key = normalizedUniformName(name)
+        let compactKey = key.replacingOccurrences(of: "_", with: "")
+        switch key {
+        case "g_time":
+            return .double(0)
+        case "g_direction":
+            return .double(0)
+        case "g_strength":
+            return .double(0.1)
+        case "g_animationspeed":
+            return .double(0.15)
+        case "g_scale":
+            return .double(1)
+        case "g_scrollspeed":
+            return .double(0)
+        case "g_ratio":
+            return .double(1)
+        case "g_flowspeed":
+            return .double(1)
+        case "g_flowamp":
+            return .double(1)
+        case "g_flowphasescale":
+            return .double(2)
+        case "g_multiply":
+            return .double(1)
+        case "g_alphamultiply":
+            return .double(1)
+        case "g_blendmode":
+            return .double(2)
+        case "g_amp":
+            return .double(0.003)
+        case "g_noisealpha":
+            return .double(0.08)
+        case "g_texelsize":
+            return .array([.double(1.0 / 1920.0), .double(1.0 / 1080.0)])
+        case "g_threshold":
+            return .double(0.5)
+        case "g_intensity":
+            return .double(1)
+        case "g_length":
+            return .double(0.5)
+        case "g_pulsethresholds":
+            return .array([.double(0), .double(1)])
+        case "g_tintcolor1", "g_tintcolor2":
+            return .array([.double(1), .double(1), .double(1)])
+        case "g_cloudlod":
+            return .double(0)
+        case "g_color1", "g_color2":
+            return .array([.double(1), .double(1), .double(1)])
+        case "g_screen":
+            return .array([.double(1920), .double(1080), .double(1920.0 / 1080.0)])
+        case "g_parallaxposition", "g_pointerposition", "g_pointerpositionlast":
+            return .array([.double(0), .double(0)])
+        case "g_pointerscale":
+            return .double(1)
+        case "g_scrollx", "g_scrolly":
+            return .double(0)
+        case "g_colorraysstart", "g_colorraysend":
+            return .array([.double(1), .double(1), .double(1)])
+        case "g_startangle", "g_endangle":
+            return .double(0)
+        case "g_radius":
+            return .double(0.5)
+        case "g_keyfuzz":
+            return .double(0.1)
+        case "g_noisepower":
+            return .double(0.35)
+        case "g_audiomultiply", "g_audiopower":
+            return .double(1)
+        case "g_audiospectrum16left", "g_audiospectrum16right":
+            return .array(Array(repeating: .double(0), count: 16))
+        // Caustics / shimmer / audio-bar workshop uniforms
+        case "u_color1", "u_color2":
+            return .array([.double(1), .double(1), .double(1)])
+        case "u_scale":
+            return .double(1)
+        case "u_glow":
+            return .double(0.4)
+        case "u_amount":
+            return .double(0.5)
+        case "u_offset":
+            return .double(0)
+        case "u_timeoffsetscale":
+            return .double(1)
+        case "u_width":
+            return .double(1)
+        // Local contrast
+        case "g_amount":
+            return .double(1)
+        // Fluid simulation
+        case "g_frametime":
+            return .double(0.016)
+        case "g_pointerstate":
+            return .array([.double(0), .double(0), .double(0), .double(0)])
+        case "g_axis":
+            return .array([.double(0), .double(0), .double(1)])
+        case "u_constantvelocityangle":
+            return .double(0)
+        case "u_constantvelocitystrength":
+            return .double(1)
+        case "u_viscosity":
+            return .double(0.1)
+        case "u_axis":
+            return .array([.double(0), .double(0), .double(1)])
+        case "u_shiftvalue":
+            return .double(0)
+        case "u_scanlinewidth":
+            return .double(1)
+        case "u_radius":
+            return .double(0.5)
+        case "u_usernewposition":
+            return .array([.double(0), .double(0)])
+        case "u_colornormalize", "u_lumasaturation", "u_whiteadjustment":
+            return .double(1)
+        case "u_smooth", "g_smooth":
+            return .double(1)
+        case "u_channelmultiplier", "g_channelmultiplier":
+            return .array([.double(1), .double(1), .double(1), .double(1)])
+        case "u_aasmoothness", "u_baropacity":
+            return .double(1)
+        case "u_circleangles":
+            return .array([.double(0), .double(6.28318530718)])
+        // Fluid combine / chromatic aberration
+        case "u_alpha":
+            return .double(0.3)
+        case "u_direction":
+            return .array([.double(1), .double(0)])
+        case "g_modelviewprojectionmatrix",
+            "g_modelviewprojectionmatrixinverse",
+            "g_effecttextureprojectionmatrix",
+            "g_effecttextureprojectionmatrixinverse",
+            "g_effectmodelviewprojectionmatrix":
+            return .array([
+                .double(1), .double(0), .double(0), .double(0),
+                .double(0), .double(1), .double(0), .double(0),
+                .double(0), .double(0), .double(1), .double(0),
+                .double(0), .double(0), .double(0), .double(1),
+            ])
+        default:
+            if compactKey == "gaxis" {
+                return .array([.double(0), .double(0), .double(1)])
+            }
+            if compactKey == "gscrollx" || compactKey == "gscrolly" {
+                return .double(0)
+            }
+            if compactKey == "uusernewposition" {
+                return .array([.double(0), .double(0)])
+            }
+            if compactKey == "uaasmoothness" || compactKey == "ubaropacity" {
+                return .double(1)
+            }
+            if compactKey == "usmooth" || compactKey == "gsmooth" {
+                return .double(1)
+            }
+            if compactKey == "uchannelmultiplier" || compactKey == "gchannelmultiplier" {
+                return .array([.double(1), .double(1), .double(1), .double(1)])
+            }
+            if compactKey == "ucircleangles" {
+                return .array([.double(0), .double(6.28318530718)])
+            }
+            if isTextureResolutionUniform(key) {
+                return .array([.double(1), .double(1), .double(1), .double(1)])
+            }
+            return nil
+        }
+    }
+
+    private static func normalizedUniformName(_ value: String) -> String {
+        value
+            .lowercased()
+            .unicodeScalars
+            .filter { CharacterSet.alphanumerics.contains($0) || $0 == "_" }
+            .map(String.init)
+            .joined()
+    }
+
+    private static func isTextureResolutionUniform(_ key: String) -> Bool {
+        guard key.hasPrefix("g_texture"), key.hasSuffix("resolution") else {
+            return false
+        }
+        let middle =
+            key
+            .replacingOccurrences(of: "g_texture", with: "")
+            .replacingOccurrences(of: "resolution", with: "")
+        return !middle.isEmpty && middle.allSatisfy(\.isNumber)
+    }
+}
+
+struct SceneShaderSamplerBinding {
+    let name: String
+    let textureIndex: Int
+    let rawReference: String?
+    let resolvedPath: String?
+
+    var fingerprint: String {
+        [
+            name.lowercased(),
+            String(textureIndex),
+            rawReference?.lowercased() ?? "",
+            resolvedPath?.lowercased() ?? "",
+        ].joined(separator: ":")
+    }
+
+    static func resolve(
+        reflection: SceneShaderReflection,
+        rawTextureReferences: [Int: String],
+        resolvedTexturePaths: [Int: String]
+    ) -> [SceneShaderSamplerBinding] {
+        reflection.samplers
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            .enumerated()
+            .map { samplerPosition, entry in
+                let slot = textureSlot(for: entry.name) ?? samplerPosition
+                return SceneShaderSamplerBinding(
+                    name: entry.name,
+                    textureIndex: slot,
+                    rawReference: rawTextureReferences[slot],
+                    resolvedPath: resolvedTexturePaths[slot])
+            }
+    }
+
+    private static func textureSlot(for uniformName: String) -> Int? {
+        let lower = uniformName.lowercased()
+        guard lower.hasPrefix("g_texture") else { return nil }
+        let suffix = lower.replacingOccurrences(of: "g_texture", with: "")
+        return Int(suffix)
+    }
+}
+
+struct SceneShaderPreprocessResult {
+    let sourcesByStage: [SceneShaderStage: String]
+    let reflection: SceneShaderReflection
+    let diagnostics: [String]
+}
+
+struct SceneShaderMSLTranslation {
+    enum Kind: String {
+        case genericImage
+        case blend
+        case waterFlow
+        case water
+        case blur
+        case shake
+        case vhs
+        case foliage
+        case iris
+        case refraction
+        case xray
+        case godRays
+        case caustics
+        case shimmer
+        case audioBar
+        case depthParallax
+        case localContrast
+        case tint
+        case fluidSimulation
+        case shine
+        case chromaticAberration
+        case unsupported
+        case missingStage
+    }
+
+    let kind: Kind
+    let vertexSource: String?
+    let fragmentSource: String?
+    let diagnostics: [String]
+
+    var isTranslatable: Bool {
+        kind != .unsupported && kind != .missingStage
+    }
+
+    var fingerprint: String {
+        [
+            kind.rawValue,
+            vertexSource ?? "",
+            fragmentSource ?? "",
+            diagnostics.sorted().joined(separator: ","),
+        ].joined(separator: "#")
+    }
+}
+
+enum SceneShaderMSLTranslator {
+    static func translate(
+        shaderName: String,
+        sourcesByStage: [SceneShaderStage: String]
+    ) -> SceneShaderMSLTranslation {
+        guard let vertexGLSL = sourcesByStage[.vertex],
+            let fragmentGLSL = sourcesByStage[.fragment]
+        else {
+            return SceneShaderMSLTranslation(
+                kind: .missingStage,
+                vertexSource: nil,
+                fragmentSource: nil,
+                diagnostics: ["missing shader stage for GLSL-to-MSL translation"])
+        }
+
+        // First milestone: compile-safe passthrough translation for generic image shaders.
+        if isGenericImagePair(vertexGLSL: vertexGLSL, fragmentGLSL: fragmentGLSL) {
+            let symbol = sanitizedSymbolName(shaderName)
+            let msl = genericImageMSL(symbol: symbol)
+            return SceneShaderMSLTranslation(
+                kind: .genericImage,
+                vertexSource: msl.vertex,
+                fragmentSource: msl.fragment,
+                diagnostics: [])
+        }
+
+        let family = classifyFamily(
+            shaderName: shaderName,
+            vertexGLSL: vertexGLSL,
+            fragmentGLSL: fragmentGLSL)
+        if family != .unsupported {
+            return SceneShaderMSLTranslation(
+                kind: family,
+                vertexSource: nil,
+                fragmentSource: nil,
+                diagnostics: [])
+        }
+
+        let lowerShaderName = shaderName.lowercased()
+        if lowerShaderName.hasPrefix("effects/") || lowerShaderName.contains("/effects/") {
+            // Runtime effect shaders can still execute through the CI heuristic path.
+            // Keep diagnostics quiet to avoid noisy false negatives when no direct MSL
+            // translation exists yet.
+            return SceneShaderMSLTranslation(
+                kind: .unsupported,
+                vertexSource: nil,
+                fragmentSource: nil,
+                diagnostics: [])
+        }
+
+        return SceneShaderMSLTranslation(
+            kind: .unsupported,
+            vertexSource: nil,
+            fragmentSource: nil,
+            diagnostics: [])
+    }
+
+    private static func isGenericImagePair(vertexGLSL: String, fragmentGLSL: String) -> Bool {
+        let normalizedVertex = normalize(vertexGLSL)
+        let normalizedFragment = normalize(fragmentGLSL)
+        let vertexPatternA = normalizedVertex.contains(
+            "gl_position=g_modelviewprojectionmatrix*vec4(a_position,1.0);")
+        let vertexPatternB =
+            normalizedVertex.contains("v_texcoord=a_texcoord;")
+            || normalizedVertex.contains("v_texcoord.xy=a_texcoord;")
+        let fragmentPattern = normalizedFragment.contains(
+            "gl_fragcolor=texture2d(g_texture0,v_texcoord")
+        return vertexPatternA && vertexPatternB && fragmentPattern
+    }
+
+    private static func genericImageMSL(symbol: String) -> (vertex: String, fragment: String) {
+        let vertex = """
+            #include <metal_stdlib>
+            using namespace metal;
+
+            struct \(symbol)_VertexIn {
+                float3 position [[attribute(0)]];
+                float2 texCoord [[attribute(1)]];
+            };
+
+            struct \(symbol)_VertexOut {
+                float4 position [[position]];
+                float2 texCoord;
+            };
+
+            struct \(symbol)_Uniforms {
+                float4x4 modelViewProjectionMatrix;
+            };
+
+            vertex \(symbol)_VertexOut \(symbol)_vertex_main(
+                \(symbol)_VertexIn in [[stage_in]],
+                constant \(symbol)_Uniforms& uniforms [[buffer(0)]])
+            {
+                \(symbol)_VertexOut out;
+                out.position = uniforms.modelViewProjectionMatrix * float4(in.position, 1.0);
+                out.texCoord = in.texCoord;
+                return out;
+            }
+            """
+
+        let fragment = """
+            #include <metal_stdlib>
+            using namespace metal;
+
+            struct \(symbol)_VertexOut {
+                float4 position [[position]];
+                float2 texCoord;
+            };
+
+            fragment float4 \(symbol)_fragment_main(
+                \(symbol)_VertexOut in [[stage_in]],
+                texture2d<float> texture0 [[texture(0)]],
+                sampler textureSampler [[sampler(0)]])
+            {
+                return texture0.sample(textureSampler, in.texCoord);
+            }
+            """
+
+        return (vertex: vertex, fragment: fragment)
+    }
+
+    private static func normalize(_ source: String) -> String {
+        source
+            .lowercased()
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "\t", with: "")
+    }
+
+    private static func sanitizedSymbolName(_ shaderName: String) -> String {
+        let cleaned =
+            shaderName
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: ".", with: "_")
+            .lowercased()
+        let filtered = cleaned.unicodeScalars.map { scalar -> String in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "_" ? String(scalar) : "_"
+        }.joined()
+        if filtered.first?.isNumber == true {
+            return "shader_\(filtered)"
+        }
+        return filtered.isEmpty ? "shader_runtime" : filtered
+    }
+
+    private static func classifyFamily(
+        shaderName: String,
+        vertexGLSL: String,
+        fragmentGLSL: String
+    ) -> SceneShaderMSLTranslation.Kind {
+        let lowerName = shaderName.lowercased()
+        let normalizedVertex = normalize(vertexGLSL)
+        let normalizedFragment = normalize(fragmentGLSL)
+
+        if lowerName.contains("blend") {
+            return .blend
+        }
+        if lowerName.contains("cloud") {
+            return .blend
+        }
+        if lowerName.contains("waterflow") || lowerName.contains("flow")
+            || normalizedFragment.contains("flowmap")
+        {
+            return .waterFlow
+        }
+        if lowerName.contains("water") || normalizedFragment.contains("ripplestrength")
+            || normalizedFragment.contains("waterwaves")
+        {
+            return .water
+        }
+        if lowerName.contains("caustics") {
+            return .caustics
+        }
+        if lowerName.contains("shimmer") {
+            return .shimmer
+        }
+        if lowerName.contains("audio") {
+            return .audioBar
+        }
+        if lowerName.contains("depthparallax") {
+            return .depthParallax
+        }
+        if lowerName.contains("localcontrast") {
+            return .localContrast
+        }
+        if lowerName.contains("fluidsimulation") {
+            return .fluidSimulation
+        }
+        if lowerName.contains("shine") {
+            return .shine
+        }
+        if lowerName.contains("chromatic") {
+            return .chromaticAberration
+        }
+        if lowerName.hasSuffix("/tint") || lowerName == "effects/tint" {
+            return .tint
+        }
+        if lowerName.contains("blur") || normalizedFragment.contains("gaussian") {
+            return .blur
+        }
+        if lowerName.contains("sharpen") {
+            return .blur
+        }
+        if lowerName.contains("pulse") {
+            return .blend
+        }
+        if lowerName.contains("shake") {
+            return .shake
+        }
+        if lowerName.contains("vhs") {
+            return .vhs
+        }
+        if lowerName.contains("foliage") || lowerName.contains("leaf")
+            || normalizedFragment.contains("foliage")
+        {
+            return .foliage
+        }
+        if lowerName.contains("iris") || normalizedVertex.contains("saccade") {
+            return .iris
+        }
+        if lowerName.contains("refract") || lowerName.contains("refraction") {
+            return .refraction
+        }
+        if lowerName.contains("xray") {
+            return .xray
+        }
+        if lowerName.contains("god") || lowerName.contains("shaft")
+            || normalizedFragment.contains("ray")
+        {
+            return .godRays
+        }
+
+        return .unsupported
+    }
+}
+
+enum SceneShaderPreprocessor {
+    static func preprocess(
+        bundle: SceneShaderSourceBundle,
+        combos: [String: SceneJSONValue],
+        headerLookup: @escaping (_ includeName: String, _ shaderPath: String) -> String?
+    ) -> SceneShaderPreprocessResult {
+        var sourcesByStage: [SceneShaderStage: String] = [:]
+        var diagnostics: [String] = []
+        let normalizedCombos = Dictionary(
+            uniqueKeysWithValues: combos.map { ($0.key.lowercased(), $0.value) })
+
+        for file in bundle.files {
+            let result = preprocessFile(
+                source: file.source,
+                stage: file.stage,
+                shaderPath: file.path,
+                combos: normalizedCombos,
+                headerLookup: headerLookup,
+                includeStack: [])
+            sourcesByStage[file.stage] = result.source
+            diagnostics.append(contentsOf: result.diagnostics)
+        }
+
+        let reflection = SceneShaderReflection.build(from: sourcesByStage, diagnostics: diagnostics)
+        return SceneShaderPreprocessResult(
+            sourcesByStage: sourcesByStage,
+            reflection: reflection,
+            diagnostics: Array(Set(diagnostics)).sorted())
+    }
+
+    private static func preprocessFile(
+        source: String,
+        stage: SceneShaderStage,
+        shaderPath: String,
+        combos: [String: SceneJSONValue],
+        headerLookup: @escaping (_ includeName: String, _ shaderPath: String) -> String?,
+        includeStack: [String]
+    ) -> (source: String, diagnostics: [String]) {
+        var diagnostics: [String] = []
+        var defines = Dictionary(
+            uniqueKeysWithValues: combos.map { ($0.key.lowercased(), comboEnabled($0.value)) })
+        var output: [String] = []
+        var stateStack: [ConditionalState] = []
+
+        for rawLine in source.split(whereSeparator: \.isNewline).map(String.init) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+
+            if let includeName = includeName(in: line) {
+                guard currentBranchIsActive(stateStack) else { continue }
+                if includeStack.contains(includeName.lowercased()) {
+                    diagnostics.append("recursive include: \(includeName) from \(shaderPath)")
+                    continue
+                }
+                guard let includeSource = headerLookup(includeName, shaderPath) else {
+                    diagnostics.append("missing include: \(includeName) from \(shaderPath)")
+                    continue
+                }
+                let includeResult = preprocessFile(
+                    source: includeSource,
+                    stage: stage,
+                    shaderPath: includeName,
+                    combos: combos,
+                    headerLookup: headerLookup,
+                    includeStack: includeStack + [includeName.lowercased()])
+                output.append(includeResult.source)
+                diagnostics.append(contentsOf: includeResult.diagnostics)
+                continue
+            }
+
+            if let directive = conditionalDirective(in: line) {
+                switch directive {
+                case .ifValue(let expression):
+                    let parentActive = currentBranchIsActive(stateStack)
+                    let result = evaluate(expression: expression, defines: defines)
+                    stateStack.append(
+                        ConditionalState(
+                            parentActive: parentActive, branchSatisfied: result,
+                            branchActive: result && parentActive))
+                case .ifdef(let name):
+                    let parentActive = currentBranchIsActive(stateStack)
+                    let result = defines[name.lowercased()] == true
+                    stateStack.append(
+                        ConditionalState(
+                            parentActive: parentActive, branchSatisfied: result,
+                            branchActive: result && parentActive))
+                case .ifndef(let name):
+                    let parentActive = currentBranchIsActive(stateStack)
+                    let result = defines[name.lowercased()] != true
+                    stateStack.append(
+                        ConditionalState(
+                            parentActive: parentActive, branchSatisfied: result,
+                            branchActive: result && parentActive))
+                case .elif(let expression):
+                    guard var state = stateStack.popLast() else { continue }
+                    let result =
+                        !state.branchSatisfied && state.parentActive
+                        && evaluate(expression: expression, defines: defines)
+                    state.branchSatisfied = state.branchSatisfied || result
+                    state.branchActive = result
+                    stateStack.append(state)
+                case .else:
+                    guard var state = stateStack.popLast() else { continue }
+                    let result = state.parentActive && !state.branchSatisfied
+                    state.branchSatisfied = true
+                    state.branchActive = result
+                    stateStack.append(state)
+                case .endif:
+                    _ = stateStack.popLast()
+                case .define(let name, let value):
+                    guard currentBranchIsActive(stateStack) else { continue }
+                    defines[name.lowercased()] = evaluate(expression: value, defines: defines)
+                case .undef(let name):
+                    guard currentBranchIsActive(stateStack) else { continue }
+                    defines.removeValue(forKey: name.lowercased())
+                }
+                continue
+            }
+
+            guard currentBranchIsActive(stateStack) else { continue }
+            output.append(rawLine)
+        }
+
+        if !stateStack.isEmpty {
+            diagnostics.append("unterminated conditional block in \(shaderPath)")
+        }
+
+        return (output.joined(separator: "\n"), diagnostics)
+    }
+
+    private static func includeName(in line: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"^#include\s+["<]([^">]+)[">]"#),
+            let match = regex.firstMatch(
+                in: line, range: NSRange(line.startIndex..<line.endIndex, in: line)),
+            let range = Range(match.range(at: 1), in: line)
+        else {
+            return nil
+        }
+        return String(line[range])
+    }
+
+    private static func conditionalDirective(in line: String) -> ConditionalDirective? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("#") else { return nil }
+        let withoutHash = String(trimmed.dropFirst()).trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let pieces = withoutHash.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard let directiveToken = pieces.first else { return nil }
+        let directive = directiveToken.lowercased()
+        let rawRemainder = pieces.count > 1 ? String(pieces[1]) : ""
+        let remainder =
+            rawRemainder.components(separatedBy: "//").first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        switch directive {
+        case "ifdef":
+            return .ifdef(remainder)
+        case "ifndef":
+            return .ifndef(remainder)
+        case "if":
+            return .ifValue(remainder)
+        case "elif":
+            return .elif(remainder)
+        case "else":
+            return .else
+        case "endif":
+            return .endif
+        case "define":
+            let defineParts = remainder.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            let name = defineParts.first.map(String.init) ?? ""
+            let value = defineParts.count > 1 ? String(defineParts[1]) : "1"
+            return .define(name, value)
+        case "undef":
+            return .undef(remainder)
+        default:
+            return nil
+        }
+    }
+
+    private static func currentBranchIsActive(_ states: [ConditionalState]) -> Bool {
+        states.allSatisfy(\.branchActive)
+    }
+
+    private static func evaluate(expression: String, defines: [String: Bool]) -> Bool {
+        let normalized =
+            expression
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "(", with: "")
+            .replacingOccurrences(of: ")", with: "")
+            .lowercased()
+        if normalized.isEmpty {
+            return false
+        }
+        if normalized == "1" || normalized == "true" {
+            return true
+        }
+        if normalized == "0" || normalized == "false" {
+            return false
+        }
+        if normalized.hasPrefix("!") {
+            return !evaluate(expression: String(normalized.dropFirst()), defines: defines)
+        }
+        if normalized.contains("||") {
+            return normalized.components(separatedBy: "||").contains {
+                evaluate(expression: $0, defines: defines)
+            }
+        }
+        if normalized.contains("&&") {
+            return normalized.components(separatedBy: "&&").allSatisfy {
+                evaluate(expression: $0, defines: defines)
+            }
+        }
+        if normalized.contains("==") {
+            let pieces = normalized.components(separatedBy: "==")
+            guard pieces.count == 2 else { return false }
+            return evaluateScalar(pieces[0], defines: defines)
+                == evaluateScalar(pieces[1], defines: defines)
+        }
+        if normalized.contains("!=") {
+            let pieces = normalized.components(separatedBy: "!=")
+            guard pieces.count == 2 else { return false }
+            return evaluateScalar(pieces[0], defines: defines)
+                != evaluateScalar(pieces[1], defines: defines)
+        }
+        return defines[normalized] ?? false
+    }
+
+    private static func evaluateScalar(_ token: String, defines: [String: Bool]) -> Int {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let numeric = Int(trimmed) {
+            return numeric
+        }
+        return defines[trimmed.lowercased()] == true ? 1 : 0
+    }
+
+    private static func comboEnabled(_ value: SceneJSONValue) -> Bool {
+        if let boolValue = value.boolValue {
+            return boolValue
+        }
+        if let number = value.doubleValue {
+            return number != 0
+        }
+        if let stringValue = value.flexibleString?.lowercased() {
+            switch stringValue {
+            case "", "0", "false", "off", "disabled", "none":
+                return false
+            default:
+                return true
+            }
+        }
+        return false
+    }
+
+    private struct ConditionalState {
+        let parentActive: Bool
+        var branchSatisfied: Bool
+        var branchActive: Bool
+    }
+
+    private enum ConditionalDirective {
+        case ifValue(String)
+        case ifdef(String)
+        case ifndef(String)
+        case elif(String)
+        case `else`
+        case endif
+        case define(String, String)
+        case undef(String)
+    }
+}
+
+struct SceneShaderRuntimePass {
+    let index: Int
+    let materialPath: String
+    let shaderName: String
+    let blendMode: BlendMode
+    let sourceBundle: SceneShaderSourceBundle
+    let preprocessedSources: [SceneShaderStage: String]
+    let reflection: SceneShaderReflection
+    let mslTranslation: SceneShaderMSLTranslation
+    let uniformLayout: SceneShaderUniformLayout
+    let uniformBindings: SceneShaderUniformBindings
+    let samplerBindings: [SceneShaderSamplerBinding]
+    let combos: [String: SceneJSONValue]
+    let constants: [String: SceneJSONValue]
+    let rawTextureReferences: [Int: String]
+    let resolvedTexturePaths: [Int: String]
+    let textureContentsByIndex: [Int: SceneEffectTextureContent]
+
+    var isExecutableCandidate: Bool {
+        preprocessedSources[.vertex] != nil
+            && preprocessedSources[.fragment] != nil
+    }
+
+    var diagnostics: [String] {
+        Array(
+            Set(
+                reflection.diagnostics
+                    + uniformLayout.diagnostics
+                    + uniformBindings.diagnostics
+                    + mslTranslation.diagnostics)
+        )
+        .sorted()
+    }
+
+    var cacheKey: String {
+        let textureFingerprint =
+            resolvedTexturePaths
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key):\($0.value.lowercased())" }
+            .joined(separator: ",")
+        let rawTextureFingerprint =
+            rawTextureReferences
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key):\($0.value.lowercased())" }
+            .joined(separator: ",")
+        let sourceFingerprint = sourceBundle.files
+            .sorted { $0.path < $1.path }
+            .map { "\($0.stage.rawValue):\($0.path.lowercased())" }
+            .joined(separator: ",")
+        return [
+            "material=\(materialPath.lowercased())",
+            "shader=\(shaderName.lowercased())",
+            "sources=\(sourceFingerprint)",
+            "reflection=\(reflection.fingerprint)",
+            "translation=\(mslTranslation.fingerprint)",
+            "uniformLayout=\(uniformLayout.fingerprint)",
+            "uniformBindings=\(uniformBindings.fingerprint)",
+            "samplers=\(samplerBindings.map(\.fingerprint).joined(separator: ","))",
+            "combos=\(combos.stableSceneDescription)",
+            "constants=\(constants.stableSceneDescription)",
+            "rawTextures=\(rawTextureFingerprint)",
+            "textures=\(textureFingerprint)",
+        ].joined(separator: "|")
+    }
+}
+
+enum SceneBuiltinShaderHeaders {
+    static func source(named includeName: String) -> String? {
+        let normalized = normalizeName(includeName)
+        if let source = sources[normalized] {
+            return source
+        }
+        let base = normalizeName((normalized as NSString).deletingPathExtension)
+        return sources[base] ?? sources["\(base).h"] ?? sources["\(base).glsl"]
+    }
+
+    private static let sources: [String: String] = [
+        "common.h": """
+        #define M_PI 3.14159265359
+        #define M_PI_2 1.57079632679
+        #define SQRT_2 1.41421356237
+        #define SQRT_3 1.73205080757
+        #define CAST2(x) vec2(x, x)
+        #define CAST3(x) vec3(x, x, x)
+        #define CAST4(x) vec4(x, x, x, x)
+        float saturate(float value) { return clamp(value, 0.0, 1.0); }
+        vec2 rotateVec2(vec2 value, float angle) {
+            float s = sin(angle);
+            float c = cos(angle);
+            return vec2(value.x * c - value.y * s, value.x * s + value.y * c);
+        }
+        """,
+        "common_blending.h": """
+        vec4 BlendOpacity(vec4 base, vec4 overlay, float alpha) {
+            return mix(base, overlay, clamp(alpha, 0.0, 1.0));
+        }
+        vec4 ApplyBlending(int mode, vec4 base, vec4 overlay, float alpha) {
+            return BlendOpacity(base, overlay, alpha);
+        }
+        """,
+        "common_composite.h": """
+        vec2 ApplyCompositeOffset(vec2 uv, vec4 resolution) {
+            return uv + resolution.zw * 0.5;
+        }
+        """,
+        "common_fragment.h": """
+        vec4 texSample2D(sampler2D image, vec2 uv) {
+            return texture2D(image, uv);
+        }
+        float greyscale(vec3 color) {
+            return dot(color, vec3(0.2126, 0.7152, 0.0722));
+        }
+        """,
+        "common_vertex.h": """
+        vec4 mul(vec4 value, mat4 matrix) {
+            return matrix * value;
+        }
+        """,
+        "common_blur.h": "",
+        "common_fog.h": "",
+        "common_foliage.h": "",
+        "common_particles.h": "",
+        "common_perspective.h": "",
+        "common_pbr.h": "",
+        "common_pbr_2.h": "",
+    ]
+
+    private static func normalizeName(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+    }
+}
+
+@MainActor
+struct SceneWallpaperPlayerView: View {
+    let project: WallpaperProject
+    let muted: Bool
+    let showDebugUI: Bool
+
+    @StateObject private var model = SceneWallpaperModel()
+    @StateObject private var scriptRuntime = SceneScriptRuntime()
+    @State private var showingDebugPanel = false
+    @AppStorage("sceneRenderShowBaseContent") private var showBaseContent = true
+    @AppStorage("sceneRenderShowEffectOverlays") private var showEffectOverlays = true
+    @AppStorage("sceneRenderShowParticles") private var showParticles = true
+    @AppStorage("sceneRenderShowHoverInspector") private var showHoverInspector = false
+    @AppStorage("sceneRenderShowLayerLab") private var showLayerLab = true
+    @AppStorage("sceneRenderLayerLabTargetID") private var layerLabTargetID = ""
+    @AppStorage("sceneRenderLayerLabEffectIndex") private var layerLabEffectIndex = 0
+    @AppStorage("sceneRenderForceNormalBlend") private var forceNormalBlend = false
+    @AppStorage("sceneRenderOverlayStrength") private var overlayStrength = 0.4
+    @AppStorage("sceneRenderRayBlur") private var rayBlur = 0.5
+    @AppStorage("sceneRenderCursorParallaxStrength") private var cursorParallaxStrength = 1.0
+    @AppStorage("sceneRenderColorAdjustmentStrength") private var colorAdjustmentStrength = 0.35
+    @AppStorage("sceneRenderTextScale") private var textScale = 1.0
+    @AppStorage("sceneRenderPlaybackSpeed") private var playbackSpeed = 1.0
+    @AppStorage("sceneRenderWallpaperFPS") private var wallpaperFPS = 20.0
+    @AppStorage("sceneRenderTextureSelectionMode") private var textureSelectionModeRaw =
+        SceneTextureSelectionMode.automatic.rawValue
+    @State private var audioSettings = SceneAudioSettings()
+
+    init(project: WallpaperProject, muted: Bool, showDebugUI: Bool = true) {
+        self.project = project
+        self.muted = muted
+        self.showDebugUI = showDebugUI
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ZStack(alignment: .topLeading) {
+                sceneContent
+
+                if showDebugUI, case .loaded(let document) = model.state {
+                    VStack {
+                        HStack {
+                            SceneStatusView(document: document)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(12)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if showDebugUI {
+                SceneRenderDebugPanel(
+                    isExpanded: $showingDebugPanel,
+                    showBaseContent: $showBaseContent,
+                    showEffectOverlays: $showEffectOverlays,
+                    showParticles: $showParticles,
+                    showHoverInspector: $showHoverInspector,
+                    showLayerLab: $showLayerLab,
+                    layerLabTargetID: $layerLabTargetID,
+                    layerLabEffectIndex: $layerLabEffectIndex,
+                    forceNormalBlend: $forceNormalBlend,
+                    overlayStrength: $overlayStrength,
+                    rayBlur: $rayBlur,
+                    cursorParallaxStrength: $cursorParallaxStrength,
+                    colorAdjustmentStrength: $colorAdjustmentStrength,
+                    textScale: $textScale,
+                    playbackSpeed: $playbackSpeed,
+                    textureSelectionMode: textureSelectionModeBinding,
+                    labLayerTargets: labLayerTargets,
+                    audioSettings: $audioSettings,
+                    audioTracks: model.audioTracks,
+                    scriptRuntime: scriptRuntime,
+                    reset: resetDebugSettings
+                )
+            }
+        }
+        .background(Color.black)
+        .task(id: reloadKey) {
+            let persistedAudioSettings = loadAudioSettings()
+            if audioSettings != persistedAudioSettings {
+                audioSettings = persistedAudioSettings
+            }
+            await model.load(
+                project: project,
+                textureSelectionMode: textureSelectionMode,
+                scriptRuntime: scriptRuntime,
+                audioSettings: persistedAudioSettings)
+            model.setMuted(muted)
+        }
+        .onChange(of: audioSettings) { _, newValue in
+            saveAudioSettings(newValue)
+            model.applyAudioSettings(newValue)
+        }
+        .onChange(of: muted) { _, newValue in
+            model.setMuted(newValue)
+        }
+        .onDisappear {
+            model.stopAudio()
+        }
+    }
+
+    @ViewBuilder
+    private var sceneContent: some View {
+        switch model.state {
+        case .idle, .loading:
+            ProgressView("Loading scene...")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .tint(.white)
+        case .failed(let message):
+            SceneMessageView(systemImage: "exclamationmark.triangle", message: message)
+        case .loaded(let document):
+            SceneCanvasView(
+                document: document,
+                muted: muted,
+                debugSettings: debugSettings,
+                frameRate: effectiveFrameRate,
+                layerLabTargetID: $layerLabTargetID,
+                layerLabEffectIndex: $layerLabEffectIndex)
+        }
+    }
+
+    private var effectiveFrameRate: Double {
+        if showDebugUI {
+            return 30
+        }
+        return min(60, max(12, wallpaperFPS))
+    }
+
+    private var debugSettings: SceneRenderDebugSettings {
+        SceneRenderDebugSettings(
+            showBaseContent: showBaseContent,
+            showEffectOverlays: showEffectOverlays,
+            showParticles: showParticles,
+            showHoverInspector: showDebugUI ? showHoverInspector : false,
+            showLayerLab: showDebugUI ? showLayerLab : false,
+            layerLabTargetID: layerLabTargetID,
+            layerLabEffectIndex: layerLabEffectIndex,
+            forceNormalBlend: forceNormalBlend,
+            overlayStrength: overlayStrength,
+            rayBlur: rayBlur,
+            cursorParallaxStrength: cursorParallaxStrength,
+            colorAdjustmentStrength: colorAdjustmentStrength,
+            textScale: textScale,
+            playbackSpeed: max(0, playbackSpeed),
+            scriptRuntime: scriptRuntime)
+    }
+
+    private var labLayerTargets: [SceneLayerLabTarget] {
+        guard case .loaded(let document) = model.state else { return [] }
+        return document.layers.map {
+            SceneLayerLabTarget(
+                id: $0.id,
+                title: $0.debugDisplayName,
+                detail: $0.debugAssetPath ?? $0.id)
+        }
+    }
+
+    private var textureSelectionMode: SceneTextureSelectionMode {
+        SceneTextureSelectionMode(rawValue: textureSelectionModeRaw) ?? .automatic
+    }
+
+    private var textureSelectionModeBinding: Binding<SceneTextureSelectionMode> {
+        Binding(
+            get: { textureSelectionMode },
+            set: { textureSelectionModeRaw = $0.rawValue })
+    }
+
+    private var reloadKey: String {
+        [project.id, textureSelectionModeRaw].joined(separator: "::")
+    }
+
+    private var audioSettingsDefaultsKey: String {
+        let token = Data(project.id.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "=", with: "")
+        return "sceneAudioSettings.\(token)"
+    }
+
+    private func loadAudioSettings() -> SceneAudioSettings {
+        guard let data = UserDefaults.standard.data(forKey: audioSettingsDefaultsKey) else {
+            return SceneAudioSettings()
+        }
+        return (try? JSONDecoder().decode(SceneAudioSettings.self, from: data))
+            ?? SceneAudioSettings()
+    }
+
+    private func saveAudioSettings(_ settings: SceneAudioSettings) {
+        guard let data = try? JSONEncoder().encode(settings) else { return }
+        UserDefaults.standard.set(data, forKey: audioSettingsDefaultsKey)
+    }
+
+    private func resetDebugSettings() {
+        showBaseContent = true
+        showEffectOverlays = true
+        showParticles = true
+        showHoverInspector = false
+        showLayerLab = true
+        layerLabTargetID = ""
+        layerLabEffectIndex = 0
+        forceNormalBlend = false
+        overlayStrength = 0.4
+        rayBlur = 0.5
+        cursorParallaxStrength = 1.0
+        colorAdjustmentStrength = 0.35
+        textScale = 1.0
+        playbackSpeed = 1.0
+        textureSelectionModeRaw = SceneTextureSelectionMode.automatic.rawValue
+        scriptRuntime.resetControlValues()
+    }
+}
+
+enum SceneAudioPlaybackMode: String, Codable, CaseIterable, Identifiable {
+    case off
+    case single
+    case multi
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .off:
+            return "Off"
+        case .single:
+            return "Single"
+        case .multi:
+            return "Multi"
+        }
+    }
+}
+
+struct SceneAudioTrackSettings: Codable, Hashable {
+    var enabled = true
+    var volume = 1.0
+}
+
+struct SceneAudioSettings: Codable, Hashable {
+    var playbackMode: SceneAudioPlaybackMode = .single
+    var maxTracks = 1
+    var trackSettings: [String: SceneAudioTrackSettings] = [:]
+
+    var resolvedMaxTracks: Int {
+        max(1, min(12, maxTracks))
+    }
+}
+
+struct SceneAudioTrackDescriptor: Identifiable, Hashable {
+    let id: String
+    let path: String
+    let loop: Bool
+    let defaultVolume: Double
+
+    var title: String {
+        (path as NSString).lastPathComponent
+    }
+}
+
+struct SceneAudioControlPanel: View {
+    @Binding var audioSettings: SceneAudioSettings
+    let tracks: [SceneAudioTrackDescriptor]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Audio", systemImage: "speaker.wave.2")
+                .font(.headline)
+
+            Picker("Playback", selection: $audioSettings.playbackMode) {
+                ForEach(SceneAudioPlaybackMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if audioSettings.playbackMode == .multi {
+                SceneDebugSliderRow(
+                    title: "Max tracks",
+                    value: maxTracksBinding,
+                    range: 1...12,
+                    format: "%.0f")
+            }
+
+            if tracks.isEmpty {
+                Text("No scene audio tracks detected")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(tracks) { track in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Toggle(isOn: trackEnabledBinding(track)) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(track.title)
+                                            .lineLimit(1)
+                                        Text(track.path)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+
+                                SceneDebugSliderRow(
+                                    title: "Volume",
+                                    value: trackVolumeBinding(track),
+                                    range: 0...2,
+                                    format: "%.2f")
+                            }
+                            .padding(8)
+                            .background(.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+                .frame(maxHeight: 208)
+            }
+        }
+        .padding(12)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(.white.opacity(0.08))
+        }
+    }
+
+    private var maxTracksBinding: Binding<Double> {
+        Binding(
+            get: { Double(audioSettings.resolvedMaxTracks) },
+            set: { audioSettings.maxTracks = Int($0.rounded()) })
+    }
+
+    private func trackEnabledBinding(_ track: SceneAudioTrackDescriptor) -> Binding<Bool> {
+        Binding(
+            get: {
+                audioSettings.trackSettings[track.id]?.enabled ?? true
+            },
+            set: { newValue in
+                var settings = audioSettings.trackSettings[track.id] ?? SceneAudioTrackSettings()
+                settings.enabled = newValue
+                audioSettings.trackSettings[track.id] = settings
+            })
+    }
+
+    private func trackVolumeBinding(_ track: SceneAudioTrackDescriptor) -> Binding<Double> {
+        Binding(
+            get: {
+                audioSettings.trackSettings[track.id]?.volume ?? 1
+            },
+            set: { newValue in
+                var settings = audioSettings.trackSettings[track.id] ?? SceneAudioTrackSettings()
+                settings.volume = max(0, min(2, newValue))
+                audioSettings.trackSettings[track.id] = settings
+            })
+    }
+}
+
+private struct SceneMessageView: View {
+    let systemImage: String
+    let message: String
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .font(.system(size: 34))
+                .foregroundStyle(.secondary)
+            Text(message)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+}
+
+final class SceneTransformSource {
+    let objectID: Int?
+    let fallbackCanvasSize: CGSize
+    let originValue: SceneJSONValue?
+    let scaleValue: SceneJSONValue?
+    let anglesValue: SceneJSONValue?
+    let parent: SceneTransformSource?
+
+    init(
+        objectID: Int?,
+        fallbackCanvasSize: CGSize,
+        originValue: SceneJSONValue?,
+        scaleValue: SceneJSONValue?,
+        anglesValue: SceneJSONValue?,
+        parent: SceneTransformSource?
+    ) {
+        self.objectID = objectID
+        self.fallbackCanvasSize = fallbackCanvasSize
+        self.originValue = originValue
+        self.scaleValue = scaleValue
+        self.anglesValue = anglesValue
+        self.parent = parent
+    }
+
+    func resolvedTransform(
+        at time: TimeInterval,
+        settings: SceneRenderDebugSettings? = nil,
+        visited: Set<Int> = []
+    ) -> SceneObjectTransform {
+        let originVector =
+            originValue?.sampledVector(
+                at: time,
+                settings: settings,
+                fallback: [
+                    Double(fallbackCanvasSize.width / 2),
+                    Double(fallbackCanvasSize.height / 2),
+                    0,
+                ])
+            ?? [
+                Double(fallbackCanvasSize.width / 2),
+                Double(fallbackCanvasSize.height / 2),
+                0,
+            ]
+        let scaleVector =
+            scaleValue?.sampledVector(
+                at: time,
+                settings: settings,
+                fallback: [1, 1, 1]) ?? [1, 1, 1]
+        let angleVector =
+            anglesValue?.sampledVector(
+                at: time,
+                settings: settings,
+                fallback: [0, 0, 0]) ?? [0, 0, 0]
+
+        var origin = CGPoint(
+            x: originVector.value(at: 0, fallback: Double(fallbackCanvasSize.width / 2)),
+            y: originVector.value(at: 1, fallback: Double(fallbackCanvasSize.height / 2)))
+        var depth = originVector.value(at: 2, fallback: 0)
+        var scale = CGSize(
+            width: scaleVector.value(at: 0, fallback: 1),
+            height: scaleVector.value(at: 1, fallback: 1))
+        var rotation = sceneRotationRadians(angleVector.value(at: 2, fallback: 0))
+
+        if let parent,
+            let parentID = parent.objectID,
+            !visited.contains(parentID)
+        {
+            let parentTransform = parent.resolvedTransform(
+                at: time,
+                settings: settings,
+                visited: visited.union([parentID]))
+            origin = CGPoint(
+                x: parentTransform.origin.x + (origin.x * parentTransform.scale.width),
+                y: parentTransform.origin.y + (origin.y * parentTransform.scale.height))
+            depth += parentTransform.depth
+            scale = CGSize(
+                width: scale.width * parentTransform.scale.width,
+                height: scale.height * parentTransform.scale.height)
+            rotation += parentTransform.rotation
+        }
+
+        return SceneObjectTransform(
+            origin: origin,
+            displayOrigin: CGPoint(x: origin.x, y: fallbackCanvasSize.height - origin.y),
+            scale: scale,
+            rotation: rotation,
+            depth: depth)
+    }
+}
+
+private enum SceneLoadState {
+    case idle
+    case loading
+    case loaded(SceneRenderDocument)
+    case failed(String)
+}
+
+struct SceneObjectTransform {
+    let origin: CGPoint
+    let displayOrigin: CGPoint
+    let scale: CGSize
+    let rotation: Double
+    let depth: Double
+}
+
+struct ScenePerspectiveProjection {
+    let canvasSize: CGSize
+    let focalLength: Double
+
+    func scaleFactor(forDepth depth: Double) -> Double {
+        let denominator = max(focalLength * 0.1, focalLength + depth)
+        return focalLength / denominator
+    }
+}
+
+struct SceneLayerResolvedState {
+    let origin: CGPoint
+    let size: CGSize
+    let rotation: Double
+    let opacity: Double
+    let flipX: Bool
+    let flipY: Bool
+}
+
+struct SceneLayerRuntimeState {
+    var offset = CGSize.zero
+    var scale = CGSize(width: 1, height: 1)
+    var rotation = 0.0
+    var opacity = 1.0
+    var blur: CGFloat = 0
+    var brightness = 0.0
+    var contrast = 1.0
+    var saturation = 1.0
+    var tint: Color?
+}
+
+struct SceneRenderDocument {
+    let startedAt: Date
+    let canvasSize: CGSize
+    let backgroundColor: Color
+    let sceneSettings: SceneSceneSettings
+    let cameraTransforms: SceneCameraTransforms?
+    let perspectiveFocalLength: Double
+    let layers: [SceneRenderLayer]
+    let particleSystems: [SceneParticleSystem]
+    let objectCount: Int
+    let particleCount: Int
+    let effectCount: Int
+    let soundCount: Int
+    let diagnostics: ScenePlayerDiagnostics
+
+    var videoLayerCount: Int {
+        layers.filter { $0.isVideo }.count
+    }
+
+    var supportedObjectCount: Int {
+        layers.count + particleSystems.count + soundCount
+    }
+}
+
+enum SceneEffectTextureContent {
+    case image(NSImage)
+    case video(URL)
+
+    var cacheComponent: String {
+        switch self {
+        case .image:
+            return "image"
+        case .video(let url):
+            return "video:\(url.lastPathComponent.lowercased())"
+        }
+    }
+}
+
+struct SceneTextureResolutionMetadata {
+    let textureSize: CGSize
+    let imageSize: CGSize
+
+    var uvScale: CGSize {
+        CGSize(
+            width: imageSize.width / max(textureSize.width, 1),
+            height: imageSize.height / max(textureSize.height, 1))
+    }
+}
+
+struct SceneRenderLayer: Identifiable {
+    enum Content {
+        case image(NSImage)
+        case puppet(ScenePuppetLayerContent)
+        case video(URL)
+        case text(SceneTextContent)
+    }
+
+    let id: String
+    let debugDisplayName: String
+    let debugAssetPath: String?
+    let debugMaskPaths: [String]
+    let content: Content
+    let defaultTransform: SceneObjectTransform
+    let transformSource: SceneTransformSource?
+    let fallbackSize: CGSize
+    let sizeSource: SceneJSONValue?
+    let opacityMultiplier: Double
+    let opacitySource: SceneJSONValue?
+    let baseMaskImage: NSImage?
+    let baseTint: Color?
+    let baseBrightness: Double
+    let blendMode: BlendMode
+    let copyBackground: Bool
+    let cropOffset: CGSize
+    let puppetPath: String?
+    let parallaxDepth: CGSize
+    let perspectiveProjection: ScenePerspectiveProjection?
+    let effects: [SceneEffectInstance]
+    let animationLayers: [SceneObjectAnimationLayer]
+    let zIndex: Double
+
+    var isVideo: Bool {
+        if case .video = content { return true }
+        return false
+    }
+
+    func rasterizedEffects(showEffectOverlays: Bool) -> [SceneEffectInstance] {
+        switch content {
+        case .image, .puppet:
+            return effects.filter { effect in
+                if effect.hasAuthoritativeShaderPasses {
+                    return true
+                }
+                switch effect.kind {
+                case .shake, .pulse, .water, .foliage, .blur, .tint, .vhs, .filmGrain, .shine,
+                    .iris, .refraction, .blend, .chromatic, .contrast, .xray:
+                    return true
+                case .godRays, .lightShafts:
+                    return showEffectOverlays
+                default:
+                    return false
+                }
+            }
+        case .video:
+            return effects.filter { $0.kind == .xray || $0.hasAuthoritativeShaderPasses }
+        case .text:
+            return []
+        }
+    }
+
+    func overlayEffects(showEffectOverlays: Bool) -> [SceneEffectInstance] {
+        guard showEffectOverlays else { return [] }
+        switch content {
+        case .image, .puppet:
+            return effects.filter { !$0.isRasterizedOnImageLayer }
+        case .video:
+            return effects.filter { $0.kind != .xray }
+        case .text:
+            return effects
+        }
+    }
+
+    func resolvedState(
+        at time: TimeInterval,
+        settings: SceneRenderDebugSettings? = nil
+    ) -> SceneLayerResolvedState {
+        let transform =
+            transformSource?.resolvedTransform(at: time, settings: settings) ?? defaultTransform
+        let sizeValues = sizeSource?.sampledVector(at: time, settings: settings)
+        let width = CGFloat(sizeValues?.firstPositive ?? Double(fallbackSize.width))
+        let height = CGFloat(sizeValues?.dropFirst().firstPositive ?? Double(fallbackSize.height))
+        let sampledOpacity = opacitySource?.sampledDouble(at: time, settings: settings) ?? 1
+
+        return SceneLayerResolvedState(
+            origin: projectedOrigin(for: transform),
+            size: projectedSize(width: width, height: height, transform: transform),
+            rotation: transform.rotation,
+            opacity: clamp(opacityMultiplier * sampledOpacity, 0, 1),
+            flipX: transform.scale.width < 0,
+            flipY: transform.scale.height < 0)
+    }
+
+    private func projectedOrigin(for transform: SceneObjectTransform) -> CGPoint {
+        guard let perspectiveProjection else { return transform.displayOrigin }
+        let factor = perspectiveProjection.scaleFactor(forDepth: transform.depth)
+        let center = CGPoint(
+            x: perspectiveProjection.canvasSize.width / 2,
+            y: perspectiveProjection.canvasSize.height / 2)
+        let offset = CGPoint(
+            x: transform.displayOrigin.x - center.x,
+            y: transform.displayOrigin.y - center.y)
+        return CGPoint(
+            x: center.x + offset.x * factor,
+            y: center.y + offset.y * factor)
+    }
+
+    private func projectedSize(
+        width: CGFloat,
+        height: CGFloat,
+        transform: SceneObjectTransform
+    ) -> CGSize {
+        let factor = perspectiveProjection?.scaleFactor(forDepth: transform.depth) ?? 1
+        return CGSize(
+            width: abs(width * transform.scale.width) * factor,
+            height: abs(height * transform.scale.height) * factor)
+    }
+}
+
+struct SceneTextContent {
+    enum Role {
+        case plain
+        case clock
+        case day
+        case date
+        case scriptedClock(SceneTextClockStyle)
+        case scriptedCalendar(SceneTextCalendarStyle)
+    }
+
+    let value: String
+    let role: Role
+    let fontName: String?
+    let fontSize: Double
+    let color: Color
+    let horizontalAlignment: String?
+    let verticalAlignment: String?
+    let limitWidth: Bool
+    let limitRows: Bool
+    let lineLimit: Int?
+
+    var textAlignment: TextAlignment {
+        switch horizontalAlignment?.lowercased() {
+        case "left":
+            return .leading
+        case "right":
+            return .trailing
+        default:
+            return .center
+        }
+    }
+
+    var alignment: Alignment {
+        let horizontal: HorizontalAlignment
+        switch horizontalAlignment?.lowercased() {
+        case "left":
+            horizontal = .leading
+        case "right":
+            horizontal = .trailing
+        default:
+            horizontal = .center
+        }
+
+        let vertical: VerticalAlignment
+        switch verticalAlignment?.lowercased() {
+        case "top":
+            vertical = .top
+        case "bottom":
+            vertical = .bottom
+        default:
+            vertical = .center
+        }
+        return Alignment(horizontal: horizontal, vertical: vertical)
+    }
+
+    func font(renderScale: CGFloat, layerScale: CGSize, textScale: Double) -> Font {
+        let effectiveLayerScale = max(0.01, abs(layerScale.height))
+        let size = max(1, fontSize * Double(renderScale) * effectiveLayerScale * textScale)
+        if let fontName {
+            return .custom(fontName, size: size)
+        }
+        return .system(size: size, weight: .semibold, design: .default)
+    }
+
+    func displayString(at date: Date, settings: SceneRenderDebugSettings? = nil) -> String {
+        switch role {
+        case .plain:
+            return value
+        case .clock:
+            let formatter = DateFormatter()
+            formatter.dateFormat = "HH:mm"
+            return "-\(formatter.string(from: date))-"
+        case .day:
+            let formatter = DateFormatter()
+            formatter.dateFormat = "EEEE"
+            return formatter.string(from: date).uppercased()
+        case .date:
+            let formatter = DateFormatter()
+            formatter.dateFormat = "dd MMM yyyy"
+            return formatter.string(from: date).uppercased()
+        case .scriptedClock(let style):
+            let use24hFormat =
+                settings?.scriptRuntime?.propertyValue(
+                    groupID: style.scriptValueID,
+                    name: "use24hFormat")?.boolValue ?? style.use24hFormat
+            let showSeconds =
+                settings?.scriptRuntime?.propertyValue(
+                    groupID: style.scriptValueID,
+                    name: "showSeconds")?.boolValue ?? style.showSeconds
+            let delimiter =
+                settings?.scriptRuntime?.propertyValue(
+                    groupID: style.scriptValueID,
+                    name: "delimiter")?.textValue ?? style.delimiter
+
+            let calendar = Calendar.current
+            let rawHour = calendar.component(.hour, from: date)
+            let hour: Int
+            if use24hFormat {
+                hour = rawHour
+            } else {
+                let twelveHour = rawHour % 12
+                hour = twelveHour == 0 ? 12 : twelveHour
+            }
+            let minute = calendar.component(.minute, from: date)
+            let second = calendar.component(.second, from: date)
+            var rendered = String(format: "-%02d%@%02d-", hour, delimiter, minute)
+            if showSeconds {
+                rendered += String(format: "%@%02d", delimiter, second)
+            }
+            return rendered
+        case .scriptedCalendar(let style):
+            let runtime = settings?.scriptRuntime
+            let monthFormat = Int(
+                (runtime?.propertyValue(
+                    groupID: style.scriptValueID,
+                    name: "monthFormat")?.numberValue ?? Double(style.monthFormat)).rounded())
+            let dayFormat = Int(
+                (runtime?.propertyValue(
+                    groupID: style.scriptValueID,
+                    name: "dayFormat")?.numberValue ?? Double(style.dayFormat)).rounded())
+            let showDay =
+                runtime?.propertyValue(
+                    groupID: style.scriptValueID,
+                    name: "showDay")?.boolValue ?? style.showDay
+            let useDelimiter =
+                runtime?.propertyValue(
+                    groupID: style.scriptValueID,
+                    name: "useDelimiter")?.boolValue ?? style.useDelimiter
+            let alignVertical =
+                runtime?.propertyValue(
+                    groupID: style.scriptValueID,
+                    name: "alignVertical")?.boolValue ?? style.alignVertical
+            let delimiter =
+                runtime?.propertyValue(
+                    groupID: style.scriptValueID,
+                    name: "addDelimiter")?.textValue
+                ?? runtime?.propertyValue(groupID: style.scriptValueID, name: "delimiter")?
+                .textValue
+                ?? style.delimiter
+
+            let calendar = Calendar.current
+            let monthIndex = max(0, calendar.component(.month, from: date) - 1)
+            let weekdayIndex = max(0, calendar.component(.weekday, from: date) - 1)
+            let day = calendar.component(.day, from: date)
+            let year = calendar.component(.year, from: date)
+            let monthValuesNumeric = [
+                "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+            ]
+            let monthValuesShort = [
+                "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+            ]
+            let monthValuesLong = [
+                "January", "February", "March", "April", "May", "June",
+                "July", "August", "September", "October", "November", "December",
+            ]
+            let dayValuesShort = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
+            let dayValuesWide = [
+                "SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY",
+            ]
+
+            let monthString: String
+            switch monthFormat {
+            case 1:
+                monthString = monthValuesNumeric[monthIndex]
+            case 3:
+                monthString = monthValuesLong[monthIndex]
+            default:
+                monthString = monthValuesShort[monthIndex]
+            }
+
+            let dayString = (dayFormat == 1 ? dayValuesShort : dayValuesWide)[weekdayIndex]
+            let separator = useDelimiter ? delimiter : " "
+            let spacer = alignVertical ? "\n" : ""
+
+            if showDay {
+                return alignVertical
+                    ? dayString
+                    : dayString.map(String.init).joined(separator: " ")
+            }
+            return "\(day)\(separator)\(monthString)\(separator)\(year)\(spacer)"
+        }
+    }
+}
+
+struct SceneTextClockStyle {
+    let scriptValueID: String
+    let use24hFormat: Bool
+    let showSeconds: Bool
+    let delimiter: String
+}
+
+struct SceneTextCalendarStyle {
+    let scriptValueID: String
+    let monthFormat: Int
+    let dayFormat: Int
+    let showDay: Bool
+    let useDelimiter: Bool
+    let delimiter: String
+    let alignVertical: Bool
+}
+
+struct SceneParticleSnapshot {
+    let position: CGPoint
+    let size: CGSize
+    var velocity: CGVector
+    let color: Color
+    let opacity: Double
+}
+
+struct SceneParticleSystem: Identifiable {
+    let id: String
+    let origin: CGPoint
+    let zIndex: Double
+    var style: SceneParticleStyle
+    let maxCount: Int
+    let lifeRange: ClosedRange<Double>
+    let sizeRange: ClosedRange<Double>
+    let velocityMin: CGVector
+    let velocityMax: CGVector
+    let gravity: CGVector
+    let emitterShape: SceneParticleEmitterShape
+    let emitterSize: CGSize
+    let colorMin: ParticleColor
+    let colorMax: ParticleColor
+    let fadeIn: Double
+    let fadeOut: Double
+    let opacity: Double
+    let prewarmTime: Double
+    let sizeChange: ClosedRange<Double>?
+    let oscillationMask: CGVector
+    let oscillationScaleRange: ClosedRange<Double>
+    let oscillationFrequencyRange: ClosedRange<Double>
+    let seed: Double
+    let sprite: NSImage?
+
+    func snapshot(index: Int, time: TimeInterval, canvasSize: CGSize) -> SceneParticleSnapshot {
+        let indexSeed = seed + Double(index) * 17.719
+        let lifetime = lerp(
+            lifeRange.lowerBound,
+            lifeRange.upperBound,
+            unitRandom(indexSeed + 1.3))
+        let phase = unitRandom(indexSeed + 2.7) * lifetime
+        let simulationTime = time + prewarmTime
+        let age = positiveRemainder(simulationTime + phase, lifetime)
+        let progress = lifetime > 0 ? age / lifetime : 0
+
+        let start = startPosition(seed: indexSeed, emitterSize: emitterSize)
+        let velocity = CGVector(
+            dx: lerp(Double(velocityMin.dx), Double(velocityMax.dx), unitRandom(indexSeed + 3.1)),
+            dy: lerp(Double(velocityMin.dy), Double(velocityMax.dy), unitRandom(indexSeed + 4.2)))
+
+        var x = start.x + CGFloat(velocity.dx * age + Double(gravity.dx) * age * age * 0.5)
+        var y = start.y + CGFloat(velocity.dy * age + Double(gravity.dy) * age * age * 0.5)
+
+        if oscillationScaleRange.upperBound > 0 {
+            let frequency = lerp(
+                oscillationFrequencyRange.lowerBound,
+                oscillationFrequencyRange.upperBound,
+                unitRandom(indexSeed + 9.7))
+            let amplitude = lerp(
+                oscillationScaleRange.lowerBound,
+                oscillationScaleRange.upperBound,
+                unitRandom(indexSeed + 10.8))
+            x += CGFloat(
+                sin(simulationTime * frequency + indexSeed)
+                    * amplitude * Double(oscillationMask.dx))
+            y += CGFloat(
+                cos(simulationTime * frequency + indexSeed)
+                    * amplitude * Double(oscillationMask.dy))
+        } else if style == .snow || style == .dust || style == .smoke {
+            x += CGFloat(sin(simulationTime * 1.2 + indexSeed) * Double(sizeRange.upperBound) * 0.7)
+        }
+        if style == .star {
+            y += CGFloat(sin(simulationTime * 1.6 + indexSeed) * 4)
+        }
+
+        var particleSize = lerp(
+            sizeRange.lowerBound, sizeRange.upperBound, unitRandom(indexSeed + 5.3))
+        if let sizeChange {
+            particleSize *= lerp(sizeChange.lowerBound, sizeChange.upperBound, progress)
+        }
+        let fadeInAlpha = fadeIn > 0 ? min(1, age / fadeIn) : 1
+        let fadeOutAlpha = fadeOut > 0 ? min(1, (lifetime - age) / fadeOut) : 1
+        let mixedColor = colorMin.mix(with: colorMax, amount: unitRandom(indexSeed + 6.4))
+        let alpha = clamp(
+            max(0, min(1, fadeInAlpha, fadeOutAlpha)) * opacity * mixedColor.alpha,
+            0,
+            1)
+        let color = mixedColor.color
+
+        let wrappedPosition = wrap(
+            point: CGPoint(x: x, y: y),
+            canvasSize: canvasSize,
+            margin: CGFloat(max(sizeRange.upperBound * 8, 40)))
+
+        let size = CGSize(
+            width: particleSize,
+            height: particleHeight(for: particleSize))
+        let easedAlpha = alpha * (style == .star ? 0.45 + 0.55 * sin(progress * .pi) : 1)
+
+        return SceneParticleSnapshot(
+            position: wrappedPosition,
+            size: size,
+            velocity: velocity,
+            color: color,
+            opacity: easedAlpha)
+    }
+
+    private func particleHeight(for particleSize: Double) -> Double {
+        switch style {
+        case .rain:
+            return particleSize * 1.6
+        case .splash:
+            return particleSize * 0.22
+        case .droplet:
+            return particleSize * 1.8
+        default:
+            return particleSize
+        }
+    }
+
+    private func startPosition(seed: Double, emitterSize: CGSize) -> CGPoint {
+        if emitterShape == .sphere {
+            let angle = unitRandom(seed + 7.5) * .pi * 2
+            let radius = sqrt(unitRandom(seed + 8.6))
+            return CGPoint(
+                x: origin.x + CGFloat(cos(angle) * radius * emitterSize.width / 2),
+                y: origin.y + CGFloat(sin(angle) * radius * emitterSize.height / 2))
+        }
+        return CGPoint(
+            x: origin.x + CGFloat((unitRandom(seed + 7.5) - 0.5) * emitterSize.width),
+            y: origin.y + CGFloat((unitRandom(seed + 8.6) - 0.5) * emitterSize.height))
+    }
+
+    private func wrap(point: CGPoint, canvasSize: CGSize, margin: CGFloat) -> CGPoint {
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return point }
+        let width = canvasSize.width + margin * 2
+        let height = canvasSize.height + margin * 2
+        let x = CGFloat(positiveRemainder(Double(point.x + margin), Double(width))) - margin
+        let y = CGFloat(positiveRemainder(Double(point.y + margin), Double(height))) - margin
+        return CGPoint(x: x, y: y)
+    }
+}
+
+enum SceneParticleStyle {
+    case dust
+    case lightShaft
+    case rain
+    case splash
+    case droplet
+    case snow
+    case ember
+    case star
+    case smoke
+    case fog
+    case generic
+
+    init(path: String) {
+        let lower = path.lowercased()
+        if lower.contains("dust") || lower.contains("mote") {
+            self = .dust
+        } else if lower.contains("lightshaft") || lower.contains("light_shafts") {
+            self = .lightShaft
+        } else if lower.contains("droplet") || lower.contains("spray") {
+            self = .droplet
+        } else if lower.contains("splash") || lower.contains("ripple") {
+            self = .splash
+        } else if lower.contains("rain") {
+            self = .rain
+        } else if lower.contains("snow") {
+            self = .snow
+        } else if lower.contains("ember") || lower.contains("ash") || lower.contains("fire") {
+            self = .ember
+        } else if lower.contains("star") {
+            self = .star
+        } else if lower.contains("smoke") {
+            self = .smoke
+        } else if lower.contains("fog") || lower.contains("mist") {
+            self = .fog
+        } else {
+            self = .generic
+        }
+    }
+}
+
+enum SceneParticleEmitterShape {
+    case box
+    case sphere
+}
+
+struct ParticleColor {
+    let red: Double
+    let green: Double
+    let blue: Double
+    let alpha: Double
+
+    var color: Color {
+        Color(
+            red: max(0, min(1, red)),
+            green: max(0, min(1, green)),
+            blue: max(0, min(1, blue)))
+    }
+
+    func mix(with other: ParticleColor, amount: Double) -> ParticleColor {
+        ParticleColor(
+            red: lerp(red, other.red, amount),
+            green: lerp(green, other.green, amount),
+            blue: lerp(blue, other.blue, amount),
+            alpha: lerp(alpha, other.alpha, amount))
+    }
+
+    static let white = ParticleColor(red: 1, green: 1, blue: 1, alpha: 1)
+    static let warm = ParticleColor(red: 1, green: 0.86, blue: 0.58, alpha: 1)
+    static let cool = ParticleColor(red: 0.72, green: 0.85, blue: 1, alpha: 1)
+}
+
+private struct ParticleMaterialInfo {
+    let sprite: NSImage?
+    let opacityMultiplier: Double
+
+    init(sprite: NSImage? = nil, opacityMultiplier: Double = 1) {
+        self.sprite = sprite
+        self.opacityMultiplier = opacityMultiplier
+    }
+}
+
+extension SceneRenderLayer {
+    func runtimeState(at time: TimeInterval, settings: SceneRenderDebugSettings)
+        -> SceneLayerRuntimeState
+    {
+        var state = SceneLayerRuntimeState()
+        let colorStrength = settings.colorAdjustmentStrength
+
+        for effect in effects where effect.visible {
+            switch effect.kind {
+            case .shake:
+                // Shake is handled in pixel space by the shader runtime pass.
+                // Do not add transform-level motion here; it causes whole-layer drift/zoom artifacts.
+                break
+            case .pulse:
+                let speed = effect.double(
+                    ["speed", "frequency"], fallback: 1.6, at: time, settings: settings)
+                let amount = effect.double(
+                    ["amount", "strength", "scale"], fallback: 0.045, at: time, settings: settings)
+                let phase = sin(time * speed * .pi * 2)
+                let normalizedPulse = clamp((phase + 1) * 0.5, 0, 1)
+                if effect.bool(["pulsealpha"], fallback: true) {
+                    state.opacity *= max(
+                        0,
+                        min(1.35, 1 + phase * amount * colorStrength))
+                }
+                if effect.bool(["pulsecolor"], fallback: effect.hasValue(["tintlow", "tinthigh"])) {
+                    let low = effect.particleColor(
+                        ["tintlow", "colorlow"], fallback: .white, at: time, settings: settings)
+                    let high = effect.particleColor(
+                        ["tinthigh", "colorhigh"], fallback: low, at: time, settings: settings)
+                    let alpha = clamp(
+                        effect.double(
+                            ["alpha", "opacity"], fallback: high.alpha, at: time, settings: settings
+                        ), 0, 1)
+                    state.tint =
+                        ParticleColor.white
+                        .mix(with: low.mix(with: high, amount: normalizedPulse), amount: alpha)
+                        .color
+                }
+            case .scroll:
+                let speed = effect.vector(
+                    ["speed", "speeduv", "velocity"], fallback: [32, 0], at: time,
+                    settings: settings)
+                state.offset.width += CGFloat(
+                    wrappedOffset(
+                        speed: speed.value(at: 0, fallback: 0),
+                        time: time,
+                        length: Double(max(fallbackSize.width, 1))))
+                state.offset.height += CGFloat(
+                    wrappedOffset(
+                        speed: speed.value(at: 1, fallback: 0),
+                        time: time,
+                        length: Double(max(fallbackSize.height, 1))))
+            case .water, .foliage:
+                if effect.primaryMaskImage == nil {
+                    let speed = effect.double(
+                        ["speed", "frequency"], fallback: 1.2, at: time, settings: settings)
+                    let amount = effect.double(
+                        ["strength", "amplitude", "amount"], fallback: 5, at: time,
+                        settings: settings)
+                    state.offset.width += CGFloat(sin(time * speed * .pi * 2) * amount)
+                    state.rotation += sin(time * speed * .pi * 2) * amount * 0.0025
+                }
+            case .waterFlow:
+                // Waterflow is a pure pixel-space flow-map warp — no transform-level offset needed.
+                break
+            case .blur:
+                state.blur += CGFloat(
+                    effect.double(
+                        ["radius", "size", "strength", "amount"], fallback: 4, at: time,
+                        settings: settings)
+                        * colorStrength)
+            case .tint:
+                let tint = effect.particleColor(
+                    ["color", "tint", "colorize"], fallback: .white, at: time, settings: settings)
+                let alpha = clamp(
+                    effect.double(
+                        ["alpha", "opacity", "strength"], fallback: tint.alpha, at: time,
+                        settings: settings), 0, 1)
+                state.tint = ParticleColor.white.mix(with: tint, amount: alpha).color
+                state.saturation *= lerp(
+                    1, effect.double(["saturation"], fallback: 1.08, at: time, settings: settings),
+                    colorStrength)
+            case .vhs:
+                state.contrast *= lerp(
+                    1, effect.double(["contrast"], fallback: 1.08, at: time, settings: settings),
+                    colorStrength)
+                state.saturation *= lerp(
+                    1, effect.double(["saturation"], fallback: 0.9, at: time, settings: settings),
+                    colorStrength)
+                let amount = effect.double(
+                    ["strength", "amount"], fallback: 2.5, at: time, settings: settings)
+                state.offset.width += CGFloat(sin(time * 32) * amount)
+            case .filmGrain:
+                state.contrast *= lerp(
+                    1, effect.double(["contrast"], fallback: 1.03, at: time, settings: settings),
+                    colorStrength)
+            case .shine, .godRays, .lightShafts:
+                state.brightness +=
+                    effect.double(
+                        ["brightness", "strength"], fallback: 0.03, at: time, settings: settings)
+                    * colorStrength
+            case .iris:
+                if effect.primaryMaskImage == nil {
+                    let speed = effect.double(
+                        ["speed", "frequency"], fallback: 0.8, at: time, settings: settings)
+                    let amount = effect.double(
+                        ["strength", "amount"], fallback: 0.035, at: time, settings: settings)
+                    let pulse = 1 + sin(time * speed * .pi * 2) * amount
+                    state.scale.width *= pulse
+                    state.scale.height *= pulse
+                }
+            case .refraction:
+                state.contrast *= lerp(1, 1.02, colorStrength)
+            case .blend:
+                state.opacity *= lerp(
+                    1,
+                    effect.double(
+                        ["opacity", "strength"], fallback: 0.92, at: time, settings: settings),
+                    colorStrength)
+                state.contrast *= lerp(
+                    1, effect.double(["contrast"], fallback: 1.05, at: time, settings: settings),
+                    colorStrength)
+            case .nitro:
+                state.brightness +=
+                    effect.double(
+                        ["brightness", "strength"], fallback: 0.06, at: time, settings: settings)
+                    * colorStrength
+                state.saturation *= lerp(
+                    1, effect.double(["saturation"], fallback: 1.08, at: time, settings: settings),
+                    colorStrength)
+            case .spin:
+                let speed = effect.double(
+                    ["speed", "rate"], fallback: 0.35, at: time, settings: settings)
+                state.rotation += time * speed
+            case .chromatic:
+                state.saturation *= lerp(
+                    1,
+                    effect.double(
+                        ["saturation", "strength"], fallback: 1.12, at: time, settings: settings),
+                    colorStrength)
+                state.contrast *= lerp(1, 1.04, colorStrength)
+            case .contrast:
+                state.contrast *= lerp(
+                    1,
+                    effect.double(
+                        ["contrast", "strength"], fallback: 1.12, at: time, settings: settings),
+                    colorStrength)
+                state.brightness +=
+                    effect.double(["brightness"], fallback: 0, at: time, settings: settings)
+                    * colorStrength
+            case .xray:
+                continue
+            case .generic:
+                state.brightness +=
+                    effect.double(["brightness"], fallback: 0, at: time, settings: settings)
+                    * colorStrength
+                state.contrast *= lerp(
+                    1, effect.double(["contrast"], fallback: 1, at: time, settings: settings),
+                    colorStrength)
+                state.saturation *= lerp(
+                    1, effect.double(["saturation"], fallback: 1, at: time, settings: settings),
+                    colorStrength)
+            }
+        }
+
+        for animationLayer in animationLayers where animationLayer.visible != false {
+            apply(animationLayer: animationLayer, to: &state, time: time)
+        }
+
+        state.opacity = max(0, min(1, state.opacity))
+        state.contrast = max(0, state.contrast)
+        state.saturation = max(0, state.saturation)
+        return state
+    }
+
+    private func apply(
+        animationLayer: SceneObjectAnimationLayer,
+        to state: inout SceneLayerRuntimeState,
+        time: TimeInterval
+    ) {
+        let name = (animationLayer.name ?? "").lowercased()
+        let rate = max(0.05, animationLayer.rate ?? 1)
+        let blend = clamp(animationLayer.blend ?? 1, 0, 1)
+        let phase = sin(time * rate * .pi * 2)
+
+        if name.contains("breath") || name.contains("breathe") {
+            let scaleAmount = 0.0085 * blend
+            let verticalAmount = fallbackSize.height * 0.0028 * blend
+            let rotationAmount = 0.006 * blend
+            let pulse = 1 + phase * scaleAmount
+            state.scale.width *= pulse
+            state.scale.height *= pulse
+            state.offset.height -= CGFloat(phase * verticalAmount)
+            state.rotation += phase * rotationAmount
+            return
+        }
+
+        if name.contains("pulse") {
+            let scaleAmount = 0.012 * blend
+            let pulse = 1 + phase * scaleAmount
+            state.scale.width *= pulse
+            state.scale.height *= pulse
+        }
+    }
+}
+
+@MainActor
+private final class SceneWallpaperModel: ObservableObject {
+    @Published var state: SceneLoadState = .idle
+    @Published var audioTracks: [SceneAudioTrackDescriptor] = []
+
+    private static weak var activeAudioOwner: SceneWallpaperModel?
+
+    private struct AudioCandidate {
+        let path: String
+        let loop: Bool
+        let defaultVolume: Double
+        let objectDebugName: String
+
+        var id: String {
+            path.lowercased()
+        }
+    }
+
+    private var audioPlayers: [AVAudioPlayer] = []
+    private var audioMeterTimer: Timer?
+    private weak var scriptRuntime: SceneScriptRuntime?
+    private var muted = false
+    private var audioSettings = SceneAudioSettings()
+    private var audioCandidates: [AudioCandidate] = []
+    private var audioStore: SceneAssetStore?
+
+    func load(
+        project: WallpaperProject,
+        textureSelectionMode: SceneTextureSelectionMode,
+        scriptRuntime: SceneScriptRuntime,
+        audioSettings: SceneAudioSettings
+    ) async {
+        if Self.activeAudioOwner !== self {
+            Self.activeAudioOwner?.stopAudio()
+            Self.activeAudioOwner = self
+        }
+        state = .loading
+        stopAudio()
+        audioTracks = []
+        audioCandidates = []
+        audioStore = nil
+        self.scriptRuntime = scriptRuntime
+        self.audioSettings = audioSettings
+        scriptRuntime.configure(controls: [])
+        let diagnostics = ScenePlayerDiagnostics()
+        diagnostics.info("Load", "Starting scene player for \(project.rootURL.lastPathComponent)")
+
+        do {
+            // If this project is a legacy "preset" project (no scene.json,
+            // only a `preset` object in project.json) build a simple render
+            // document directly from the preset values instead of requiring
+            // a scene package.
+            if project.kind == .preset {
+                let document = try runStage("Preset Document", diagnostics: diagnostics) {
+                    try buildDocumentFromPreset(project: project, diagnostics: diagnostics)
+                }
+                state = .loaded(document)
+                if !muted { /* no audio for presets */  }
+                startAudioMeteringIfNeeded()
+                diagnostics.info("Load", "Preset player loaded")
+                return
+            }
+
+            let store = try runStage("Assets", diagnostics: diagnostics) {
+                try SceneAssetStore(project: project)
+            }
+            let scenePath: String
+            if let projectFile = project.projectFile, !projectFile.isEmpty {
+                scenePath = projectFile
+            } else {
+                scenePath = "scene.json"
+            }
+            diagnostics.info("Scene JSON", "Resolving \(scenePath)")
+            let sceneData = try runStage("Scene JSON", diagnostics: diagnostics) {
+                try store.data(for: scenePath)
+            }
+            let scene = try runStage("Decode", diagnostics: diagnostics) {
+                try JSONDecoder().decode(WallpaperEngineScene.self, from: sceneData)
+            }
+            let scriptControls = sceneScriptControls(from: scene)
+            scriptRuntime.configure(controls: scriptControls)
+            diagnostics.info(
+                "Scripts",
+                scriptControls.isEmpty
+                    ? "No SceneScript values found"
+                    : "Registered \(scriptControls.count) SceneScript value(s)")
+            let document = try await runStage("Render Document", diagnostics: diagnostics) {
+                try await buildDocument(
+                    scene: scene,
+                    project: project,
+                    store: store,
+                    textureSelectionMode: textureSelectionMode,
+                    diagnostics: diagnostics)
+            }
+            try runStage("Audio", diagnostics: diagnostics) {
+                prepareAudio(from: scene.objects, store: store, diagnostics: diagnostics)
+            }
+            state = .loaded(document)
+            if !muted {
+                audioPlayers.forEach { $0.play() }
+            }
+            startAudioMeteringIfNeeded()
+            diagnostics.info("Load", "Scene player loaded")
+        } catch {
+            let message = error.localizedDescription
+            diagnostics.error("Load", message)
+            state = .failed(message)
+        }
+    }
+
+    func setMuted(_ muted: Bool) {
+        self.muted = muted
+        if muted {
+            audioPlayers.forEach { $0.pause() }
+            scriptRuntime?.decayAudio()
+        } else {
+            audioPlayers.forEach { $0.play() }
+            startAudioMeteringIfNeeded()
+        }
+    }
+
+    func stopAudio() {
+        audioMeterTimer?.invalidate()
+        audioMeterTimer = nil
+        audioPlayers.forEach { $0.stop() }
+        audioPlayers.removeAll()
+        if Self.activeAudioOwner === self {
+            Self.activeAudioOwner = nil
+        }
+    }
+
+    func applyAudioSettings(_ settings: SceneAudioSettings) {
+        audioSettings = settings
+        guard !audioCandidates.isEmpty else { return }
+        rebuildAudioPlayers(diagnostics: nil)
+    }
+
+    private func runStage<T>(
+        _ stage: String,
+        diagnostics: ScenePlayerDiagnostics,
+        operation: () throws -> T
+    ) throws -> T {
+        diagnostics.info(stage, "Started")
+        do {
+            let result = try operation()
+            diagnostics.info(stage, "Finished")
+            return result
+        } catch {
+            diagnostics.error(stage, error.localizedDescription)
+            throw ScenePlayerStageError(stage: stage, underlying: error)
+        }
+    }
+
+    private func runStage<T>(
+        _ stage: String,
+        diagnostics: ScenePlayerDiagnostics,
+        operation: () async throws -> T
+    ) async throws -> T {
+        diagnostics.info(stage, "Started")
+        do {
+            let result = try await operation()
+            diagnostics.info(stage, "Finished")
+            return result
+        } catch {
+            diagnostics.error(stage, error.localizedDescription)
+            throw ScenePlayerStageError(stage: stage, underlying: error)
+        }
+    }
+
+    private func startAudioMeteringIfNeeded() {
+        guard audioMeterTimer == nil, !audioPlayers.isEmpty else { return }
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateAudioMeters()
+            }
+        }
+        audioMeterTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func updateAudioMeters() {
+        guard !muted else {
+            scriptRuntime?.decayAudio()
+            return
+        }
+        let levels =
+            audioPlayers
+            .filter(\.isPlaying)
+            .map { $0.normalizedMeterLevels() }
+        guard !levels.isEmpty else {
+            scriptRuntime?.decayAudio()
+            return
+        }
+        let average = levels.map(\.average).reduce(0, +) / Double(levels.count)
+        let peak = levels.map(\.peak).max() ?? average
+        scriptRuntime?.setAudioLevel(average, peak: peak)
+    }
+
+    private func buildDocument(
+        scene: WallpaperEngineScene,
+        project: WallpaperProject,
+        store: SceneAssetStore,
+        textureSelectionMode: SceneTextureSelectionMode,
+        diagnostics: ScenePlayerDiagnostics
+    ) async throws
+        -> SceneRenderDocument
+    {
+        let canvasSize =
+            scene.general?.orthogonalprojection?.size ?? CGSize(width: 1920, height: 1080)
+        let perspectiveFocalLength = scene.general?.perspectiveFocalLength(for: canvasSize) ?? 4_096
+        var layers: [SceneRenderLayer] = []
+        var particleSystems: [SceneParticleSystem] = []
+        var effectCount = 0
+        var particleCount = 0
+        var soundCount = 0
+        var objectsByID: [Int: WallpaperEngineSceneObject] = [:]
+        var transformSourcesByID: [Int: SceneTransformSource] = [:]
+        for object in scene.objects {
+            if let id = object.id {
+                objectsByID[id] = object
+            }
+        }
+        let xrayRenderTargetContents = await makeXRayRenderTargetContents(
+            scene: scene,
+            store: store,
+            textureSelectionMode: textureSelectionMode,
+            diagnostics: diagnostics)
+
+        for (index, object) in scene.objects.enumerated() {
+            guard object.visible != false else { continue }
+            if object.particle != nil {
+                particleCount += 1
+                do {
+                    if let particleSystem = try await makeParticleSystem(
+                        object: object,
+                        index: index,
+                        fallbackCanvasSize: canvasSize,
+                        objectsByID: objectsByID,
+                        store: store)
+                    {
+                        particleSystems.append(particleSystem)
+                    } else {
+                        diagnostics.warning(
+                            "Particles",
+                            "Skipped particle object \(object.debugName(index: index)): no renderable particle data"
+                        )
+                    }
+                } catch {
+                    diagnostics.warning(
+                        "Particles",
+                        "Skipped particle object \(object.debugName(index: index)): \(error.localizedDescription)"
+                    )
+                }
+            }
+            if let effects = object.effects { effectCount += effects.count }
+            if let sound = object.sound, !sound.isEmpty { soundCount += 1 }
+            let transformSource = makeTransformSource(
+                for: object,
+                fallbackCanvasSize: canvasSize,
+                objectsByID: objectsByID,
+                cache: &transformSourcesByID)
+            if let visualPath = object.image ?? object.model {
+                do {
+                    if let layer = try await makeLayer(
+                        object: object,
+                        transformSource: transformSource,
+                        modelPath: visualPath,
+                        perspectiveFocalLength: perspectiveFocalLength,
+                        index: index,
+                        fallbackCanvasSize: canvasSize,
+                        objectsByID: objectsByID,
+                        store: store,
+                        textureSelectionMode: textureSelectionMode,
+                        xrayRenderTargetContents: xrayRenderTargetContents,
+                        diagnostics: diagnostics)
+                    {
+                        layers.append(layer)
+                    } else {
+                        diagnostics.warning(
+                            "Layer",
+                            "Skipped visual object \(object.debugName(index: index)) at \(visualPath): no renderable content"
+                        )
+                    }
+                } catch {
+                    diagnostics.warning(
+                        "Layer",
+                        "Skipped visual object \(object.debugName(index: index)) at \(visualPath): \(error.localizedDescription)"
+                    )
+                }
+            } else if object.text != nil {
+                do {
+                    if let layer = try await makeTextLayer(
+                        object: object,
+                        transformSource: transformSource,
+                        index: index,
+                        fallbackCanvasSize: canvasSize,
+                        objectsByID: objectsByID,
+                        store: store)
+                    {
+                        layers.append(layer)
+                    } else {
+                        diagnostics.warning(
+                            "Text",
+                            "Skipped text object \(object.debugName(index: index)): no renderable text"
+                        )
+                    }
+                } catch {
+                    diagnostics.warning(
+                        "Text",
+                        "Skipped text object \(object.debugName(index: index)): \(error.localizedDescription)"
+                    )
+                }
+            }
+        }
+
+        if layers.isEmpty,
+            let fallbackLayer = makePreviewFallbackLayer(project: project, canvasSize: canvasSize)
+        {
+            layers.append(fallbackLayer)
+            diagnostics.warning("Layer", "No scene layers were renderable; using preview fallback")
+        } else if layers.isEmpty {
+            diagnostics.error(
+                "Layer", "No scene layers were renderable and no preview fallback exists")
+        }
+
+        let document = SceneRenderDocument(
+            startedAt: Date(),
+            canvasSize: canvasSize,
+            backgroundColor: scene.general?.clearColor ?? Color.black,
+            sceneSettings: SceneSceneSettings(general: scene.general),
+            cameraTransforms: scene.camera,
+            perspectiveFocalLength: perspectiveFocalLength,
+            layers: layers,
+            particleSystems: particleSystems,
+            objectCount: scene.objects.count,
+            particleCount: particleCount,
+            effectCount: effectCount,
+            soundCount: soundCount,
+            diagnostics: diagnostics)
+
+        return document
+    }
+
+    private func buildDocumentFromPreset(
+        project: WallpaperProject,
+        diagnostics: ScenePlayerDiagnostics
+    ) throws -> SceneRenderDocument {
+        guard let jsonURL = project.projectJSONURL else {
+            throw ScenePlayerStageError(
+                stage: "Preset",
+                underlying: WallpaperProjectError.unreadableProjectJSON(project.rootURL))
+        }
+        let data = try Data(contentsOf: jsonURL)
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let preset = root["preset"] as? [String: Any]
+        else {
+            throw ScenePlayerStageError(
+                stage: "Preset", underlying: WallpaperProjectError.unreadableProjectJSON(jsonURL))
+        }
+
+        func string(_ key: String) -> String? {
+            guard let v = preset[key] else { return nil }
+            if let s = v as? String { return s }
+            return nil
+        }
+        func double(_ key: String) -> Double? {
+            if let d = preset[key] as? Double { return d }
+            if let i = preset[key] as? Int { return Double(i) }
+            if let s = preset[key] as? String, let d = Double(s) { return d }
+            return nil
+        }
+        func bool(_ key: String) -> Bool? {
+            if let b = preset[key] as? Bool { return b }
+            if let i = preset[key] as? Int { return i != 0 }
+            if let s = preset[key] as? String { return (s as NSString).boolValue }
+            return nil
+        }
+
+        // Canvas size: prefer preview image size if available
+        var canvasSize = CGSize(width: 1920, height: 1080)
+        if let previewURL = project.previewURL, let img = NSImage(contentsOf: previewURL) {
+            canvasSize = img.size
+        }
+
+        var layers: [SceneRenderLayer] = []
+
+        // Background gradient/image
+        if let gradPath = string("customGradient") {
+            let gradURL = project.rootURL.appendingPathComponent(gradPath)
+            if let gradImg = NSImage(contentsOf: gradURL) {
+                let origin = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
+                let transform = SceneObjectTransform(
+                    origin: origin,
+                    displayOrigin: CGPoint(x: origin.x, y: canvasSize.height - origin.y),
+                    scale: CGSize(width: 1, height: 1),
+                    rotation: 0,
+                    depth: 0)
+                let layer = SceneRenderLayer(
+                    id: "preset-gradient",
+                    debugDisplayName: "Preset gradient",
+                    debugAssetPath: gradPath,
+                    debugMaskPaths: [],
+                    content: .image(gradImg),
+                    defaultTransform: transform,
+                    transformSource: nil,
+                    fallbackSize: canvasSize,
+                    sizeSource: nil,
+                    opacityMultiplier: 1,
+                    opacitySource: nil,
+                    baseMaskImage: nil,
+                    baseTint: nil,
+                    baseBrightness: 0,
+                    blendMode: .normal,
+                    copyBackground: false,
+                    cropOffset: .zero,
+                    puppetPath: nil,
+                    parallaxDepth: CGSize(width: 1, height: 1),
+                    perspectiveProjection: nil,
+                    effects: [],
+                    animationLayers: [],
+                    zIndex: -1)
+                layers.append(layer)
+            } else {
+                diagnostics.warning("Preset", "Could not load customGradient: \(gradPath)")
+            }
+        }
+
+        // Optional banner overlay
+        let useBanner = bool("useBanner") ?? false
+        if useBanner, let bannerPath = string("customBanner") {
+            let bannerURL = project.rootURL.appendingPathComponent(bannerPath)
+            if let bannerImg = NSImage(contentsOf: bannerURL) {
+                let origin = CGPoint(
+                    x: canvasSize.width / 2, y: canvasSize.height - (bannerImg.size.height / 2))
+                let transform = SceneObjectTransform(
+                    origin: origin,
+                    displayOrigin: CGPoint(x: origin.x, y: canvasSize.height - origin.y),
+                    scale: CGSize(width: 1, height: 1),
+                    rotation: 0,
+                    depth: 0)
+
+                let brightnessBanner = double("brightnessBanner") ?? 0
+                let baseBrightness = brightnessBanner > 0 ? (brightnessBanner - 1.0) : 0
+
+                let layer = SceneRenderLayer(
+                    id: "preset-banner",
+                    debugDisplayName: "Preset banner",
+                    debugAssetPath: bannerPath,
+                    debugMaskPaths: [],
+                    content: .image(bannerImg),
+                    defaultTransform: transform,
+                    transformSource: nil,
+                    fallbackSize: bannerImg.size,
+                    sizeSource: nil,
+                    opacityMultiplier: 1,
+                    opacitySource: nil,
+                    baseMaskImage: nil,
+                    baseTint: nil,
+                    baseBrightness: baseBrightness,
+                    blendMode: .normal,
+                    copyBackground: false,
+                    cropOffset: .zero,
+                    puppetPath: nil,
+                    parallaxDepth: CGSize(width: 1, height: 1),
+                    perspectiveProjection: nil,
+                    effects: [],
+                    animationLayers: [],
+                    zIndex: 0)
+                layers.append(layer)
+            } else {
+                diagnostics.warning("Preset", "Could not load customBanner: \(bannerPath)")
+            }
+        }
+
+        // Fallback to preview if we have nothing
+        if layers.isEmpty,
+            let fallback = makePreviewFallbackLayer(project: project, canvasSize: canvasSize)
+        {
+            layers.append(fallback)
+            diagnostics.warning("Preset", "Using preview fallback for preset project")
+        } else if layers.isEmpty {
+            diagnostics.error("Preset", "Preset project contains no usable visual data")
+        }
+
+        let document = SceneRenderDocument(
+            startedAt: Date(),
+            canvasSize: canvasSize,
+            backgroundColor: Color.black,
+            sceneSettings: SceneSceneSettings(),
+            cameraTransforms: nil,
+            perspectiveFocalLength: 4_096,
+            layers: layers,
+            particleSystems: [],
+            objectCount: layers.count,
+            particleCount: 0,
+            effectCount: 0,
+            soundCount: 0,
+            diagnostics: diagnostics)
+
+        return document
+    }
+
+    private func makeLayer(
+        object: WallpaperEngineSceneObject,
+        transformSource: SceneTransformSource,
+        modelPath: String,
+        perspectiveFocalLength: Double,
+        index: Int,
+        fallbackCanvasSize: CGSize,
+        objectsByID: [Int: WallpaperEngineSceneObject],
+        store: SceneAssetStore,
+        textureSelectionMode: SceneTextureSelectionMode,
+        xrayRenderTargetContents: [Int: SceneEffectTextureContent],
+        diagnostics: ScenePlayerDiagnostics
+    ) async throws -> SceneRenderLayer? {
+        let ownerName = object.debugName(index: index)
+        let isBinaryModel = modelPath.lowercased().hasSuffix(".mdl")
+        let isUtilityLayer = isBuiltinUtilityLayerPath(modelPath)
+        let materialPath: String?
+        do {
+            materialPath = try resolveMaterialPath(for: modelPath, store: store)
+        } catch {
+            if isUtilityLayer {
+                materialPath = nil
+            } else {
+                throw error
+            }
+        }
+        guard let materialPath else {
+            if isUtilityLayer {
+                let lowerModelPath = modelPath.lowercased()
+                let placeholder: NSImage
+                if utilityLayerAlias(from: lowerModelPath) == "solidlayer" {
+                    placeholder = solidColorImage(size: fallbackCanvasSize, color: object.textColor)
+                } else {
+                    placeholder = transparentImage(size: fallbackCanvasSize)
+                }
+                let passthroughTransform = SceneObjectTransform(
+                    origin: CGPoint(
+                        x: fallbackCanvasSize.width / 2, y: fallbackCanvasSize.height / 2),
+                    displayOrigin: CGPoint(
+                        x: fallbackCanvasSize.width / 2, y: fallbackCanvasSize.height / 2),
+                    scale: CGSize(width: 1, height: 1),
+                    rotation: 0,
+                    depth: 0)
+                return SceneRenderLayer(
+                    id: "\(object.id ?? index)-\(modelPath)",
+                    debugDisplayName: ownerName,
+                    debugAssetPath: modelPath,
+                    debugMaskPaths: [],
+                    content: .image(placeholder),
+                    defaultTransform: passthroughTransform,
+                    transformSource: nil,
+                    fallbackSize: fallbackCanvasSize,
+                    sizeSource: nil,
+                    opacityMultiplier: clamp(object.instanceoverride?.alpha ?? 1, 0, 1),
+                    opacitySource: object.instanceoverride?.alpha == nil ? object.alphaValue : nil,
+                    baseMaskImage: nil,
+                    baseTint: object.imageTintColor,
+                    baseBrightness: object.imageBrightness,
+                    blendMode: object.resolvedBlendMode(fallback: .normal),
+                    // Utility compose layers are meant to sample existing framebuffer content.
+                    // In our fallback path we cannot access that buffer directly, so keep this
+                    // layer transparent and only apply its effects to avoid an opaque gray fill.
+                    copyBackground: false,
+                    cropOffset: .zero,
+                    puppetPath: nil,
+                    parallaxDepth: CGSize(
+                        width: parseVector(object.parallaxDepth, fallback: [1, 1]).value(
+                            at: 0, fallback: 1),
+                        height: parseVector(object.parallaxDepth, fallback: [1, 1]).value(
+                            at: 1, fallback: 1)),
+                    perspectiveProjection: object.perspective == true
+                        ? ScenePerspectiveProjection(
+                            canvasSize: fallbackCanvasSize,
+                            focalLength: perspectiveFocalLength)
+                        : nil,
+                    effects: await effectInstances(
+                        from: object.effects,
+                        store: store,
+                        renderTargetContentsByID: xrayRenderTargetContents,
+                        diagnostics: diagnostics,
+                        ownerName: ownerName),
+                    animationLayers: object.animationlayers ?? [],
+                    zIndex: Double(index))
+            }
+            diagnostics.warning(
+                "Material",
+                "No material path for \(ownerName) model \(modelPath)")
+            return nil
+        }
+        let model = try? store.decode(ModelFile.self, from: modelPath)
+        let material = try store.decode(MaterialFile.self, from: materialPath)
+        guard
+            let selectedTexture = selectedTexture(
+                in: material,
+                materialPath: materialPath,
+                store: store,
+                mode: textureSelectionMode)
+        else {
+            diagnostics.warning(
+                "Texture",
+                "No usable texture found for \(ownerName) material \(materialPath)"
+            )
+            return nil
+        }
+        guard let content = try await makeLayerContent(texturePath: selectedTexture.path, store: store)
+        else {
+            diagnostics.warning(
+                "Texture",
+                "Could not decode texture \(selectedTexture.path) for \(ownerName)"
+            )
+            return nil
+        }
+        let materialMaskPaths = resolveMaterialMaskPaths(
+            in: material,
+            materialPath: materialPath,
+            selectedTexturePath: selectedTexture.path,
+            store: store)
+        let baseMaskImage = try await resolveMaterialMaskImage(
+            in: material,
+            materialPath: materialPath,
+            selectedTexturePath: selectedTexture.path,
+            store: store)
+
+        let puppetAssetPath = isBinaryModel ? modelPath : model?.puppet
+        let resolvedContent: SceneRenderLayer.Content
+        if case .image(let image) = content,
+            let puppetAssetPath,
+            let puppetData = try? store.data(for: puppetAssetPath),
+            let puppetModel = ScenePuppetModel.decode(puppetData, textureSize: image.size),
+            let puppetCGImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        {
+            resolvedContent = .puppet(
+                ScenePuppetLayerContent(
+                    textureImage: image,
+                    textureCGImage: puppetCGImage,
+                    model: puppetModel))
+        } else {
+            if isBinaryModel, baseMaskImage == nil {
+                diagnostics.warning(
+                    "Model",
+                    "Skipped binary model \(modelPath) for \(ownerName); puppet mesh decode failed"
+                )
+                return nil
+            }
+            resolvedContent = content
+        }
+
+        let imageSize = resolvedContent.imageSize
+        let objectSize = object.sizeValue?.vectorValue ?? parseVector(object.size, fallback: [])
+        let hasExplicitObjectSize =
+            objectSize.firstPositive != nil
+            && objectSize.dropFirst().firstPositive != nil
+        let imageWidth = imageSize.map { Double($0.width) }
+        let imageHeight = imageSize.map { Double($0.height) }
+        let usesBuiltinUtilityCanvasFallback = isBuiltinUtilityLayerPath(modelPath)
+        let width: Double =
+            objectSize.firstPositive
+            ?? model?.width
+            ?? (usesBuiltinUtilityCanvasFallback ? Double(fallbackCanvasSize.width) : nil)
+            ?? imageWidth
+            ?? Double(fallbackCanvasSize.width)
+        let height: Double =
+            objectSize.dropFirst().firstPositive
+            ?? model?.height
+            ?? (usesBuiltinUtilityCanvasFallback ? Double(fallbackCanvasSize.height) : nil)
+            ?? imageHeight
+            ?? Double(fallbackCanvasSize.height)
+
+        return SceneRenderLayer(
+            id: "\(object.id ?? index)-\(modelPath)",
+            debugDisplayName: ownerName,
+            debugAssetPath: selectedTexture.path,
+            debugMaskPaths: materialMaskPaths,
+            content: resolvedContent,
+            defaultTransform: transformSource.resolvedTransform(at: 0),
+            transformSource: transformSource,
+            fallbackSize: CGSize(width: width, height: height),
+            sizeSource: object.sizeValue,
+            opacityMultiplier: clamp(object.instanceoverride?.alpha ?? 1, 0, 1),
+            opacitySource: object.instanceoverride?.alpha == nil ? object.alphaValue : nil,
+            baseMaskImage: baseMaskImage,
+            baseTint: object.imageTintColor,
+            baseBrightness: object.imageBrightness,
+            blendMode: object.resolvedBlendMode(fallback: selectedTexture.pass.blendMode),
+            copyBackground: object.copybackground ?? false,
+            cropOffset: hasExplicitObjectSize ? .zero : (model?.cropOffset ?? .zero),
+            puppetPath: model?.puppet,
+            parallaxDepth: CGSize(
+                width: parseVector(object.parallaxDepth, fallback: [1, 1]).value(
+                    at: 0, fallback: 1),
+                height: parseVector(object.parallaxDepth, fallback: [1, 1]).value(
+                    at: 1, fallback: 1)),
+            perspectiveProjection: object.perspective == true
+                ? ScenePerspectiveProjection(
+                    canvasSize: fallbackCanvasSize,
+                    focalLength: perspectiveFocalLength)
+                : nil,
+            effects: await effectInstances(
+                from: object.effects,
+                store: store,
+                renderTargetContentsByID: xrayRenderTargetContents,
+                diagnostics: diagnostics,
+                ownerName: ownerName),
+            animationLayers: object.animationlayers ?? [],
+            zIndex: Double(index))
+    }
+
+    private func isBuiltinUtilityLayerPath(_ path: String) -> Bool {
+        utilityLayerAlias(from: path) != nil
+    }
+
+    private func utilityLayerAlias(from path: String) -> String? {
+        let lower = path.lowercased()
+        let basename = (lower as NSString).lastPathComponent
+
+        if basename.contains("solidlayer") || basename.contains("solid_instance") {
+            return "solidlayer"
+        }
+        if basename.contains("composelayer") || basename.contains("composite") {
+            return "composelayer"
+        }
+        if basename.contains("fullscreenlayer") || basename.contains("full_screen") {
+            return "fullscreenlayer"
+        }
+        if basename.contains("projectlayer") || basename.contains("imagelayercomposite") {
+            return "projectlayer"
+        }
+        return nil
+    }
+
+    private func makeTextLayer(
+        object: WallpaperEngineSceneObject,
+        transformSource: SceneTransformSource,
+        index: Int,
+        fallbackCanvasSize: CGSize,
+        objectsByID: [Int: WallpaperEngineSceneObject],
+        store: SceneAssetStore
+    ) async throws -> SceneRenderLayer? {
+        guard let textDefinition = object.text else { return nil }
+        let initialTransform = transformSource.resolvedTransform(at: 0)
+        let objectSize =
+            object.sizeValue?.vectorValue ?? parseVector(object.size, fallback: [500, 160])
+        let width = objectSize.value(at: 0, fallback: 500)
+        let height = objectSize.value(at: 1, fallback: 160)
+        let fontName = try registerFont(path: object.font, store: store)
+        let basePointSize = object.pointsize ?? 32
+        let role = textRole(for: object, textDefinition: textDefinition)
+        let content = SceneTextContent(
+            value: textDefinition.value ?? "",
+            role: role,
+            fontName: fontName,
+            fontSize: basePointSize,
+            color: object.textColor,
+            horizontalAlignment: object.horizontalalign,
+            verticalAlignment: object.verticalalign,
+            limitWidth: object.limitwidth ?? false,
+            limitRows: object.limitrows ?? false,
+            lineLimit: object.maxrows)
+
+        return SceneRenderLayer(
+            id: "\(object.id ?? index)-text",
+            debugDisplayName: object.debugName(index: index),
+            debugAssetPath: nil,
+            debugMaskPaths: [],
+            content: .text(content),
+            defaultTransform: initialTransform,
+            transformSource: transformSource,
+            fallbackSize: CGSize(width: width, height: height),
+            sizeSource: object.sizeValue,
+            opacityMultiplier: 1,
+            opacitySource: object.alphaValue,
+            baseMaskImage: nil,
+            baseTint: nil,
+            baseBrightness: 0,
+            blendMode: .normal,
+            copyBackground: false,
+            cropOffset: .zero,
+            puppetPath: nil,
+            parallaxDepth: CGSize(width: 1, height: 1),
+            perspectiveProjection: nil,
+                effects: await effectInstances(from: object.effects, store: store),
+            animationLayers: object.animationlayers ?? [],
+            zIndex: Double(index))
+    }
+
+    private func makePreviewFallbackLayer(
+        project: WallpaperProject,
+        canvasSize: CGSize
+    ) -> SceneRenderLayer? {
+        guard let previewURL = project.previewURL, let image = NSImage(contentsOf: previewURL)
+        else {
+            return nil
+        }
+        return SceneRenderLayer(
+            id: "preview-fallback",
+            debugDisplayName: "Preview fallback",
+            debugAssetPath: previewURL.lastPathComponent,
+            debugMaskPaths: [],
+            content: .image(image),
+            defaultTransform: SceneObjectTransform(
+                origin: CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2),
+                displayOrigin: CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2),
+                scale: CGSize(width: 1, height: 1),
+                rotation: 0,
+                depth: 0),
+            transformSource: nil,
+            fallbackSize: canvasSize,
+            sizeSource: nil,
+            opacityMultiplier: 1,
+            opacitySource: nil,
+            baseMaskImage: nil,
+            baseTint: nil,
+            baseBrightness: 0,
+            blendMode: .normal,
+            copyBackground: false,
+            cropOffset: .zero,
+            puppetPath: nil,
+            parallaxDepth: CGSize(width: 1, height: 1),
+            perspectiveProjection: nil,
+            effects: [],
+            animationLayers: [],
+            zIndex: -1)
+    }
+
+    private func makeXRayRenderTargetContents(
+        scene: WallpaperEngineScene,
+        store: SceneAssetStore,
+        textureSelectionMode: SceneTextureSelectionMode,
+        diagnostics: ScenePlayerDiagnostics
+    ) async -> [Int: SceneEffectTextureContent] {
+        var contentsByID: [Int: SceneEffectTextureContent] = [:]
+        let objectsByID: [Int: (index: Int, object: WallpaperEngineSceneObject)] = Dictionary(
+            uniqueKeysWithValues: scene.objects.enumerated().compactMap { index, object in
+                guard let objectID = object.id else { return nil }
+                return (objectID, (index: index, object: object))
+            })
+
+        for objectID in referencedXRayRenderTargetObjectIDs(in: scene) {
+            guard let (index, object) = objectsByID[objectID],
+                let visualPath = object.image ?? object.model
+            else {
+                diagnostics.warning(
+                    "X-Ray",
+                    "Could not resolve render target object #\(objectID): missing referenced layer; using transparent fallback"
+                )
+                contentsByID[objectID] = .image(
+                    transparentImage(size: CGSize(width: 4, height: 4)))
+                continue
+            }
+
+            do {
+                guard
+                    let content = try await xrayRenderTargetContent(
+                        object: object,
+                        modelPath: visualPath,
+                        store: store,
+                        textureSelectionMode: textureSelectionMode)
+                else {
+                    contentsByID[objectID] = .image(
+                        transparentImage(size: CGSize(width: 4, height: 4)))
+                    continue
+                }
+                contentsByID[objectID] = content
+            } catch {
+                diagnostics.warning(
+                    "X-Ray",
+                    "Could not prepare render target for \(object.debugName(index: index)): \(error.localizedDescription); using transparent fallback"
+                )
+                contentsByID[objectID] = .image(
+                    transparentImage(size: CGSize(width: 4, height: 4)))
+            }
+        }
+
+        return contentsByID
+    }
+
+    private func referencedXRayRenderTargetObjectIDs(in scene: WallpaperEngineScene) -> [Int] {
+        var objectIDs = Set<Int>()
+
+        for object in scene.objects {
+            for effect in object.effects ?? []
+            where effect.visible != false && SceneEffectKind(file: effect.file) == .xray {
+                for pass in effect.passes ?? [] {
+                    for textureName in pass.textures.compactMap({ $0 }) {
+                        guard let objectID = renderTargetObjectID(from: textureName) else {
+                            continue
+                        }
+                        objectIDs.insert(objectID)
+                    }
+                }
+            }
+        }
+
+        return objectIDs.sorted()
+    }
+
+    private func xrayRenderTargetContent(
+        object: WallpaperEngineSceneObject,
+        modelPath: String,
+        store: SceneAssetStore,
+        textureSelectionMode: SceneTextureSelectionMode
+    ) async throws -> SceneEffectTextureContent? {
+        guard let materialPath = try resolveMaterialPath(for: modelPath, store: store) else {
+            return nil
+        }
+
+        if let blendTexturePath = firstBlendTexturePath(
+            from: object.effects,
+            store: store,
+            fallbackMaterialPath: materialPath)
+        {
+            return try await sceneEffectTextureContent(texturePath: blendTexturePath, store: store)
+        }
+
+        let material = try store.decode(MaterialFile.self, from: materialPath)
+        guard
+            let selectedTexture = selectedTexture(
+                in: material,
+                materialPath: materialPath,
+                store: store,
+                mode: textureSelectionMode)
+        else {
+            return nil
+        }
+        return try await sceneEffectTextureContent(texturePath: selectedTexture.path, store: store)
+    }
+
+    private func firstBlendTexturePath(
+        from effects: [SceneEffect]?,
+        store: SceneAssetStore,
+        fallbackMaterialPath: String
+    ) -> String? {
+        for effect in effects ?? []
+        where effect.visible != false && SceneEffectKind(file: effect.file) == .blend {
+            for pass in effect.passes ?? [] {
+                guard pass.textures.count > 1,
+                    let textureName = pass.textures[1],
+                    !textureName.isEmpty
+                else {
+                    continue
+                }
+                if let texturePath = store.resolveTexturePath(
+                    textureName: textureName,
+                    materialPath: effect.file ?? fallbackMaterialPath)
+                {
+                    return texturePath
+                }
+            }
+        }
+        return nil
+    }
+
+    private func renderTargetObjectID(from textureName: String) -> Int? {
+        let marker = "_rt_imagelayercomposite_"
+        let lower = textureName.lowercased()
+        guard let markerRange = lower.range(of: marker) else { return nil }
+        let suffix = lower[markerRange.upperBound...]
+        let digits = suffix.prefix { $0.isNumber }
+        return Int(digits)
+    }
+
+    private func sceneEffectTextureContent(
+        texturePath: String,
+        store: SceneAssetStore
+    ) async throws -> SceneEffectTextureContent? {
+        switch try await makeLayerContent(texturePath: texturePath, store: store) {
+        case .image(let image):
+            return .image(image)
+        case .puppet(let puppet):
+            return .image(puppet.textureImage)
+        case .video(let url):
+            return .video(url)
+        case .text, nil:
+            return nil
+        }
+    }
+
+    private func sceneTextureResolutionMetadata(
+        texturePath: String,
+        store: SceneAssetStore
+    ) -> SceneTextureResolutionMetadata? {
+        guard texturePath.lowercased().hasSuffix(".tex") else { return nil }
+        guard let data = try? store.data(for: texturePath),
+            let header = TexDecoder.header(from: data)
+        else {
+            return nil
+        }
+
+        return SceneTextureResolutionMetadata(
+            textureSize: CGSize(width: header.textureWidth, height: header.textureHeight),
+            imageSize: CGSize(width: header.imageWidth, height: header.imageHeight))
+    }
+
+    private func resolveMaterialMaskImage(
+        in material: MaterialFile,
+        materialPath: String,
+        selectedTexturePath: String,
+        store: SceneAssetStore
+    ) async throws -> NSImage? {
+        let maskPaths = resolveMaterialMaskPaths(
+            in: material,
+            materialPath: materialPath,
+            selectedTexturePath: selectedTexturePath,
+            store: store)
+        var masks: [NSImage] = []
+        masks.reserveCapacity(maskPaths.count)
+        for texturePath in maskPaths {
+            if let mask = try await maskImage(from: texturePath, store: store) {
+                masks.append(mask)
+            }
+        }
+        return mergeMaskImages(masks)
+    }
+
+    private func resolveMaterialMaskPaths(
+        in material: MaterialFile,
+        materialPath: String,
+        selectedTexturePath: String,
+        store: SceneAssetStore
+    ) -> [String] {
+        var maskPaths: [String] = []
+        var seenPaths = Set<String>()
+
+        for pass in material.passes ?? [] {
+            for (index, textureName) in pass.textures.enumerated() {
+                guard !textureName.isEmpty else { continue }
+                guard
+                    let texturePath = store.resolveTexturePath(
+                        textureName: textureName,
+                        materialPath: materialPath)
+                else {
+                    continue
+                }
+
+                let normalizedPath = texturePath.lowercased()
+                guard normalizedPath != selectedTexturePath.lowercased() else { continue }
+                guard
+                    isMaskTextureReference(
+                        textureName: textureName,
+                        texturePath: texturePath,
+                        index: index)
+                else {
+                    continue
+                }
+                guard seenPaths.insert(normalizedPath).inserted else { continue }
+                maskPaths.append(texturePath)
+            }
+        }
+
+        return maskPaths
+    }
+
+    private func isMaskTextureReference(
+        textureName: String,
+        texturePath: String,
+        index: Int,
+        effectFile: String? = nil
+    ) -> Bool {
+        let lowerName = textureName.lowercased()
+        let lowerPath = texturePath.lowercased()
+        let lowerEffect = (effectFile ?? "").lowercased()
+
+        // For waterflow and refraction effects, texture at index 1 is a flow map or
+        // normal map respectively — not an opacity mask. Never classify it as a mask.
+        if index == 1 && (lowerEffect.contains("waterflow") || lowerEffect.contains("refract")) {
+            return false
+        }
+
+        if lowerName.contains("mask") || lowerPath.contains("/masks/")
+            || lowerPath.contains("_mask")
+        {
+            return true
+        }
+
+        guard index >= 2 else { return false }
+        return !lowerName.contains("normal")
+            && !lowerPath.contains("normal")
+            && !lowerPath.contains("noise")
+            && !lowerPath.contains("lut")
+            && !lowerPath.contains("rough")
+            && !lowerPath.contains("height")
+            && !lowerPath.contains("flow")
+    }
+
+    private func maskImage(from texturePath: String, store: SceneAssetStore) async throws -> NSImage? {
+        guard case .image(let image) = try await makeLayerContent(texturePath: texturePath, store: store)
+        else {
+            return nil
+        }
+        return image
+    }
+
+    private func mergeMaskImages(_ images: [NSImage]) -> NSImage? {
+        guard let first = images.first else { return nil }
+        guard images.count > 1 else { return first }
+        guard let firstCIImage = ciImage(from: first) else { return first }
+
+        let extent = CGRect(origin: .zero, size: first.size)
+        var composite = firstCIImage.transformed(
+            by: CGAffineTransform(
+                scaleX: extent.width / max(firstCIImage.extent.width, 1),
+                y: extent.height / max(firstCIImage.extent.height, 1))
+        )
+        .cropped(to: extent)
+
+        for image in images.dropFirst() {
+            guard let nextCIImage = ciImage(from: image) else { continue }
+            let resized = nextCIImage.transformed(
+                by: CGAffineTransform(
+                    scaleX: extent.width / max(nextCIImage.extent.width, 1),
+                    y: extent.height / max(nextCIImage.extent.height, 1))
+            )
+            .cropped(to: extent)
+            composite =
+                CIFilter(
+                    name: "CIMaximumCompositing",
+                    parameters: [
+                        kCIInputImageKey: resized,
+                        kCIInputBackgroundImageKey: composite,
+                    ])?.outputImage?.cropped(to: extent) ?? composite
+        }
+
+        let context = CIContext(options: nil)
+        guard let cgImage = context.createCGImage(composite, from: extent) else { return first }
+        return NSImage(cgImage: cgImage, size: extent.size)
+    }
+
+    private func ciImage(from image: NSImage) -> CIImage? {
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return CIImage(cgImage: cgImage)
+        }
+        guard let tiff = image.tiffRepresentation,
+            let bitmap = NSBitmapImageRep(data: tiff),
+            let cgImage = bitmap.cgImage
+        else {
+            return nil
+        }
+        return CIImage(cgImage: cgImage)
+    }
+
+    private func transparentImage(size: CGSize) -> NSImage {
+        let resolved = CGSize(width: max(1, size.width), height: max(1, size.height))
+        return NSImage(size: resolved, flipped: false) { rect in
+            NSColor.clear.setFill()
+            rect.fill()
+            return true
+        }
+    }
+
+    private func solidColorImage(size: CGSize, color: Color) -> NSImage {
+        let resolved = CGSize(width: max(1, size.width), height: max(1, size.height))
+        let nsColor = NSColor(color)
+        return NSImage(size: resolved, flipped: false) { rect in
+            nsColor.setFill()
+            rect.fill()
+            return true
+        }
+    }
+
+    private func resolveMaterialPath(for modelPath: String, store: SceneAssetStore) throws
+        -> String?
+    {
+        try store.resolveMaterialPath(for: modelPath)
+    }
+
+    private func makeTransformSource(
+        for object: WallpaperEngineSceneObject,
+        fallbackCanvasSize: CGSize,
+        objectsByID: [Int: WallpaperEngineSceneObject],
+        cache: inout [Int: SceneTransformSource]
+    ) -> SceneTransformSource {
+        if let objectID = object.id, let cached = cache[objectID] {
+            return cached
+        }
+
+        let parentSource: SceneTransformSource?
+        if let parentID = object.parent, let parentObject = objectsByID[parentID] {
+            parentSource = makeTransformSource(
+                for: parentObject,
+                fallbackCanvasSize: fallbackCanvasSize,
+                objectsByID: objectsByID,
+                cache: &cache)
+        } else {
+            parentSource = nil
+        }
+
+        let source = SceneTransformSource(
+            objectID: object.id,
+            fallbackCanvasSize: fallbackCanvasSize,
+            originValue: object.originValue,
+            scaleValue: object.scaleValue,
+            anglesValue: object.anglesValue,
+            parent: parentSource)
+
+        if let objectID = object.id {
+            cache[objectID] = source
+        }
+        return source
+    }
+
+    private func selectedTexture(
+        in material: MaterialFile,
+        materialPath: String,
+        store: SceneAssetStore,
+        mode: SceneTextureSelectionMode
+    ) -> (path: String, pass: MaterialPass)? {
+        store.selectTexture(in: material, materialPath: materialPath, mode: mode)
+    }
+
+    private func effectInstances(
+        from effects: [SceneEffect]?,
+        store: SceneAssetStore,
+        renderTargetContentsByID: [Int: SceneEffectTextureContent] = [:],
+        diagnostics: ScenePlayerDiagnostics? = nil,
+        ownerName: String? = nil
+    ) async -> [SceneEffectInstance] {
+        var instances: [SceneEffectInstance] = []
+
+        for effect in (effects ?? []).filter({ $0.visible != false }) {
+            var values = effect.values
+            var masks: [NSImage] = []
+            var maskPaths: [String] = []
+            var seenMaskPaths = Set<String>()
+            var texturesByIndex: [Int: SceneEffectTextureContent] = [:]
+            var textureResolutionsByIndex: [Int: SceneTextureResolutionMetadata] = [:]
+            var shaderMetadataSources: [SceneShaderMetadata] = []
+            var shaderPasses: [SceneShaderRuntimePass] = []
+
+            for materialPath in resolvedMaterialPaths(for: effect, store: store) {
+                guard let material = try? store.decode(MaterialFile.self, from: materialPath) else {
+                    continue
+                }
+
+                let runtimePasses = await makeShaderRuntimePasses(
+                    material: material,
+                    materialPath: materialPath,
+                    effect: effect,
+                    renderTargetContentsByID: renderTargetContentsByID,
+                    store: store)
+                shaderPasses.append(contentsOf: runtimePasses)
+                shaderMetadataSources.append(contentsOf: runtimePasses.map { $0.sourceBundle.metadata })
+
+                if shaderPasses.isEmpty {
+                    let declaredShaders = (material.passes ?? []).compactMap { $0.shader }
+                    if declaredShaders.isEmpty {
+                        diagnostics?.warning(
+                            "Shader Runtime",
+                            "No shader declarations found in \(materialPath) for \(ownerName ?? effect.file ?? "scene effect")"
+                        )
+                    } else {
+                        let unresolved = declaredShaders.filter {
+                            store.resolveShaderSourcePaths(shaderName: $0, materialPath: materialPath).isEmpty
+                        }
+                        if unresolved.isEmpty {
+                            diagnostics?.warning(
+                                "Shader Runtime",
+                                "Runtime pass construction returned no passes for \(materialPath) despite declared shaders: \(declaredShaders.joined(separator: ", "))"
+                            )
+                        } else {
+                            diagnostics?.warning(
+                                "Shader Runtime",
+                                "Could not resolve shader sources for \(materialPath): \(unresolved.joined(separator: ", "))"
+                            )
+                        }
+                    }
+                } else {
+                    let executableCount = shaderPasses.filter(\.isExecutableCandidate).count
+                    if executableCount == 0 {
+                        diagnostics?.warning(
+                            "Shader Runtime",
+                            "No executable shader passes resolved for \(ownerName ?? effect.file ?? "scene effect")"
+                        )
+                    }
+                    for shaderPass in shaderPasses where !shaderPass.diagnostics.isEmpty {
+                        diagnostics?.warning(
+                            "Shader Runtime",
+                            "\(shaderPass.shaderName) pass \(shaderPass.index + 1): \(shaderPass.diagnostics.joined(separator: "; "))"
+                        )
+                    }
+                }
+            }
+
+            for pass in effect.passes ?? [] {
+                for (key, value) in pass.combos ?? [:] {
+                    values[key.lowercased()] = value
+                }
+                for (key, value) in pass.constantshadervalues ?? [:] {
+                    values[key.lowercased()] = value
+                }
+                for (index, textureName) in pass.textures.enumerated() {
+                    guard let textureName, !textureName.isEmpty else { continue }
+                    if let renderTargetID = renderTargetObjectID(from: textureName) {
+                        if let renderTargetContent = renderTargetContentsByID[renderTargetID] {
+                            texturesByIndex[index] = renderTargetContent
+                        } else {
+                            diagnostics?.warning(
+                                "X-Ray",
+                                "Could not resolve render target \(textureName) for \(ownerName ?? "scene effect"); using transparent fallback"
+                            )
+                            texturesByIndex[index] = .image(transparentImage(size: CGSize(width: 4, height: 4)))
+                        }
+                        continue
+                    }
+
+                    guard let texturePath = store.resolveTexturePath(
+                        textureName: textureName,
+                        materialPath: effect.file ?? "")
+                    else {
+                        continue
+                    }
+
+                    guard let textureContent = try? await sceneEffectTextureContent(
+                        texturePath: texturePath,
+                        store: store)
+                    else {
+                        continue
+                    }
+
+                    texturesByIndex[index] = textureContent
+                    if let metadata = sceneTextureResolutionMetadata(texturePath: texturePath, store: store) {
+                        textureResolutionsByIndex[index] = metadata
+                    }
+                    if case .image(let image) = textureContent,
+                        isMaskTextureReference(
+                            textureName: textureName,
+                            texturePath: texturePath,
+                            index: index,
+                            effectFile: effect.file)
+                    {
+                        masks.append(image)
+                        let normalizedMaskPath = texturePath.lowercased()
+                        if seenMaskPaths.insert(normalizedMaskPath).inserted {
+                            maskPaths.append(texturePath)
+                        }
+                    }
+                }
+            }
+
+            instances.append(
+                SceneEffectInstance(
+                    kind: SceneEffectKind(file: effect.file),
+                    source: effect.file ?? "",
+                    visible: effect.visible != false,
+                    values: values,
+                    masks: masks,
+                    maskPaths: maskPaths,
+                    combinedMaskImage: mergeMaskImages(masks),
+                    texturesByIndex: texturesByIndex,
+                    textureResolutionsByIndex: textureResolutionsByIndex,
+                    shaderMetadata: shaderMetadataSources.isEmpty
+                        ? nil : SceneShaderMetadata.merged(shaderMetadataSources),
+                    shaderPasses: shaderPasses)
+            )
+        }
+
+        return instances
+    }
+
+    private func resolvedMaterialPaths(for effect: SceneEffect, store: SceneAssetStore) -> [String]
+    {
+        guard let effectPath = effect.file else { return [] }
+
+        var candidates: [String] = []
+
+        if let material = try? store.decode(MaterialFile.self, from: effectPath),
+            material.passes?.contains(where: { ($0.shader ?? "").isEmpty == false }) == true
+        {
+            candidates.append(effectPath)
+        }
+
+        if let effectFile = try? store.decode(EffectFile.self, from: effectPath) {
+            for pass in effectFile.passes ?? [] {
+                if let materialPath = pass.material, !materialPath.isEmpty {
+                    candidates.append(materialPath)
+                }
+            }
+        }
+
+        var unique: [String] = []
+        for path in candidates {
+            if !unique.contains(path) {
+                unique.append(path)
+            }
+        }
+        return unique
+    }
+
+    private func makeShaderRuntimePasses(
+        material: MaterialFile,
+        materialPath: String,
+        effect: SceneEffect,
+        renderTargetContentsByID: [Int: SceneEffectTextureContent],
+        store: SceneAssetStore
+    ) async -> [SceneShaderRuntimePass] {
+        var passes: [SceneShaderRuntimePass] = []
+
+        for (index, materialPass) in (material.passes ?? []).enumerated() {
+            guard let shaderName = materialPass.shader,
+                let sourceBundle = store.shaderSourceBundle(
+                    shaderName: shaderName,
+                    materialPath: materialPath)
+            else {
+                continue
+            }
+
+            let effectPass =
+                effect.passes?.indices.contains(index) == true ? effect.passes?[index] : nil
+
+            var comboValues = materialPass.combos ?? [:]
+            for (key, value) in effectPass?.combos ?? [:] {
+                comboValues[key.lowercased()] = value
+            }
+
+            var constantValues = materialPass.constantshadervalues ?? [:]
+            for (key, value) in effectPass?.constantshadervalues ?? [:] {
+                constantValues[key.lowercased()] = value
+            }
+
+            let mergedTextures = mergedShaderTextureReferences(
+                materialPass: materialPass, effectPass: effectPass)
+            var rawTextureReferences: [Int: String] = [:]
+            var resolvedTexturePaths: [Int: String] = [:]
+            var textureContentsByIndex: [Int: SceneEffectTextureContent] = [:]
+            for (textureIndex, textureName) in mergedTextures.enumerated() {
+                guard let textureName, !textureName.isEmpty else { continue }
+                rawTextureReferences[textureIndex] = textureName
+                if let renderTargetID = renderTargetObjectID(from: textureName) {
+                    resolvedTexturePaths[textureIndex] = textureName
+                    if let renderTargetContent = renderTargetContentsByID[renderTargetID] {
+                        textureContentsByIndex[textureIndex] = renderTargetContent
+                    }
+                    continue
+                }
+                if let resolvedPath = store.resolveTexturePath(
+                    textureName: textureName, materialPath: materialPath)
+                {
+                    resolvedTexturePaths[textureIndex] = resolvedPath
+                    if let textureContent = try? await sceneEffectTextureContent(
+                        texturePath: resolvedPath,
+                        store: store)
+                    {
+                        textureContentsByIndex[textureIndex] = textureContent
+                    }
+                }
+            }
+
+            let preprocessResult = SceneShaderPreprocessor.preprocess(
+                bundle: sourceBundle,
+                combos: comboValues,
+                headerLookup: { includeName, shaderPath in
+                    store.shaderIncludeSource(named: includeName, relativeTo: shaderPath)
+                })
+            let translation = SceneShaderMSLTranslator.translate(
+                shaderName: shaderName,
+                sourcesByStage: preprocessResult.sourcesByStage)
+
+            let uniformLayout = SceneShaderUniformLayout.build(
+                reflection: preprocessResult.reflection)
+            let uniformBindings = SceneShaderUniformBindings.build(
+                layout: uniformLayout,
+                constants: constantValues,
+                combos: comboValues,
+                metadata: sourceBundle.metadata)
+            let samplerBindings = SceneShaderSamplerBinding.resolve(
+                reflection: preprocessResult.reflection,
+                rawTextureReferences: rawTextureReferences,
+                resolvedTexturePaths: resolvedTexturePaths)
+
+            passes.append(SceneShaderRuntimePass(
+                index: index,
+                materialPath: materialPath,
+                shaderName: shaderName,
+                blendMode: materialPass.blendMode,
+                sourceBundle: sourceBundle,
+                preprocessedSources: preprocessResult.sourcesByStage,
+                reflection: preprocessResult.reflection,
+                mslTranslation: translation,
+                uniformLayout: uniformLayout,
+                uniformBindings: uniformBindings,
+                samplerBindings: samplerBindings,
+                combos: comboValues,
+                constants: constantValues,
+                rawTextureReferences: rawTextureReferences,
+                resolvedTexturePaths: resolvedTexturePaths,
+                textureContentsByIndex: textureContentsByIndex))
+        }
+
+            return passes
+    }
+
+    private func mergedShaderTextureReferences(
+        materialPass: MaterialPass,
+        effectPass: SceneEffectPass?
+    ) -> [String?] {
+        let count = max(materialPass.textures.count, effectPass?.textures.count ?? 0)
+        var references = [String?](repeating: nil, count: count)
+
+        for index in 0..<count {
+            if materialPass.textures.indices.contains(index) {
+                references[index] = materialPass.textures[index]
+            }
+            if let effectPass, effectPass.textures.indices.contains(index),
+                let override = effectPass.textures[index]
+            {
+                references[index] = override
+            }
+        }
+
+        return references
+    }
+
+    private func makeParticleSystem(
+        object: WallpaperEngineSceneObject,
+        index: Int,
+        fallbackCanvasSize: CGSize,
+        objectsByID: [Int: WallpaperEngineSceneObject],
+        store: SceneAssetStore
+    ) async throws -> SceneParticleSystem? {
+        guard let particlePath = object.particle else { return nil }
+        let particle = try store.decode(ParticleFile.self, from: particlePath)
+        let style = SceneParticleStyle(path: particlePath)
+        var defaults = ParticleDefaults(style: style, canvasSize: fallbackCanvasSize)
+        let transform = resolvedTransform(
+            for: object,
+            fallbackCanvasSize: fallbackCanvasSize,
+            objectsByID: objectsByID)
+        let override = object.instanceoverride
+        let transformScale = CGSize(
+            width: max(0.001, abs(transform.scale.width)),
+            height: max(0.001, abs(transform.scale.height)))
+        var emitterShape = SceneParticleEmitterShape.box
+        var emitterOriginOffset = CGPoint.zero
+        var sizeChange: ClosedRange<Double>?
+        var oscillationMask = CGVector.zero
+        var oscillationScaleRange = 0.0...0.0
+        var oscillationFrequencyRange = 0.0...0.0
+        var parsedVelocity = false
+
+        if let maxCount = particle.maxcount {
+            defaults.maxCount = max(1, min(defaults.maxCountLimit, maxCount))
+        }
+
+        if let lifetime = particle.initializers.firstComponent(containing: ["life"]) {
+            let lower = max(
+                0.1,
+                lifetime.double(
+                    ["lifetimemin", "min", "minimum"],
+                    fallback: defaults.lifeRange.lowerBound))
+            let upper = max(
+                0.2,
+                lifetime.double(
+                    ["lifetimemax", "max", "maximum"],
+                    fallback: defaults.lifeRange.upperBound))
+            defaults.lifeRange = min(lower, upper)...max(lower, upper)
+        }
+
+        if let size = particle.initializers.firstComponent(containing: ["size"]) {
+            let lower = max(
+                0.5,
+                size.double(["sizemin", "min", "minimum"], fallback: defaults.sizeRange.lowerBound))
+            let upper = max(
+                0.5,
+                size.double(["sizemax", "max", "maximum"], fallback: defaults.sizeRange.upperBound))
+            defaults.sizeRange = min(lower, upper)...max(lower, upper)
+        }
+
+        if let velocity = particle.initializers.firstComponent(containing: ["velocity"]) {
+            if let minVelocity = velocity.optionalVector(["velocitymin", "min", "minimum"]),
+                let maxVelocity = velocity.optionalVector(["velocitymax", "max", "maximum"])
+            {
+                defaults.velocityMin = displayParticleVector(
+                    minVelocity,
+                    scale: transformScale,
+                    fallback: defaults.velocityMin)
+                defaults.velocityMax = displayParticleVector(
+                    maxVelocity,
+                    scale: transformScale,
+                    fallback: defaults.velocityMax)
+                parsedVelocity = true
+            }
+        }
+
+        if let color = particle.initializers.firstComponent(containing: ["color"]) {
+            defaults.colorMin = color.particleColor(
+                ["colormin", "min", "minimum"],
+                fallback: defaults.colorMin)
+            defaults.colorMax = color.particleColor(
+                ["colormax", "max", "maximum"],
+                fallback: defaults.colorMax)
+        }
+
+        if let alpha = particle.initializers.firstComponent(containing: ["alpha"]) {
+            let lower = alpha.double(["alphamin", "min", "minimum"], fallback: defaults.opacity)
+            let upper = alpha.double(["alphamax", "max", "maximum"], fallback: defaults.opacity)
+            defaults.opacity *= clamp((lower + upper) / 2, 0, 1)
+        }
+
+        if let overrideColor = override?.particleColor {
+            defaults.colorMin = overrideColor
+            defaults.colorMax = overrideColor
+        }
+        if let overrideAlpha = override?.alpha {
+            defaults.opacity *= clamp(overrideAlpha, 0, 1)
+        }
+        if let overrideLifetime = override?.lifetime {
+            let lifetime = max(0.05, overrideLifetime)
+            defaults.lifeRange = (lifetime * 0.85)...(lifetime * 1.15)
+        }
+
+        if let movement = particle.operators.firstComponent(containing: ["movement"]) {
+            if let gravity = movement.optionalVector(["gravity", "acceleration"]) {
+                defaults.gravity = displayParticleVector(
+                    gravity,
+                    scale: transformScale,
+                    fallback: defaults.gravity)
+            }
+        }
+
+        if let alphaFade = particle.operators.firstComponent(containing: ["alpha", "fade"]) {
+            defaults.fadeIn = max(
+                0,
+                alphaFade.double(["fadeintime", "fadein", "in"], fallback: defaults.fadeIn))
+            defaults.fadeOut = max(
+                0,
+                alphaFade.double(["fadeouttime", "fadeout", "out"], fallback: defaults.fadeOut))
+        }
+
+        if let sizeOperator = particle.operators.firstComponent(containing: ["sizechange"]) {
+            let start = max(
+                0,
+                sizeOperator.double(["startvalue", "start"], fallback: 1))
+            let end = max(
+                0,
+                sizeOperator.double(["endvalue", "end"], fallback: 1))
+            sizeChange = min(start, end)...max(start, end)
+        }
+
+        if let oscillator = particle.operators.firstComponent(containing: ["oscillateposition"]) {
+            let mask = oscillator.vector(["mask"], fallback: [1, 0, 0])
+            oscillationMask = CGVector(
+                dx: mask.value(at: 0, fallback: 1) * transformScale.width,
+                dy: -mask.value(at: 1, fallback: 0) * transformScale.height)
+            let scaleMinimum = oscillator.double(["scalemin", "min"], fallback: 0)
+            let scaleMaximum = oscillator.double(["scalemax", "max"], fallback: 0)
+            oscillationScaleRange =
+                min(scaleMinimum, scaleMaximum)...max(scaleMinimum, scaleMaximum)
+            let frequencyMinimum = oscillator.double(["frequencymin"], fallback: 0)
+            let frequencyMaximum = oscillator.double(["frequencymax"], fallback: 0)
+            oscillationFrequencyRange =
+                min(frequencyMinimum, frequencyMaximum)...max(frequencyMinimum, frequencyMaximum)
+        }
+
+        if let emitter = particle.emitters.first {
+            emitterShape = emitter.name.contains("sphere") ? .sphere : .box
+            let directions = emitter.vector(["directions"], fallback: [1, 1, 1])
+            let origin = emitter.vector(["origin"], fallback: [0, 0, 0])
+            emitterOriginOffset = CGPoint(
+                x: origin.value(at: 0, fallback: 0) * transformScale.width,
+                y: -origin.value(at: 1, fallback: 0) * transformScale.height)
+
+            if let emitterVector = emitter.optionalVector(
+                ["distancemax", "size", "bounds", "radius"])
+            {
+                defaults.emitterSize = particleEmitterSize(
+                    emitterVector,
+                    directions: directions,
+                    shape: emitterShape,
+                    scale: transformScale)
+            }
+
+            if let rate = emitter.optionalDouble(["rate"]) {
+                let liveCount = Int(ceil(rate * defaults.lifeRange.upperBound))
+                defaults.maxCount = max(
+                    1, min(defaults.maxCount, defaults.maxCountLimit, liveCount))
+            }
+
+            if !parsedVelocity,
+                let speedMin = emitter.optionalDouble(["speedmin"]),
+                let speedMax = emitter.optionalDouble(["speedmax"])
+            {
+                let sign = emitter.vector(["sign"], fallback: [0, 0, 0])
+                defaults.velocityMin = displayEmitterVelocity(
+                    speed: speedMin,
+                    directions: directions,
+                    sign: sign,
+                    scale: transformScale,
+                    lowSide: true)
+                defaults.velocityMax = displayEmitterVelocity(
+                    speed: speedMax,
+                    directions: directions,
+                    sign: sign,
+                    scale: transformScale,
+                    lowSide: false)
+            }
+        }
+
+        let sizeMultiplier = particleSizeMultiplier(style: style, scale: transformScale)
+        defaults.sizeRange =
+            (defaults.sizeRange.lowerBound * sizeMultiplier...defaults.sizeRange.upperBound
+            * sizeMultiplier).normalized
+        if let overrideSize = override?.size {
+            let clampedSize = clamp(overrideSize, 0.12, 8)
+            defaults.sizeRange =
+                (defaults.sizeRange.lowerBound * clampedSize...defaults.sizeRange.upperBound
+                * clampedSize).normalized
+        }
+        if let overrideSpeed = override?.speed {
+            let speedScale = clamp(overrideSpeed, 0.1, 3.5)
+            defaults.velocityMin = CGVector(
+                dx: defaults.velocityMin.dx * speedScale,
+                dy: defaults.velocityMin.dy * speedScale)
+            defaults.velocityMax = CGVector(
+                dx: defaults.velocityMax.dx * speedScale,
+                dy: defaults.velocityMax.dy * speedScale)
+        }
+        let densityScale = clamp(
+            (override?.count ?? 1) * (override?.rate ?? 1), 0.01, Double(defaults.maxCountLimit))
+        defaults.maxCount = max(
+            1,
+            min(
+                defaults.maxCountLimit,
+                Int((Double(defaults.maxCount) * densityScale).rounded(.awayFromZero))))
+        let materialInfo = try await particleMaterialInfo(
+            for: particle,
+            style: style,
+            particlePath: particlePath,
+            store: store)
+        defaults.opacity *= materialInfo.opacityMultiplier
+        let origin = CGPoint(
+            x: transform.displayOrigin.x + emitterOriginOffset.x,
+            y: transform.displayOrigin.y + emitterOriginOffset.y)
+
+        return SceneParticleSystem(
+            id: "\(object.id ?? index)-\(particlePath)",
+            origin: origin,
+            zIndex: Double(index) + 0.5,
+            style: style,
+            maxCount: defaults.maxCount,
+            lifeRange: defaults.lifeRange.normalized,
+            sizeRange: defaults.sizeRange.normalized,
+            velocityMin: defaults.velocityMin,
+            velocityMax: defaults.velocityMax,
+            gravity: defaults.gravity,
+            emitterShape: emitterShape,
+            emitterSize: defaults.emitterSize,
+            colorMin: defaults.colorMin,
+            colorMax: defaults.colorMax,
+            fadeIn: defaults.fadeIn,
+            fadeOut: defaults.fadeOut,
+            opacity: defaults.opacity,
+            prewarmTime: particle.starttime ?? 0,
+            sizeChange: sizeChange,
+            oscillationMask: oscillationMask,
+            oscillationScaleRange: oscillationScaleRange,
+            oscillationFrequencyRange: oscillationFrequencyRange,
+            seed: Double("\(object.id ?? index)-\(particlePath)".stableHash % 10_000),
+            sprite: materialInfo.sprite)
+    }
+
+    private func particleMaterialInfo(
+        for particle: ParticleFile,
+        style: SceneParticleStyle,
+        particlePath: String,
+        store: SceneAssetStore
+    ) async throws -> ParticleMaterialInfo {
+        var overbright = 1.0
+        var textureCandidates: [String] = nativeWaterParticleTextureCandidates(
+            style: style,
+            particlePath: particlePath)
+
+        if let materialPath = particle.material,
+            let material = try? store.decode(MaterialFile.self, from: materialPath)
+        {
+            let pass = material.passes?.first
+            overbright =
+                pass?.double(["ui_editor_properties_overbright", "overbright"], fallback: 1) ?? 1
+            if let selected = selectedTexture(
+                in: material,
+                materialPath: materialPath,
+                store: store,
+                mode: .automatic)
+            {
+                textureCandidates.append(selected.path)
+            }
+        }
+
+        var seenTexturePaths = Set<String>()
+        for texturePath in textureCandidates {
+            let normalizedPath = texturePath.lowercased()
+            guard seenTexturePaths.insert(normalizedPath).inserted else { continue }
+            guard case .image(let image) = try? await makeLayerContent(
+                texturePath: texturePath,
+                store: store)
+            else {
+                continue
+            }
+            if isLikelyPlaceholderParticleSprite(image) {
+                continue
+            }
+            return ParticleMaterialInfo(
+                sprite: image,
+                opacityMultiplier: clamp(overbright, 0.35, 1.4))
+        }
+
+        return ParticleMaterialInfo(
+            sprite: nil,
+            opacityMultiplier: clamp(overbright, 0.35, 1.4))
+    }
+
+    private func nativeWaterParticleTextureCandidates(
+        style: SceneParticleStyle,
+        particlePath: String
+    ) -> [String] {
+        let lowerPath = particlePath.lowercased()
+        switch style {
+        case .rain:
+            return [
+                "materials/particle/water/rain_drops_0_preview.gif",
+                "materials/particle/water/rain_drops_sheet_preview.gif",
+                "materials/particle/water/rain_drops_0.tex",
+                "materials/particle/water/shower_stream_0.tex",
+                "materials/particle/water/rain_drops_sheet.tex",
+            ]
+        case .splash:
+            return [
+                "materials/particle/water/ripple_single_preview.gif",
+                "materials/particle/water/small_splash_preview.gif",
+                "materials/particle/water/ripple_single.tex",
+                "materials/particle/water/splash_0.tex",
+                "materials/particle/water/small_splash.tex",
+            ]
+        case .droplet where lowerPath.contains("rain") || lowerPath.contains("water"):
+            return [
+                "materials/particle/water/rain_drops_0_preview.gif",
+                "materials/particle/water/rain_drops_0.tex",
+                "materials/particle/water/rain_drops_sheet.tex",
+            ]
+        default:
+            return []
+        }
+    }
+
+    private func isLikelyPlaceholderParticleSprite(_ image: NSImage) -> Bool {
+        guard
+            let tiff = image.tiffRepresentation,
+            let bitmap = NSBitmapImageRep(data: tiff)
+        else {
+            return false
+        }
+
+        let width = bitmap.pixelsWide
+        let height = bitmap.pixelsHigh
+        guard width > 0, height > 0 else { return false }
+
+        let sampleX = max(1, min(24, width))
+        let sampleY = max(1, min(24, height))
+        let stepX = max(1, width / sampleX)
+        let stepY = max(1, height / sampleY)
+
+        var alphaOpaqueCount = 0
+        var sampleCount = 0
+        var luminanceSum = 0.0
+        var luminanceSquaredSum = 0.0
+
+        var y = 0
+        while y < height {
+            var x = 0
+            while x < width {
+                guard let color = bitmap.colorAt(x: x, y: y) else {
+                    x += stepX
+                    continue
+                }
+                let alpha = Double(color.alphaComponent)
+                if alpha > 0.96 {
+                    alphaOpaqueCount += 1
+                }
+                let lum =
+                    (Double(color.redComponent) * 0.299 + Double(color.greenComponent) * 0.587
+                    + Double(color.blueComponent) * 0.114)
+                luminanceSum += lum
+                luminanceSquaredSum += lum * lum
+                sampleCount += 1
+                x += stepX
+            }
+            y += stepY
+        }
+
+        guard sampleCount > 0 else { return false }
+        let opaqueRatio = Double(alphaOpaqueCount) / Double(sampleCount)
+        let mean = luminanceSum / Double(sampleCount)
+        let variance = max(0, luminanceSquaredSum / Double(sampleCount) - mean * mean)
+        let stddev = sqrt(variance)
+
+        return opaqueRatio > 0.97 && stddev < 0.02
+    }
+
+    private func resolvedTransform(
+        for object: WallpaperEngineSceneObject,
+        fallbackCanvasSize: CGSize,
+        objectsByID: [Int: WallpaperEngineSceneObject],
+        visited: Set<Int> = []
+    ) -> SceneObjectTransform {
+        let originVector = parseVector(
+            object.origin,
+            fallback: [
+                fallbackCanvasSize.width / 2,
+                fallbackCanvasSize.height / 2,
+                0,
+            ])
+        let scaleVector = parseVector(object.scale, fallback: [1, 1, 1])
+        let angleVector = parseVector(object.angles, fallback: [0, 0, 0])
+
+        var origin = CGPoint(
+            x: originVector.value(at: 0, fallback: Double(fallbackCanvasSize.width / 2)),
+            y: originVector.value(at: 1, fallback: Double(fallbackCanvasSize.height / 2)))
+        var depth = originVector.value(at: 2, fallback: 0)
+        var scale = CGSize(
+            width: scaleVector.value(at: 0, fallback: 1),
+            height: scaleVector.value(at: 1, fallback: 1))
+        var rotation = sceneRotationRadians(angleVector.value(at: 2, fallback: 0))
+
+        if let parentID = object.parent,
+            !visited.contains(parentID),
+            let parent = objectsByID[parentID]
+        {
+            let parentTransform = resolvedTransform(
+                for: parent,
+                fallbackCanvasSize: fallbackCanvasSize,
+                objectsByID: objectsByID,
+                visited: visited.union([parentID]))
+            let rotatedOrigin = rotateScenePoint(origin, radians: parentTransform.rotation)
+            origin = CGPoint(
+                x: parentTransform.origin.x + rotatedOrigin.x,
+                y: parentTransform.origin.y + rotatedOrigin.y)
+            depth += parentTransform.depth
+            scale = CGSize(
+                width: scale.width * parentTransform.scale.width,
+                height: scale.height * parentTransform.scale.height)
+            rotation += parentTransform.rotation
+        }
+
+        return SceneObjectTransform(
+            origin: origin,
+            displayOrigin: CGPoint(x: origin.x, y: fallbackCanvasSize.height - origin.y),
+            scale: scale,
+            rotation: rotation,
+            depth: depth)
+    }
+
+    private func textRole(
+        for object: WallpaperEngineSceneObject,
+        textDefinition: SceneTextDefinition
+    ) -> SceneTextContent.Role {
+        if let scriptedRole = scriptedTextRole(from: textDefinition) {
+            return scriptedRole
+        }
+
+        let name = (object.name ?? "").lowercased()
+        if name.contains("clock") || name.contains("time") {
+            return .clock
+        }
+        if name.contains("day") {
+            return .day
+        }
+        if name.contains("date") {
+            return .date
+        }
+        return .plain
+    }
+
+    private func scriptedTextRole(from textDefinition: SceneTextDefinition) -> SceneTextContent
+        .Role?
+    {
+        guard let script = textDefinition.script?.lowercased(),
+            let scriptValue = textDefinition.scriptValue
+        else {
+            return nil
+        }
+
+        if script.contains("gethours") && script.contains("getminutes") {
+            return .scriptedClock(
+                SceneTextClockStyle(
+                    scriptValueID: scriptValue.id,
+                    use24hFormat: textDefinition.scriptPropertyBool(
+                        named: "use24hFormat", fallback: true),
+                    showSeconds: textDefinition.scriptPropertyBool(
+                        named: "showSeconds", fallback: false),
+                    delimiter: textDefinition.scriptPropertyString(
+                        named: "delimiter", fallback: ":")))
+        }
+
+        if script.contains("getmonth") && script.contains("getday") {
+            return .scriptedCalendar(
+                SceneTextCalendarStyle(
+                    scriptValueID: scriptValue.id,
+                    monthFormat: textDefinition.scriptPropertyInt(
+                        named: "monthFormat", fallback: 2),
+                    dayFormat: textDefinition.scriptPropertyInt(named: "dayFormat", fallback: 2),
+                    showDay: textDefinition.scriptPropertyBool(named: "showDay", fallback: false),
+                    useDelimiter: textDefinition.scriptPropertyBool(
+                        named: "useDelimiter", fallback: false),
+                    delimiter: textDefinition.scriptPropertyString(
+                        named: "addDelimiter", fallback: "/"),
+                    alignVertical: textDefinition.scriptPropertyBool(
+                        named: "alignVertical", fallback: false)))
+        }
+
+        return nil
+    }
+
+    private func registerFont(path: String?, store: SceneAssetStore) throws -> String? {
+        guard let path, !path.isEmpty else { return nil }
+        guard let fontData = try? store.data(for: path),
+            let provider = CGDataProvider(data: fontData as CFData),
+            let font = CGFont(provider)
+        else {
+            return nil
+        }
+
+        var error: Unmanaged<CFError>?
+        let url = try store.temporaryFileURL(
+            for: path,
+            fileExtension: (path as NSString).pathExtension,
+            data: fontData)
+        _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
+        return font.postScriptName as String?
+    }
+
+    private func makeLayerContent(texturePath: String, store: SceneAssetStore) async throws
+        -> SceneRenderLayer.Content?
+    {
+        let data = try store.data(for: texturePath)
+        let lower = texturePath.lowercased()
+
+        if lower.hasSuffix(".tex") {
+            if let videoData = Self.extractEmbeddedMP4(from: data) {
+                let url = try store.temporaryFileURL(
+                    for: texturePath, fileExtension: "mp4", data: videoData)
+                return .video(url)
+            }
+            if let image = try await Self.decodeTexOffMain(data) {
+                return .image(image)
+            }
+            return nil
+        }
+
+        if WallpaperProjectLoader.videoExtensions.contains(
+            (texturePath as NSString).pathExtension.lowercased())
+        {
+            let url = try store.temporaryFileURL(
+                for: texturePath,
+                fileExtension: (texturePath as NSString).pathExtension,
+                data: data)
+            return .video(url)
+        }
+
+        if let image = NSImage(data: data) {
+            return .image(image)
+        }
+
+        if let videoData = Self.extractEmbeddedMP4(from: data) {
+            let url = try store.temporaryFileURL(
+                for: texturePath,
+                fileExtension: "mp4",
+                data: videoData)
+            return .video(url)
+        }
+
+        if let image = try await Self.decodeTexOffMain(data) {
+            return .image(image)
+        }
+
+        // Utility-layer synthetic textures must always stay renderable even when the
+        // discovered project source file is an unsupported codec/container.
+        if lower == "__builtin_projectlayer__" || lower == "__builtin_projectlayer_mask__" {
+            return .image(transparentImage(size: CGSize(width: 2, height: 2)))
+        }
+
+        return nil
+    }
+
+    private static func decodeTexOffMain(_ data: Data) async throws -> NSImage? {
+        try await Task.detached(priority: .userInitiated) {
+            try TexDecoder.decode(data)
+        }.value
+    }
+
+    private func prepareAudio(
+        from objects: [WallpaperEngineSceneObject],
+        store: SceneAssetStore,
+        diagnostics: ScenePlayerDiagnostics
+    ) {
+        stopAudio()
+
+        audioStore = store
+        var preparedPaths: Set<String> = []
+        var candidates: [AudioCandidate] = []
+        for (index, object) in objects.enumerated() {
+            guard let sounds = object.sound else { continue }
+            for soundPath in sounds.prefix(1) {
+                guard let resolvedPath = store.resolveSoundPath(soundPath) else {
+                    diagnostics.warning(
+                        "Audio",
+                        "Could not resolve sound \(soundPath) for \(object.debugName(index: index))"
+                    )
+                    continue
+                }
+                let normalizedResolvedPath = resolvedPath.lowercased()
+                guard preparedPaths.insert(normalizedResolvedPath).inserted else {
+                    diagnostics.info("Audio", "Skipping duplicate \(resolvedPath)")
+                    continue
+                }
+                candidates.append(
+                    AudioCandidate(
+                        path: resolvedPath,
+                        loop: object.playbackmode == "loop",
+                        defaultVolume: max(0, object.volume ?? 1),
+                        objectDebugName: object.debugName(index: index)))
+            }
+        }
+
+        audioCandidates = candidates
+        audioTracks = candidates.map {
+            SceneAudioTrackDescriptor(
+                id: $0.id,
+                path: $0.path,
+                loop: $0.loop,
+                defaultVolume: $0.defaultVolume)
+        }
+
+        rebuildAudioPlayers(diagnostics: diagnostics)
+    }
+
+    private func rebuildAudioPlayers(diagnostics: ScenePlayerDiagnostics?) {
+        guard let store = audioStore else { return }
+        stopAudio()
+        guard audioSettings.playbackMode != .off else {
+            diagnostics?.info("Audio", "Playback mode is Off")
+            return
+        }
+
+        let enabledCandidates = audioCandidates.filter { candidate in
+            let track = audioSettings.trackSettings[candidate.id] ?? SceneAudioTrackSettings()
+            return track.enabled
+        }
+
+        let prioritized = enabledCandidates.sorted {
+            let left = $0.defaultVolume
+            let right = $1.defaultVolume
+            if abs(left - right) > 0.0001 {
+                return left > right
+            }
+            if $0.loop != $1.loop {
+                return $0.loop && !$1.loop
+            }
+            return $0.path < $1.path
+        }
+
+        let maxTracks: Int
+        switch audioSettings.playbackMode {
+        case .off:
+            maxTracks = 0
+        case .single:
+            maxTracks = 1
+        case .multi:
+            maxTracks = audioSettings.resolvedMaxTracks
+        }
+
+        for candidate in prioritized.prefix(maxTracks) {
+            let trackSettings = audioSettings.trackSettings[candidate.id] ?? SceneAudioTrackSettings()
+            let combinedVolume = max(0, min(1, candidate.defaultVolume * trackSettings.volume))
+            do {
+                let data = try store.data(for: candidate.path)
+                let url = try store.temporaryFileURL(
+                    for: candidate.path,
+                    fileExtension: (candidate.path as NSString).pathExtension,
+                    data: data)
+                let player = try AVAudioPlayer(contentsOf: url)
+                player.isMeteringEnabled = true
+                player.numberOfLoops = candidate.loop ? -1 : 0
+                player.volume = Float(combinedVolume)
+                player.prepareToPlay()
+                audioPlayers.append(player)
+                diagnostics?.info("Audio", "Prepared \(candidate.path)")
+            } catch {
+                diagnostics?.warning(
+                    "Audio",
+                    "Could not prepare \(candidate.path) for \(candidate.objectDebugName): \(error.localizedDescription)"
+                )
+            }
+        }
+
+        if muted {
+            audioPlayers.forEach { $0.pause() }
+        } else {
+            audioPlayers.forEach { $0.play() }
+        }
+        startAudioMeteringIfNeeded()
+
+        if prioritized.count > maxTracks && maxTracks > 0 {
+            diagnostics?.info(
+                "Audio",
+                "Prepared \(audioPlayers.count) track(s) (cap: \(maxTracks)); skipping additional scene sounds")
+        }
+    }
+
+    private static func extractEmbeddedMP4(from bytes: Data) -> Data? {
+        guard bytes.count >= 8 else { return nil }
+        let searchLimit = min(200, max(0, bytes.count - 4))
+        for offset in 0..<searchLimit where bytes[offset] == 0x66 {
+            if bytes[offset + 1] == 0x74 && bytes[offset + 2] == 0x79
+                && bytes[offset + 3] == 0x70
+            {
+                let start = max(0, offset - 4)
+                return bytes.subdata(in: start..<bytes.count)
+            }
+        }
+        return nil
+    }
+}
+
+private struct ScenePlayerStageError: LocalizedError {
+    let stage: String
+    let underlying: Error
+
+    var errorDescription: String? {
+        "Scene player failed during \(stage): \(underlying.localizedDescription)"
+    }
+}
+
+private final class SceneAssetStore {
+    private static let builtinTransparentPNGBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAABDWlDQ1BJQ0MgUHJvZmlsZQAAKJFjYGCSSCwoyGESYGDIzSspCnJ3UoiIjFJgf8XAyiDKwM0gxKCYmFxc4BgQ4MMABDAaFXy7xsAIoi/rgszClMcLuFJSi5OB9B8gTkkuKCphYGBMALKVy0sKQOwWIFskKRvMngFiFwEdCGSvAbHTIewDYDUQ9hWwmpAgZyD7BZDNlwRh/wCx08FsJg4QG2ov2A2OQHenKgB9T6LjCYGS1IoSEO2cX1BZlJmeUaIAsckzL1lPR8HIwMiMgQEU3hDVnwPB4cgodgYhhgAIscq9wJgIYmBg2YkQCwP6b40+A4MsM0JMTYmBQaiegWFjQXJpURnUGEbGswwMhPgAXi5LkaEeu2EAAABsZVhJZk1NACoAAAAIAAQBGgAFAAAAAQAAAD4BGwAFAAAAAQAAAEYBKAADAAAAAQACAACHaQAEAAAAAQAAAE4AAAAAAAAAkAAAAAEAAACQAAAAAQACoAIABAAAAAEAAAACoAMABAAAAAEAAAACAAAAAIcyVawAAAAJcEhZcwAAFiUAABYlAUlSJPAAAAALSURBVAgdY2BABwAAEgABgBTKzAAAAABJRU5ErkJggg=="
+    private static let builtinTransparentPNGData = Data(base64Encoded: builtinTransparentPNGBase64)
+    private static let builtinProjectLayerModel = """
+        {
+            \"autosize\": true,
+            \"material\": \"materials/util/projectlayer.json\"
+        }
+        """
+    private static let builtinFullscreenLayerModel = """
+        {
+            \"autosize\": true,
+            \"material\": \"materials/util/fullscreenlayer.json\"
+        }
+        """
+    private static let builtinSolidLayerModel = """
+        {
+            \"autosize\": true,
+            \"material\": \"materials/util/solidlayer.json\"
+        }
+        """
+    private static let builtinComposeLayerModel = """
+        {
+            \"autosize\": true,
+            \"material\": \"materials/util/composelayer.json\"
+        }
+        """
+    private static let builtinProjectLayerMaterial = """
+        {
+            \"passes\": [
+                {
+                    \"blending\": \"translucent\",
+                    \"combos\": {},
+                    \"cullmode\": \"nocull\",
+                    \"depthtest\": \"disabled\",
+                    \"depthwrite\": \"disabled\",
+                    \"shader\": \"genericimage4\",
+                    \"textures\": [\"__builtin_projectlayer__\", \"__builtin_projectlayer_mask__\"]
+                }
+            ]
+        }
+        """
+    private static let builtinGenericImageVertexShader = """
+        attribute vec3 a_Position;
+        attribute vec2 a_TexCoord;
+        varying vec2 v_TexCoord;
+        uniform mat4 g_ModelViewProjectionMatrix;
+
+        void main() {
+            v_TexCoord = a_TexCoord;
+            gl_Position = g_ModelViewProjectionMatrix * vec4(a_Position, 1.0);
+        }
+        """
+    private static let builtinGenericImageFragmentShader = """
+        varying vec2 v_TexCoord;
+        uniform sampler2D g_Texture0;
+
+        void main() {
+            gl_FragColor = texture2D(g_Texture0, v_TexCoord);
+        }
+        """
+    private static let builtinFullscreenLayerMaterial = """
+        {
+            \"passes\": [
+                {
+                    \"blending\": \"translucent\",
+                    \"combos\": {},
+                    \"cullmode\": \"nocull\",
+                    \"depthtest\": \"disabled\",
+                    \"depthwrite\": \"disabled\",
+                    \"shader\": \"genericimage4\",
+                    \"textures\": [\"__builtin_transparent__\"]
+                }
+            ]
+        }
+        """
+    private static let builtinSolidLayerMaterial = """
+        {
+            \"passes\": [
+                {
+                    \"blending\": \"normal\",
+                    \"combos\": {},
+                    \"cullmode\": \"nocull\",
+                    \"depthtest\": \"disabled\",
+                    \"depthwrite\": \"disabled\",
+                    \"shader\": \"genericimage4\",
+                    \"textures\": [\"__builtin_transparent__\"]
+                }
+            ]
+        }
+        """
+    private static let builtinComposeLayerMaterial = """
+        {
+            \"passes\": [
+                {
+                    \"blending\": \"translucent\",
+                    \"combos\": {},
+                    \"cullmode\": \"nocull\",
+                    \"depthtest\": \"disabled\",
+                    \"depthwrite\": \"disabled\",
+                    \"shader\": \"genericimage4\",
+                    \"textures\": [\"__builtin_transparent__\"]
+                }
+            ]
+        }
+        """
+
+    private let rootURL: URL
+    private let assetRootURLs: [URL]
+    private let packageData: Data?
+    private let packageReader: PackageReader?
+    private let entriesByPath: [String: PackageEntry]
+    private let lowercasedEntryPaths: [String: String]
+
+    init(project: WallpaperProject) throws {
+        rootURL = project.rootURL
+        assetRootURLs = Self.discoverAssetRootURLs(startingAt: rootURL)
+        if let packageURL = project.packageURL {
+            let data = try Data(contentsOf: packageURL)
+            let reader = PackageReader(data: data)
+            let entries = try reader.readEntries()
+            packageData = data
+            packageReader = reader
+            var entriesByPath: [String: PackageEntry] = [:]
+            var lowercasedEntryPaths: [String: String] = [:]
+            for entry in entries {
+                entriesByPath[entry.name] = entry
+                lowercasedEntryPaths[entry.name.lowercased()] = entry.name
+            }
+            self.entriesByPath = entriesByPath
+            self.lowercasedEntryPaths = lowercasedEntryPaths
+        } else {
+            packageData = nil
+            packageReader = nil
+            entriesByPath = [:]
+            lowercasedEntryPaths = [:]
+        }
+    }
+
+    func decode<T: Decodable>(_ type: T.Type, from path: String) throws -> T {
+        let data = try data(for: path)
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    func shaderMetadata(shaderName: String, materialPath: String) -> SceneShaderMetadata? {
+        shaderSourceBundle(shaderName: shaderName, materialPath: materialPath)?.metadata
+    }
+
+    func shaderSourceBundle(shaderName: String, materialPath: String) -> SceneShaderSourceBundle? {
+        let shaderPaths = resolveShaderSourcePaths(
+            shaderName: shaderName,
+            materialPath: materialPath)
+        let files: [SceneShaderSourceFile] = shaderPaths.compactMap { shaderPath in
+            guard let data = storedData(forNormalizedPath: shaderPath),
+                let source = String(data: data, encoding: .utf8)
+            else {
+                return nil
+            }
+            return SceneShaderSourceFile(
+                stage: shaderStage(for: shaderPath),
+                path: shaderPath,
+                source: source)
+        }
+        guard !files.isEmpty else {
+            return nil
+        }
+        let metadata = SceneShaderMetadata.merged(
+            files.map { SceneShaderMetadata.parse(source: $0.source) })
+        return SceneShaderSourceBundle(
+            shaderName: shaderName,
+            materialPath: materialPath,
+            files: files,
+            metadata: metadata)
+    }
+
+    func shaderIncludeSource(named includeName: String, relativeTo shaderPath: String) -> String? {
+        let normalizedInclude = normalize(includeName)
+        let shaderDirectory = normalize((shaderPath as NSString).deletingLastPathComponent)
+        let includeBase = (normalizedInclude as NSString).deletingPathExtension
+        let includeExtension = (normalizedInclude as NSString).pathExtension.lowercased()
+
+        var candidates: [String] = [normalizedInclude]
+        if includeExtension.isEmpty {
+            candidates.append(contentsOf: [
+                "\(normalizedInclude).h",
+                "\(normalizedInclude).glsl",
+                "\(normalizedInclude).inc",
+                "\(normalizedInclude).frag",
+                "\(normalizedInclude).vert",
+            ])
+        }
+
+        if !shaderDirectory.isEmpty {
+            candidates.append(contentsOf: [
+                "\(shaderDirectory)/\(normalizedInclude)",
+                "\(shaderDirectory)/\(includeBase).h",
+                "\(shaderDirectory)/\(includeBase).glsl",
+                "\(shaderDirectory)/\(includeBase).inc",
+                "\(shaderDirectory)/\(includeBase).frag",
+                "\(shaderDirectory)/\(includeBase).vert",
+            ])
+            if shaderDirectory.hasPrefix("shaders/") {
+                let relativeDirectory = String(shaderDirectory.dropFirst("shaders/".count))
+                candidates.append(contentsOf: [
+                    "shaders/\(relativeDirectory)/\(normalizedInclude)",
+                    "shaders/\(relativeDirectory)/\(includeBase).h",
+                    "shaders/\(relativeDirectory)/\(includeBase).glsl",
+                    "shaders/\(relativeDirectory)/\(includeBase).inc",
+                    "shaders/\(relativeDirectory)/\(includeBase).frag",
+                    "shaders/\(relativeDirectory)/\(includeBase).vert",
+                ])
+            }
+        }
+
+        for candidate in candidates {
+            let cleanPath = normalize(candidate)
+            guard let actualPath = storedExistingPath(forNormalizedPath: cleanPath),
+                let data = storedData(forNormalizedPath: actualPath),
+                let source = String(data: data, encoding: .utf8)
+            else {
+                continue
+            }
+            return source
+        }
+
+        return SceneBuiltinShaderHeaders.source(named: includeName)
+    }
+
+    private func shaderStage(for path: String) -> SceneShaderStage {
+        switch (path as NSString).pathExtension.lowercased() {
+        case "vert":
+            return .vertex
+        default:
+            return .fragment
+        }
+    }
+
+    func data(for path: String) throws -> Data {
+        let cleanPath = normalize(path)
+        if let storedData = storedData(forNormalizedPath: cleanPath) {
+            return storedData
+        }
+        if let builtinData = builtinAssetData(forNormalizedPath: cleanPath) {
+            return builtinData
+        }
+        throw WallpaperProjectError.missingPlayableFile(URL(fileURLWithPath: cleanPath))
+    }
+
+    func resolveTexturePath(textureName: String, materialPath: String) -> String? {
+        let texture = normalize(textureName)
+        if Self.isBuiltinTexturePath(texture) {
+            return texture
+        }
+        let materialDirectory = normalize((materialPath as NSString).deletingLastPathComponent)
+        let rasterExtensions = [
+            "tex", "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "heic",
+        ]
+        let explicitExtension = (texture as NSString).pathExtension.lowercased()
+        let hasSupportedRasterExtension = rasterExtensions.contains(explicitExtension)
+        var candidates: [String] = []
+
+        if !hasSupportedRasterExtension {
+            if !materialDirectory.isEmpty {
+                for fileExtension in rasterExtensions {
+                    candidates.append("\(materialDirectory)/\(texture).\(fileExtension)")
+                }
+            }
+            for fileExtension in rasterExtensions {
+                candidates.append("materials/\(texture).\(fileExtension)")
+            }
+            for fileExtension in rasterExtensions {
+                candidates.append("\(texture).\(fileExtension)")
+            }
+        } else {
+            candidates.append(texture)
+            if !texture.hasPrefix("materials/") {
+                candidates.append("materials/\(texture)")
+            }
+        }
+
+        return firstExistingPath(in: candidates)
+    }
+
+    func resolveSoundPath(_ soundPath: String) -> String? {
+        let sound = normalize(soundPath)
+        var candidates = [sound]
+        if (sound as NSString).pathExtension.isEmpty {
+            candidates.append("\(sound).mp3")
+            candidates.append("sounds/\(sound).mp3")
+            candidates.append("\(sound).ogg")
+            candidates.append("sounds/\(sound).ogg")
+        } else if !sound.hasPrefix("sounds/") {
+            candidates.append("sounds/\(sound)")
+        }
+        return firstExistingPath(in: candidates)
+    }
+
+    func selectTexture(
+        in material: MaterialFile,
+        materialPath: String,
+        mode: SceneTextureSelectionMode
+    ) -> (path: String, pass: MaterialPass)? {
+        var candidates: [(path: String, pass: MaterialPass, score: Int)] = []
+
+        for pass in material.passes ?? [] {
+            for textureName in pass.textures {
+                if let texturePath = resolveTexturePath(
+                    textureName: textureName,
+                    materialPath: materialPath)
+                {
+                    let score = scoreTextureCandidate(texturePath: texturePath, pass: pass)
+                    if mode == .firstResolved {
+                        return (texturePath, pass)
+                    }
+                    candidates.append((texturePath, pass, score))
+                }
+            }
+        }
+
+        guard !candidates.isEmpty else { return nil }
+        switch mode {
+        case .automatic:
+            let preferred = candidates.max { $0.score < $1.score } ?? candidates[0]
+            return (preferred.path, preferred.pass)
+        case .preferBaseColor:
+            let preferred =
+                candidates.max {
+                    ($0.score + baseColorBonus(for: $0.path))
+                        < ($1.score + baseColorBonus(for: $1.path))
+                } ?? candidates[0]
+            return (preferred.path, preferred.pass)
+        case .firstResolved:
+            return (candidates[0].path, candidates[0].pass)
+        }
+    }
+
+    func resolveMaterialPath(for modelPath: String) throws -> String? {
+        if modelPath.lowercased().hasSuffix(".mdl") {
+            let data = try data(for: modelPath)
+            return binaryModelMaterialPath(from: data)
+        }
+        let model = try decode(ModelFile.self, from: modelPath)
+        return model.material
+    }
+
+    func temporaryFileURL(for path: String, fileExtension: String, data: Data) throws -> URL {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WallpaperExtractorPlayer", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        let safeName = normalize(path)
+            .replacingOccurrences(of: "/", with: "__")
+            .replacingOccurrences(of: ":", with: "_")
+        let baseName = (safeName as NSString).deletingPathExtension
+        let ext = fileExtension.isEmpty ? "bin" : fileExtension
+        let url = tempRoot.appendingPathComponent(baseName).appendingPathExtension(ext)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try data.write(to: url, options: .atomic)
+        }
+        return url
+    }
+
+    private func firstExistingPath(in candidates: [String]) -> String? {
+        for candidate in candidates {
+            let cleanPath = normalize(candidate)
+            if let actualPath = storedExistingPath(forNormalizedPath: cleanPath) {
+                return actualPath
+            }
+            if Self.isBuiltinTexturePath(cleanPath),
+                builtinAssetData(forNormalizedPath: cleanPath) != nil
+            {
+                return cleanPath
+            }
+        }
+        return nil
+    }
+
+    func resolveShaderSourcePaths(shaderName: String, materialPath: String) -> [String] {
+        let shader = normalize(shaderName)
+        let shaderBase = (shader as NSString).deletingPathExtension
+        let explicitExtension = (shader as NSString).pathExtension.lowercased()
+        let shaderExtensions: [String]
+        if explicitExtension == "frag" || explicitExtension == "vert" {
+            shaderExtensions = [explicitExtension, explicitExtension == "frag" ? "vert" : "frag"]
+        } else {
+            shaderExtensions = ["frag", "vert"]
+        }
+        let materialDirectory = normalize((materialPath as NSString).deletingLastPathComponent)
+
+        var candidates: [String] = []
+        for ext in shaderExtensions {
+            candidates.append("\(shaderBase).\(ext)")
+
+            if !shaderBase.hasPrefix("shaders/") {
+                candidates.append("shaders/\(shaderBase).\(ext)")
+            }
+
+            if materialDirectory.hasPrefix("materials/") {
+                let relativeDirectory = String(materialDirectory.dropFirst("materials/".count))
+                candidates.append("shaders\(relativeDirectory)/\(shaderBase).\(ext)")
+            }
+        }
+
+        var uniquePaths: [String] = []
+        var seen = Set<String>()
+        for candidate in candidates {
+            if let actualPath = storedExistingPath(forNormalizedPath: candidate),
+                seen.insert(actualPath).inserted
+            {
+                uniquePaths.append(actualPath)
+            }
+        }
+
+        return uniquePaths
+    }
+
+    private func storedData(forNormalizedPath cleanPath: String) -> Data? {
+        if let packageReader,
+            let actualPath = storedExistingPathInPackage(forNormalizedPath: cleanPath),
+            let entry = entriesByPath[actualPath]
+        {
+            return try? packageReader.extractEntry(entry)
+        }
+
+        if let fileURL = fileURL(forNormalizedPath: cleanPath) {
+            return try? Data(contentsOf: fileURL)
+        }
+
+        if let builtinData = builtinAssetData(forNormalizedPath: cleanPath) {
+            return builtinData
+        }
+
+        return nil
+    }
+
+    private func storedExistingPath(forNormalizedPath cleanPath: String) -> String? {
+        if let actualPath = storedExistingPathInPackage(forNormalizedPath: cleanPath) {
+            return actualPath
+        }
+
+        if fileURL(forNormalizedPath: cleanPath) != nil {
+            return cleanPath
+        }
+
+        if builtinAssetData(forNormalizedPath: cleanPath) != nil {
+            return cleanPath
+        }
+
+        return nil
+    }
+
+    private func fileURL(forNormalizedPath cleanPath: String) -> URL? {
+        let fileManager = FileManager.default
+
+        let url = rootURL.appendingPathComponentsSafe(cleanPath)
+        if FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+
+        for assetRootURL in assetRootURLs {
+            let assetsURL = assetRootURL.appendingPathComponentsSafe(cleanPath)
+            if fileManager.fileExists(atPath: assetsURL.path) {
+                return assetsURL
+            }
+        }
+
+        return nil
+    }
+
+    private func storedExistingPathInPackage(forNormalizedPath cleanPath: String) -> String? {
+        if entriesByPath[cleanPath] != nil {
+            return cleanPath
+        }
+        return lowercasedEntryPaths[cleanPath.lowercased()]
+    }
+
+    private func builtinAssetData(forNormalizedPath cleanPath: String) -> Data? {
+        // Prefer real extracted assets whenever they exist.
+        if fileURL(forNormalizedPath: cleanPath) != nil {
+            return nil
+        }
+
+        if let alias = Self.utilityLayerAlias(from: cleanPath) {
+            switch alias {
+            case "projectlayer":
+                if cleanPath.lowercased().contains("model") {
+                    return Data(Self.builtinProjectLayerModel.utf8)
+                }
+                return Data(Self.builtinProjectLayerMaterial.utf8)
+            case "fullscreenlayer":
+                if cleanPath.lowercased().contains("model") {
+                    return Data(Self.builtinFullscreenLayerModel.utf8)
+                }
+                return Data(Self.builtinFullscreenLayerMaterial.utf8)
+            case "solidlayer":
+                if cleanPath.lowercased().contains("model") {
+                    return Data(Self.builtinSolidLayerModel.utf8)
+                }
+                return Data(Self.builtinSolidLayerMaterial.utf8)
+            case "composelayer":
+                if cleanPath.lowercased().contains("model") {
+                    return Data(Self.builtinComposeLayerModel.utf8)
+                }
+                return Data(Self.builtinComposeLayerMaterial.utf8)
+            default:
+                break
+            }
+        }
+
+        switch cleanPath.lowercased() {
+        case "models/util/projectlayer.json":
+            return Data(Self.builtinProjectLayerModel.utf8)
+        case "models/util/fullscreenlayer.json":
+            return Data(Self.builtinFullscreenLayerModel.utf8)
+        case "models/util/solidlayer.json":
+            return Data(Self.builtinSolidLayerModel.utf8)
+        case "models/util/composelayer.json":
+            return Data(Self.builtinComposeLayerModel.utf8)
+        case "materials/util/projectlayer.json":
+            return Data(Self.builtinProjectLayerMaterial.utf8)
+        case "materials/util/fullscreenlayer.json":
+            return Data(Self.builtinFullscreenLayerMaterial.utf8)
+        case "materials/util/solidlayer.json":
+            return Data(Self.builtinSolidLayerMaterial.utf8)
+        case "materials/util/composelayer.json":
+            return Data(Self.builtinComposeLayerMaterial.utf8)
+        case "shaders/generic4.frag", "shaders/genericimage2.frag", "shaders/genericimage4.frag",
+            "shaders/genericparticle.frag":
+            return Data(Self.builtinGenericImageFragmentShader.utf8)
+        case "shaders/generic4.vert", "shaders/genericimage2.vert", "shaders/genericimage4.vert",
+            "shaders/genericparticle.vert":
+            return Data(Self.builtinGenericImageVertexShader.utf8)
+        case "__builtin_transparent__":
+            return Self.builtinTransparentPNGData
+        case "__builtin_projectlayer__":
+            if let actualPath = builtinProjectLayerSourcePath() {
+                return storedData(forNormalizedPath: actualPath)
+            }
+            return Self.builtinTransparentPNGData
+        case "__builtin_projectlayer_mask__":
+            if let actualPath = builtinProjectLayerMaskPath() {
+                return storedData(forNormalizedPath: actualPath)
+            }
+            return Self.builtinTransparentPNGData
+        default:
+            return nil
+        }
+    }
+
+    private static func discoverAssetRootURLs(startingAt rootURL: URL) -> [URL] {
+        let fileManager = FileManager.default
+        var discovered: [URL] = []
+        var seenPaths = Set<String>()
+        var currentURL = rootURL.standardizedFileURL
+
+        func appendIfValidAssetRoot(_ candidate: URL) {
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+                isDirectory.boolValue
+            else {
+                return
+            }
+
+            let shaderHeaderURL =
+                candidate
+                .appendingPathComponent("shaders", isDirectory: true)
+                .appendingPathComponent("common.h")
+            guard fileManager.fileExists(atPath: shaderHeaderURL.path) else {
+                return
+            }
+
+            let canonicalPath = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+            guard seenPaths.insert(canonicalPath).inserted else {
+                return
+            }
+            discovered.append(candidate)
+        }
+
+        func appendNestedAssetRoots(under parent: URL) {
+            guard
+                let children = try? fileManager.contentsOfDirectory(
+                    at: parent,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles])
+            else {
+                return
+            }
+
+            for child in children {
+                appendIfValidAssetRoot(child.appendingPathComponent("assets", isDirectory: true))
+
+                // Handle layouts like "<repo>/<folder>/wallpaper_engine/assets".
+                if let grandchildren = try? fileManager.contentsOfDirectory(
+                    at: child,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles])
+                {
+                    for grandchild in grandchildren {
+                        appendIfValidAssetRoot(
+                            grandchild.appendingPathComponent("assets", isDirectory: true))
+                    }
+                }
+            }
+        }
+
+        while true {
+            appendIfValidAssetRoot(currentURL.appendingPathComponent("assets", isDirectory: true))
+
+            appendNestedAssetRoots(under: currentURL)
+
+            let parentURL = currentURL.deletingLastPathComponent().standardizedFileURL
+            if parentURL.path == currentURL.path {
+                break
+            }
+            currentURL = parentURL
+        }
+
+        return discovered
+    }
+
+    private func scoreTextureCandidate(texturePath: String, pass: MaterialPass) -> Int {
+        let path = texturePath.lowercased()
+        let shader = (pass.shader ?? "").lowercased()
+        var score = 0
+
+        if shader.contains("genericimage") || shader.contains("image") {
+            score += 12
+        }
+        if pass.blending?.lowercased() == "translucent" {
+            score += 4
+        }
+        if !path.contains("mask") && !path.contains("normal") && !path.contains("noise")
+            && !path.contains("lut") && !path.contains("rough")
+        {
+            score += 20
+        }
+        if path.contains("diffuse") || path.contains("albedo") || path.contains("base")
+            || path.contains("color")
+        {
+            score += 10
+        }
+        if path.contains("mask") {
+            score -= 50
+        }
+        if path.contains("normal") {
+            score -= 30
+        }
+        if path.contains("noise") || path.contains("lut") {
+            score -= 20
+        }
+        if shader.contains("downsample") || shader.contains("gaussian")
+            || shader.contains("combine")
+            || shader.contains("cast") || shader.contains("blur")
+        {
+            score -= 24
+        }
+
+        return score
+    }
+
+    private func baseColorBonus(for texturePath: String) -> Int {
+        let path = texturePath.lowercased()
+        if path.contains("diffuse") || path.contains("albedo") || path.contains("base")
+            || path.contains("color")
+        {
+            return 20
+        }
+        return path.contains("mask") || path.contains("normal") ? -20 : 8
+    }
+
+    private func binaryModelMaterialPath(from data: Data) -> String? {
+        let bytes = Array(data)
+        let marker = Array("materials/".utf8)
+        guard
+            let start = bytes.indices.first(where: { index in
+                index + marker.count <= bytes.count
+                    && Array(bytes[index..<index + marker.count]) == marker
+            })
+        else {
+            return nil
+        }
+        let end = bytes[start...].firstIndex(of: 0) ?? bytes.endIndex
+        return String(bytes: bytes[start..<end], encoding: .utf8)
+    }
+
+    private func builtinProjectLayerSourcePath() -> String? {
+        let exactCandidates = [
+            "materials/back.png",
+            "materials/back.jpg",
+            "materials/back.jpeg",
+            "materials/back.webp",
+            "materials/back.gif",
+            "materials/back.tex",
+            "back.png",
+            "back.jpg",
+            "back.jpeg",
+            "back.webp",
+            "back.gif",
+            "back.tex",
+            "preview.gif",
+            "preview.png",
+            "preview.jpg",
+            "preview.jpeg",
+        ]
+        if let exactPath = exactCandidates.first(where: {
+            storedExistingPath(forNormalizedPath: $0) != nil
+                && isDecodableProjectLayerSource($0)
+        }) {
+            return exactPath
+        }
+        return firstStoredPath(
+            where: { lower in
+                lower.hasPrefix("materials/")
+                    && (lower.contains("/back.") || lower.contains("background"))
+                    && (lower.hasSuffix(".tex") || lower.hasSuffix(".png")
+                        || lower.hasSuffix(".jpg")
+                        || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp"))
+            }, requireDecodableImageOrVideo: true)
+    }
+
+    private func builtinProjectLayerMaskPath() -> String? {
+        firstStoredPath(
+            where: { lower in
+                lower.hasPrefix("materials/masks/")
+                    && lower.contains("blur")
+                    && (lower.hasSuffix(".tex") || lower.hasSuffix(".png")
+                        || lower.hasSuffix(".jpg")
+                        || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp"))
+            }, requireDecodableImageOrVideo: true)
+    }
+
+    private func firstStoredPath(
+        where predicate: (String) -> Bool,
+        requireDecodableImageOrVideo: Bool = false
+    ) -> String? {
+        if packageData != nil {
+            let packageMatches = entriesByPath.keys.sorted()
+            for match in packageMatches {
+                let lower = match.lowercased()
+                guard predicate(lower) else { continue }
+                if requireDecodableImageOrVideo && !isDecodableProjectLayerSource(match) {
+                    continue
+                }
+                return match
+            }
+            return nil
+        }
+
+        if let items = try? FileManager.default.contentsOfDirectory(
+            at: rootURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles])
+        {
+            let enumerator = FileManager.default.enumerator(
+                at: rootURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles])
+            _ = items
+            while let nextURL = enumerator?.nextObject() as? URL {
+                let relative = nextURL.path.replacingOccurrences(of: rootURL.path + "/", with: "")
+                let clean = normalize(relative)
+                if predicate(clean.lowercased()) {
+                    if requireDecodableImageOrVideo && !isDecodableProjectLayerSource(clean) {
+                        continue
+                    }
+                    return clean
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private func isDecodableProjectLayerSource(_ path: String) -> Bool {
+        guard let data = storedData(forNormalizedPath: normalize(path)) else { return false }
+        let lower = path.lowercased()
+        let ext = (lower as NSString).pathExtension
+
+        if WallpaperProjectLoader.videoExtensions.contains(ext) {
+            return true
+        }
+        if lower.hasSuffix(".tex") {
+            return (try? TexDecoder.decode(data)) != nil
+                || Self.extractEmbeddedMP4(from: data) != nil
+        }
+        if NSImage(data: data) != nil {
+            return true
+        }
+        if Self.extractEmbeddedMP4(from: data) != nil {
+            return true
+        }
+        return (try? TexDecoder.decode(data)) != nil
+    }
+
+    private static func extractEmbeddedMP4(from bytes: Data) -> Data? {
+        guard bytes.count >= 8 else { return nil }
+        let searchLimit = min(200, max(0, bytes.count - 4))
+        for offset in 0..<searchLimit where bytes[offset] == 0x66 {
+            if bytes[offset + 1] == 0x74 && bytes[offset + 2] == 0x79
+                && bytes[offset + 3] == 0x70
+            {
+                let start = max(0, offset - 4)
+                return bytes.subdata(in: start..<bytes.count)
+            }
+        }
+        return nil
+    }
+
+    private static func isBuiltinTexturePath(_ path: String) -> Bool {
+        switch path.lowercased() {
+        case "__builtin_transparent__", "__builtin_projectlayer__", "__builtin_projectlayer_mask__":
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func utilityLayerAlias(from path: String) -> String? {
+        let lower = path.lowercased()
+        let basename = (lower as NSString).lastPathComponent
+
+        if basename.contains("solidlayer") || basename.contains("solid_instance") {
+            return "solidlayer"
+        }
+        if basename.contains("composelayer") || basename.contains("composite") {
+            return "composelayer"
+        }
+        if basename.contains("fullscreenlayer") || basename.contains("full_screen") {
+            return "fullscreenlayer"
+        }
+        if basename.contains("projectlayer") || basename.contains("imagelayercomposite") {
+            return "projectlayer"
+        }
+        return nil
+    }
+
+    private func normalize(_ path: String) -> String {
+        path.replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/")
+            .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+            .map(String.init)
+            .joined(separator: "/")
+    }
+}
+
+private struct WallpaperEngineScene: Decodable {
+    let camera: SceneCameraTransforms?
+    let general: SceneGeneral?
+    let objects: [WallpaperEngineSceneObject]
+}
+
+struct SceneCameraTransforms: Decodable {
+    let eye: String?
+    let center: String?
+    let up: String?
+    let zoom: Double?
+
+    var eyeVector: [Double] {
+        parseVector(eye, fallback: [0, 0, 0])
+    }
+
+    var centerVector: [Double] {
+        parseVector(center, fallback: [0, 0, 0])
+    }
+
+    var upVector: [Double] {
+        parseVector(up, fallback: [0, 1, 0])
+    }
+
+    var zoomScale: Double {
+        zoom ?? 1
+    }
+
+    var screenOffset: CGSize {
+        CGSize(
+            width: eyeVector.value(at: 0, fallback: 0) - centerVector.value(at: 0, fallback: 0),
+            height: eyeVector.value(at: 1, fallback: 0) - centerVector.value(at: 1, fallback: 0))
+    }
+
+    var rollRadians: Double {
+        let x = upVector.value(at: 0, fallback: 0)
+        let y = upVector.value(at: 1, fallback: 1)
+        return atan2(x, y)
+    }
+}
+
+struct SceneGeneral: Decodable {
+    let clearenabled: Bool?
+    let clearcolor: String?
+    let orthogonalprojection: SceneProjection?
+    let fov: SceneJSONValue?
+    let perspectiveoverridefov: SceneJSONValue?
+    let camerafade: Bool?
+    let camerapreview: Bool?
+    let bloom: Bool?
+    let bloomstrength: SceneJSONValue?
+    let bloomthreshold: SceneJSONValue?
+    let bloomhdrfeather: SceneJSONValue?
+    let bloomhdriterations: SceneJSONValue?
+    let bloomhdrscatter: SceneJSONValue?
+    let bloomhdrstrength: SceneJSONValue?
+    let bloomhdrthreshold: SceneJSONValue?
+    let cameraparallax: Bool?
+    let cameraparallaxamount: SceneJSONValue?
+    let cameraparallaxdelay: SceneJSONValue?
+    let cameraparallaxmouseinfluence: SceneJSONValue?
+    let camerashake: Bool?
+    let camerashakeamplitude: SceneJSONValue?
+    let camerashakeroughness: SceneJSONValue?
+    let camerashakespeed: SceneJSONValue?
+    let zoom: SceneJSONValue?
+    let ambientcolor: String?
+    let skylightcolor: String?
+
+    enum CodingKeys: String, CodingKey {
+        case clearenabled
+        case clearcolor
+        case orthogonalprojection
+        case fov
+        case perspectiveoverridefov
+        case camerafade
+        case camerapreview
+        case bloom
+        case bloomstrength
+        case bloomthreshold
+        case bloomhdrfeather
+        case bloomhdriterations
+        case bloomhdrscatter
+        case bloomhdrstrength
+        case bloomhdrthreshold
+        case cameraparallax
+        case cameraparallaxamount
+        case cameraparallaxdelay
+        case cameraparallaxmouseinfluence
+        case camerashake
+        case camerashakeamplitude
+        case camerashakeroughness
+        case camerashakespeed
+        case zoom
+        case ambientcolor
+        case skylightcolor
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        clearenabled = try container.decodeFlexibleBool(forKey: .clearenabled)
+        clearcolor = try container.decodeFlexibleString(forKey: .clearcolor)
+        orthogonalprojection = try container.decodeIfPresent(
+            SceneProjection.self, forKey: .orthogonalprojection)
+        fov = try container.decodeIfPresent(SceneJSONValue.self, forKey: .fov)
+        perspectiveoverridefov = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .perspectiveoverridefov)
+        camerafade = try container.decodeFlexibleBool(forKey: .camerafade)
+        camerapreview = try container.decodeFlexibleBool(forKey: .camerapreview)
+        bloom = try container.decodeFlexibleBool(forKey: .bloom)
+        bloomstrength = try container.decodeIfPresent(SceneJSONValue.self, forKey: .bloomstrength)
+        bloomthreshold = try container.decodeIfPresent(SceneJSONValue.self, forKey: .bloomthreshold)
+        bloomhdrfeather = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .bloomhdrfeather)
+        bloomhdriterations = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .bloomhdriterations)
+        bloomhdrscatter = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .bloomhdrscatter)
+        bloomhdrstrength = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .bloomhdrstrength)
+        bloomhdrthreshold = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .bloomhdrthreshold)
+        cameraparallax = try container.decodeFlexibleBool(forKey: .cameraparallax)
+        cameraparallaxamount = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .cameraparallaxamount)
+        cameraparallaxdelay = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .cameraparallaxdelay)
+        cameraparallaxmouseinfluence = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .cameraparallaxmouseinfluence)
+        camerashake = try container.decodeFlexibleBool(forKey: .camerashake)
+        camerashakeamplitude = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .camerashakeamplitude)
+        camerashakeroughness = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .camerashakeroughness)
+        camerashakespeed = try container.decodeIfPresent(
+            SceneJSONValue.self, forKey: .camerashakespeed)
+        zoom = try container.decodeIfPresent(SceneJSONValue.self, forKey: .zoom)
+        ambientcolor = try container.decodeFlexibleString(forKey: .ambientcolor)
+        skylightcolor = try container.decodeFlexibleString(forKey: .skylightcolor)
+    }
+
+    var clearColor: Color {
+        guard clearenabled != false else { return Color.clear }
+        let values = parseVector(clearcolor, fallback: [0, 0, 0])
+        return Color(
+            red: values.value(at: 0, fallback: 0),
+            green: values.value(at: 1, fallback: 0),
+            blue: values.value(at: 2, fallback: 0))
+    }
+
+    var ambientColor: Color? {
+        guard let ambientcolor else { return nil }
+        let values = parseVector(ambientcolor, fallback: [1, 1, 1])
+        return Color(
+            red: values.value(at: 0, fallback: 1),
+            green: values.value(at: 1, fallback: 1),
+            blue: values.value(at: 2, fallback: 1))
+    }
+
+    var skylightColor: Color? {
+        guard let skylightcolor else { return nil }
+        let values = parseVector(skylightcolor, fallback: [1, 1, 1])
+        return Color(
+            red: values.value(at: 0, fallback: 1),
+            green: values.value(at: 1, fallback: 1),
+            blue: values.value(at: 2, fallback: 1))
+    }
+
+    func perspectiveFocalLength(for canvasSize: CGSize) -> Double {
+        let fieldOfView = perspectiveoverridefov?.doubleValue ?? fov?.doubleValue ?? 50
+        let radians = max(1, min(179, fieldOfView)) * .pi / 180
+        return Double(max(canvasSize.width, canvasSize.height)) / max(0.1, 2 * tan(radians / 2))
+    }
+}
+
+struct SceneProjection: Decodable {
+    let width: Double?
+    let height: Double?
+
+    var size: CGSize {
+        CGSize(width: width ?? 1920, height: height ?? 1080)
+    }
+}
+
+private struct WallpaperEngineSceneObject: Decodable {
+    let id: Int?
+    let name: String?
+    let image: String?
+    let model: String?
+    let visible: Bool?
+    let originValue: SceneJSONValue?
+    let origin: String?
+    let sizeValue: SceneJSONValue?
+    let size: String?
+    let scaleValue: SceneJSONValue?
+    let scale: String?
+    let anglesValue: SceneJSONValue?
+    let angles: String?
+    let alphaValue: SceneJSONValue?
+    let alpha: Double?
+    let particle: String?
+    let effects: [SceneEffect]?
+    let text: SceneTextDefinition?
+    let font: String?
+    let pointsize: Double?
+    let horizontalalign: String?
+    let verticalalign: String?
+    let limitwidth: Bool?
+    let limitrows: Bool?
+    let maxrows: Int?
+    let color: String?
+    let colorBlendMode: Int?
+    let brightness: Double?
+    let parent: Int?
+    let copybackground: Bool?
+    let parallaxDepth: String?
+    let animationlayers: [SceneObjectAnimationLayer]?
+    let instanceoverride: SceneInstanceOverride?
+    let playbackmode: String?
+    let volume: Double?
+    let sound: [String]?
+    let perspective: Bool?
+
+    var textColor: Color {
+        let values = parseVector(color, fallback: [1, 1, 1])
+        let divisor: Double = values.prefix(3).contains { $0 > 1 } ? 255 : 1
+        let multiplier = brightness ?? 1
+        return Color(
+            red: max(0, min(1, values.value(at: 0, fallback: 1) / divisor * multiplier)),
+            green: max(0, min(1, values.value(at: 1, fallback: 1) / divisor * multiplier)),
+            blue: max(0, min(1, values.value(at: 2, fallback: 1) / divisor * multiplier)))
+    }
+
+    var imageTintColor: Color? {
+        guard let color else { return nil }
+        let values = parseVector(color, fallback: [1, 1, 1])
+        let divisor: Double = values.prefix(3).contains { $0 > 1 } ? 255 : 1
+        let multiplier = brightness ?? 1
+        let red = max(0, min(1, values.value(at: 0, fallback: 1) / divisor * multiplier))
+        let green = max(0, min(1, values.value(at: 1, fallback: 1) / divisor * multiplier))
+        let blue = max(0, min(1, values.value(at: 2, fallback: 1) / divisor * multiplier))
+        guard abs(red - 1) > 0.001 || abs(green - 1) > 0.001 || abs(blue - 1) > 0.001 else {
+            return nil
+        }
+        return Color(red: red, green: green, blue: blue)
+    }
+
+    var imageBrightness: Double {
+        guard let brightness else { return 0 }
+        return brightness - 1
+    }
+
+    func resolvedBlendMode(fallback: BlendMode) -> BlendMode {
+        switch colorBlendMode {
+        case 6:
+            return .screen
+        case 11:
+            return .screen
+        case 21:
+            return .plusLighter
+        case 28:
+            return .multiply
+        case 31:
+            return .plusLighter
+        default:
+            return fallback
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case image
+        case model
+        case visible
+        case origin
+        case size
+        case scale
+        case angles
+        case alpha
+        case particle
+        case effects
+        case text
+        case font
+        case pointsize
+        case horizontalalign
+        case verticalalign
+        case limitwidth
+        case limitrows
+        case maxrows
+        case color
+        case colorBlendMode
+        case brightness
+        case parent
+        case copybackground
+        case parallaxDepth
+        case animationlayers
+        case instanceoverride
+        case playbackmode
+        case volume
+        case sound
+        case perspective
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(Int.self, forKey: .id)
+        name = try container.decodeFlexibleString(forKey: .name)
+        image = try container.decodeFlexibleString(forKey: .image)
+        model = try container.decodeFlexibleString(forKey: .model)
+        visible = try container.decodeFlexibleBool(forKey: .visible)
+        originValue = try container.decodeIfPresent(SceneJSONValue.self, forKey: .origin)
+        origin = originValue?.flexibleString
+        sizeValue = try container.decodeIfPresent(SceneJSONValue.self, forKey: .size)
+        size = sizeValue?.flexibleString
+        scaleValue = try container.decodeIfPresent(SceneJSONValue.self, forKey: .scale)
+        scale = scaleValue?.flexibleString
+        anglesValue = try container.decodeIfPresent(SceneJSONValue.self, forKey: .angles)
+        angles = anglesValue?.flexibleString
+        alphaValue = try container.decodeIfPresent(SceneJSONValue.self, forKey: .alpha)
+        alpha = alphaValue?.doubleValue
+        particle = try container.decodeFlexibleString(forKey: .particle)
+        effects = try container.decodeIfPresent([SceneEffect].self, forKey: .effects)
+        text = try container.decodeIfPresent(SceneTextDefinition.self, forKey: .text)
+        font = try container.decodeFlexibleString(forKey: .font)
+        pointsize = try container.decodeFlexibleDouble(forKey: .pointsize)
+        horizontalalign = try container.decodeFlexibleString(forKey: .horizontalalign)
+        verticalalign = try container.decodeFlexibleString(forKey: .verticalalign)
+        limitwidth = try container.decodeFlexibleBool(forKey: .limitwidth)
+        limitrows = try container.decodeFlexibleBool(forKey: .limitrows)
+        maxrows = try container.decodeFlexibleDouble(forKey: .maxrows).map { Int($0) }
+        color = try container.decodeFlexibleString(forKey: .color)
+        colorBlendMode = try container.decodeFlexibleDouble(forKey: .colorBlendMode).map { Int($0) }
+        brightness = try container.decodeFlexibleDouble(forKey: .brightness)
+        parent = try container.decodeFlexibleDouble(forKey: .parent).map { Int($0) }
+        copybackground = try container.decodeFlexibleBool(forKey: .copybackground)
+        parallaxDepth = try container.decodeFlexibleString(forKey: .parallaxDepth)
+        animationlayers = try container.decodeIfPresent(
+            [SceneObjectAnimationLayer].self, forKey: .animationlayers)
+        instanceoverride = try container.decodeIfPresent(
+            SceneInstanceOverride.self, forKey: .instanceoverride)
+        playbackmode = try container.decodeFlexibleString(forKey: .playbackmode)
+        volume = try container.decodeFlexibleDouble(forKey: .volume)
+
+        if let values = try? container.decodeIfPresent([String?].self, forKey: .sound) {
+            sound = values.compactMap { $0 }
+        } else if let value = try container.decodeFlexibleString(forKey: .sound) {
+            sound = [value]
+        } else {
+            sound = nil
+        }
+        perspective = try container.decodeFlexibleBool(forKey: .perspective)
+    }
+}
+
+struct SceneObjectAnimationLayer: Decodable {
+    let additive: Bool?
+    let animation: Int?
+    let blend: Double?
+    let blendin: Bool?
+    let blendout: Bool?
+    let blendtime: Double?
+    let id: Int?
+    let name: String?
+    let rate: Double?
+    let visible: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case additive
+        case animation
+        case blend
+        case blendin
+        case blendout
+        case blendtime
+        case id
+        case name
+        case rate
+        case visible
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        additive = try container.decodeFlexibleBool(forKey: .additive)
+        animation = try container.decodeFlexibleDouble(forKey: .animation).map { Int($0) }
+        blend = try container.decodeFlexibleDouble(forKey: .blend)
+        blendin = try container.decodeFlexibleBool(forKey: .blendin)
+        blendout = try container.decodeFlexibleBool(forKey: .blendout)
+        blendtime = try container.decodeFlexibleDouble(forKey: .blendtime)
+        id = try container.decodeFlexibleDouble(forKey: .id).map { Int($0) }
+        name = try container.decodeFlexibleString(forKey: .name)
+        rate = try container.decodeFlexibleDouble(forKey: .rate)
+        visible = try container.decodeFlexibleBool(forKey: .visible)
+    }
+}
+
+private struct SceneTextDefinition: Decodable {
+    let source: SceneJSONValue
+    let value: String?
+
+    var script: String? {
+        source.objectValue?["script"]?.flexibleString
+    }
+
+    var scriptValue: SceneScriptValue? {
+        SceneScriptValue(value: source)
+    }
+
+    func scriptPropertyValue(named name: String) -> SceneJSONValue? {
+        let raw = source.objectValue?["scriptproperties"]?.objectValue?[name]
+        return raw?.resolvedScriptPropertyValue
+    }
+
+    func scriptPropertyBool(named name: String, fallback: Bool) -> Bool {
+        scriptPropertyValue(named: name)?.boolValue ?? fallback
+    }
+
+    func scriptPropertyInt(named name: String, fallback: Int) -> Int {
+        Int((scriptPropertyValue(named: name)?.doubleValue ?? Double(fallback)).rounded())
+    }
+
+    func scriptPropertyString(named name: String, fallback: String) -> String {
+        scriptPropertyValue(named: name)?.flexibleString ?? fallback
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case value
+    }
+
+    init(from decoder: Decoder) throws {
+        source = try SceneJSONValue(from: decoder)
+        if let container = try? decoder.container(keyedBy: CodingKeys.self) {
+            value = try container.decodeFlexibleString(forKey: .value)
+        } else {
+            value = source.flexibleString
+        }
+    }
+}
+
+extension SceneJSONValue {
+    fileprivate var resolvedScriptPropertyValue: SceneJSONValue {
+        if let value = objectValue?["value"] {
+            return value
+        }
+        return self
+    }
+}
+
+private struct SceneInstanceOverride: Decodable {
+    let alpha: Double?
+    let colorn: String?
+    let count: Double?
+    let lifetime: Double?
+    let rate: Double?
+    let size: Double?
+    let speed: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case alpha
+        case colorn
+        case count
+        case lifetime
+        case rate
+        case size
+        case speed
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        alpha = try container.decodeFlexibleDouble(forKey: .alpha)
+        colorn = try container.decodeFlexibleString(forKey: .colorn)
+        count = try container.decodeFlexibleDouble(forKey: .count)
+        lifetime = try container.decodeFlexibleDouble(forKey: .lifetime)
+        rate = try container.decodeFlexibleDouble(forKey: .rate)
+        size = try container.decodeFlexibleDouble(forKey: .size)
+        speed = try container.decodeFlexibleDouble(forKey: .speed)
+    }
+
+    var particleColor: ParticleColor? {
+        let vector = parseVector(colorn, fallback: [])
+        guard vector.count >= 3 else { return nil }
+        let divisor: Double = vector.prefix(3).contains { $0 > 1 } ? 255 : 1
+        return ParticleColor(
+            red: vector.value(at: 0, fallback: 1) / divisor,
+            green: vector.value(at: 1, fallback: 1) / divisor,
+            blue: vector.value(at: 2, fallback: 1) / divisor,
+            alpha: alpha ?? 1)
+    }
+}
+
+private struct SceneEffect: Decodable {
+    let file: String?
+    let visible: Bool?
+    let passes: [SceneEffectPass]?
+    let values: [String: SceneJSONValue]
+
+    enum CodingKeys: String, CodingKey {
+        case file
+        case visible
+        case passes
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        file = try container.decodeFlexibleString(forKey: .file)
+        visible = try container.decodeFlexibleBool(forKey: .visible)
+        passes = try container.decodeIfPresent([SceneEffectPass].self, forKey: .passes)
+
+        let dynamic = try decoder.container(keyedBy: DynamicCodingKey.self)
+        var values: [String: SceneJSONValue] = [:]
+        for key in dynamic.allKeys where !["file", "visible", "passes"].contains(key.stringValue) {
+            values[key.stringValue.lowercased()] = try dynamic.decode(
+                SceneJSONValue.self, forKey: key)
+        }
+        self.values = values
+    }
+}
+
+private struct SceneEffectPass: Decodable {
+    let combos: [String: SceneJSONValue]?
+    let constantshadervalues: [String: SceneJSONValue]?
+    let textures: [String?]
+
+    enum CodingKeys: String, CodingKey {
+        case combos
+        case constantshadervalues
+        case textures
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        combos = try container.decodeLowercasedJSONDictionary(forKey: .combos)
+        constantshadervalues = try container.decodeLowercasedJSONDictionary(
+            forKey: .constantshadervalues)
+        textures = try container.decodeOptionalStringArray(forKey: .textures)
+    }
+}
+
+private func sceneScriptControls(from scene: WallpaperEngineScene) -> [SceneScriptControlGroup] {
+    var groupsByID: [String: SceneScriptControlGroup] = [:]
+
+    func add(_ value: SceneJSONValue?, title: String, target: String) {
+        guard let value,
+            let scriptValue = SceneScriptValue(value: value)
+        else {
+            return
+        }
+        groupsByID[scriptValue.id] = scriptValue.controlGroup(title: title, target: target)
+    }
+
+    if let general = scene.general {
+        add(general.bloomstrength, title: "Bloom strength", target: "Scene")
+        add(general.bloomthreshold, title: "Bloom threshold", target: "Scene")
+        add(general.cameraparallaxamount, title: "Camera parallax", target: "Scene")
+        add(general.cameraparallaxmouseinfluence, title: "Mouse influence", target: "Scene")
+        add(general.camerashakeamplitude, title: "Camera shake amplitude", target: "Scene")
+        add(general.camerashakeroughness, title: "Camera shake roughness", target: "Scene")
+        add(general.camerashakespeed, title: "Camera shake speed", target: "Scene")
+        add(general.zoom, title: "Zoom", target: "Scene")
+    }
+
+    for (objectIndex, object) in scene.objects.enumerated() {
+        let target = object.debugName(index: objectIndex)
+        add(object.originValue, title: "Origin", target: target)
+        add(object.sizeValue, title: "Size", target: target)
+        add(object.scaleValue, title: "Scale", target: target)
+        add(object.anglesValue, title: "Angles", target: target)
+        add(object.alphaValue, title: "Opacity", target: target)
+        add(object.text?.source, title: "Text", target: target)
+
+        for (effectIndex, effect) in (object.effects ?? []).enumerated() {
+            let effectTarget = "\(target) effect \(effectIndex + 1)"
+            for (key, value) in effect.values {
+                add(value, title: key.readableScenePropertyName, target: effectTarget)
+            }
+            for (passIndex, pass) in (effect.passes ?? []).enumerated() {
+                let passTarget = "\(effectTarget) pass \(passIndex + 1)"
+                for (key, value) in pass.combos ?? [:] {
+                    add(value, title: key.readableScenePropertyName, target: passTarget)
+                }
+                for (key, value) in pass.constantshadervalues ?? [:] {
+                    add(value, title: key.readableScenePropertyName, target: passTarget)
+                }
+            }
+        }
+    }
+
+    return groupsByID.values.sorted {
+        $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending
+    }
+}
+
+extension WallpaperEngineSceneObject {
+    fileprivate func debugName(index: Int) -> String {
+        if let name, !name.isEmpty {
+            return "#\(id ?? index) \(name)"
+        }
+        return "#\(id ?? index)"
+    }
+}
+
+extension String {
+    fileprivate var readableScenePropertyName: String {
+        replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .split(separator: " ")
+            .map { word in
+                word.prefix(1).uppercased() + String(word.dropFirst())
+            }
+            .joined(separator: " ")
+    }
+}
+
+struct SceneEffectInstance {
+    let kind: SceneEffectKind
+    let source: String
+    let visible: Bool
+    let values: [String: SceneJSONValue]
+    let masks: [NSImage]
+    let maskPaths: [String]
+    let combinedMaskImage: NSImage?
+    let texturesByIndex: [Int: SceneEffectTextureContent]
+    let textureResolutionsByIndex: [Int: SceneTextureResolutionMetadata]
+    let shaderMetadata: SceneShaderMetadata?
+    let shaderPasses: [SceneShaderRuntimePass]
+
+    var isRasterizedOnImageLayer: Bool {
+        if hasAuthoritativeShaderPasses {
+            return true
+        }
+        switch kind {
+        case .shake, .pulse, .water, .foliage, .blur, .tint, .vhs, .filmGrain, .shine,
+            .godRays, .lightShafts, .iris, .refraction, .blend, .chromatic, .contrast, .xray:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var cacheKey: String {
+        let textureKeys = texturesByIndex.keys.sorted().compactMap { index in
+            guard let content = texturesByIndex[index] else { return nil }
+            return "\(index):\(content.cacheComponent)"
+        }.joined(separator: ",")
+        let shaderKey = shaderMetadata?.fingerprint ?? ""
+        let shaderPassKey = shaderPasses.map { $0.cacheKey }.joined(separator: "|")
+        return "\(source.lowercased())#\(textureKeys)#\(shaderKey)#\(shaderPassKey)"
+    }
+
+    var hasAuthoritativeShaderPasses: Bool {
+        !shaderPasses.isEmpty
+    }
+
+    func textureImage(at index: Int) -> NSImage? {
+        guard case .image(let image) = texturesByIndex[index] else { return nil }
+        return image
+    }
+
+    func textureContent(at index: Int) -> SceneEffectTextureContent? {
+        texturesByIndex[index]
+    }
+
+    func textureResolution(at index: Int) -> SceneTextureResolutionMetadata? {
+        textureResolutionsByIndex[index]
+    }
+
+    func textureVideoURL(at index: Int) -> URL? {
+        guard case .video(let url) = texturesByIndex[index] else { return nil }
+        return url
+    }
+
+    var primaryMaskImage: NSImage? {
+        combinedMaskImage ?? masks.first
+    }
+
+    func double(
+        _ keys: [String],
+        fallback: Double,
+        at time: TimeInterval? = nil,
+        settings: SceneRenderDebugSettings? = nil
+    ) -> Double {
+        guard let value = lookup(keys) else { return fallback }
+        if let time {
+            return value.sampledDouble(at: time, settings: settings) ?? value.doubleValue
+                ?? fallback
+        }
+        return value.doubleValue ?? fallback
+    }
+
+    func vector(
+        _ keys: [String],
+        fallback: [Double],
+        at time: TimeInterval? = nil,
+        settings: SceneRenderDebugSettings? = nil
+    ) -> [Double] {
+        guard let value = lookup(keys) else { return fallback }
+        if let time {
+            return value.sampledVector(at: time, settings: settings) ?? value.vectorValue
+                ?? fallback
+        }
+        return value.vectorValue ?? fallback
+    }
+
+    func hasValue(_ keys: [String]) -> Bool {
+        lookup(keys) != nil
+    }
+
+    func bool(_ keys: [String], fallback: Bool) -> Bool {
+        lookup(keys)?.boolValue ?? fallback
+    }
+
+    func color(
+        _ keys: [String],
+        at time: TimeInterval? = nil,
+        settings: SceneRenderDebugSettings? = nil
+    ) -> Color? {
+        let vector: [Double]?
+        if let time, let value = lookup(keys) {
+            vector = value.sampledVector(at: time, settings: settings) ?? value.vectorValue
+        } else {
+            vector = lookup(keys)?.vectorValue
+        }
+        guard let vector, vector.count >= 3 else { return nil }
+        let divisor: Double = vector.prefix(3).contains { $0 > 1 } ? 255 : 1
+        return Color(
+            red: max(0, min(1, vector.value(at: 0, fallback: 1) / divisor)),
+            green: max(0, min(1, vector.value(at: 1, fallback: 1) / divisor)),
+            blue: max(0, min(1, vector.value(at: 2, fallback: 1) / divisor)))
+    }
+
+    func particleColor(
+        _ keys: [String],
+        fallback: ParticleColor,
+        at time: TimeInterval? = nil,
+        settings: SceneRenderDebugSettings? = nil
+    ) -> ParticleColor {
+        let vector: [Double]?
+        if let time, let value = lookup(keys) {
+            vector = value.sampledVector(at: time, settings: settings) ?? value.vectorValue
+        } else {
+            vector = lookup(keys)?.vectorValue
+        }
+        guard let vector, vector.count >= 3 else { return fallback }
+        let divisor: Double = vector.prefix(3).contains { $0 > 1 } ? 255 : 1
+        return ParticleColor(
+            red: max(0, min(1, vector.value(at: 0, fallback: fallback.red) / divisor)),
+            green: max(0, min(1, vector.value(at: 1, fallback: fallback.green) / divisor)),
+            blue: max(0, min(1, vector.value(at: 2, fallback: fallback.blue) / divisor)),
+            alpha: max(0, min(1, vector.value(at: 3, fallback: fallback.alpha))))
+    }
+
+    private func lookup(_ keys: [String]) -> SceneJSONValue? {
+        for key in keys {
+            let normalized = key.lowercased()
+            if let value = values[normalized] {
+                return value
+            }
+            if let match = values.first(where: { $0.key.contains(normalized) })?.value {
+                return match
+            }
+        }
+        return shaderMetadata?.value(for: keys)
+    }
+}
+
+enum SceneEffectKind {
+    case shake
+    case pulse
+    case scroll
+    case water
+    case waterFlow
+    case foliage
+    case blur
+    case tint
+    case vhs
+    case filmGrain
+    case shine
+    case godRays
+    case lightShafts
+    case iris
+    case refraction
+    case blend
+    case nitro
+    case spin
+    case chromatic
+    case contrast
+    case xray
+    case generic
+
+    init(file: String?) {
+        let lower = (file ?? "").lowercased()
+        if lower.contains("shake") {
+            self = .shake
+        } else if lower.contains("pulse") || lower.contains("breath") {
+            self = .pulse
+        } else if lower.contains("opacity") || lower.contains("shadow") {
+            self = .blend
+        } else if lower.contains("scroll") {
+            self = .scroll
+        } else if lower.contains("waterflow") {
+            self = .waterFlow
+        } else if lower.contains("water") || lower.contains("ripple") || lower.contains("waves") {
+            self = .water
+        } else if lower.contains("foliage") || lower.contains("sway") {
+            self = .foliage
+        } else if lower.contains("localcontrast") || lower.contains("contrast_based") {
+            self = .contrast
+        } else if lower.contains("blur") {
+            self = .blur
+        } else if lower.contains("tint") {
+            self = .tint
+        } else if lower.contains("tone_mapping") || lower.contains("hue_shift")
+            || lower.contains("psyhue") || lower.contains("color_grading")
+            || lower.contains("colorkey")
+        {
+            self = .chromatic
+        } else if lower.contains("vhs") {
+            self = .vhs
+        } else if lower.contains("crt_scan_line") {
+            self = .vhs
+        } else if lower.contains("grain") {
+            self = .filmGrain
+        } else if lower.contains("shine") {
+            self = .shine
+        } else if lower.contains("godray") || lower.contains("godrays") {
+            self = .godRays
+        } else if lower.contains("lightshaft") || lower.contains("light_shafts") {
+            self = .lightShafts
+        } else if lower.contains("iris") {
+            self = .iris
+        } else if lower.contains("refract") || lower.contains("refraction")
+            || lower.contains("lens_distorsion") || lower.contains("lens_distortion")
+            || lower.contains("topographic") || lower.contains("depthparallax")
+        {
+            self = .refraction
+        } else if lower.contains("blend") {
+            self = .blend
+        } else if lower.contains("nitro") {
+            self = .nitro
+        } else if lower.contains("spin") || lower.contains("rotate") {
+            self = .spin
+        } else if lower.contains("chromatic") {
+            self = .chromatic
+        } else if lower.contains("contrast") || lower.contains("localcontrast") {
+            self = .contrast
+        } else if lower.contains("xray") {
+            self = .xray
+        } else {
+            self = .generic
+        }
+    }
+}
+
+private struct ModelFile: Decodable {
+    let material: String?
+    let cropoffset: String?
+    let width: Double?
+    let height: Double?
+    let puppet: String?
+
+    var cropOffset: CGSize {
+        let values = parseVector(cropoffset, fallback: [0, 0])
+        return CGSize(
+            width: values.value(at: 0, fallback: 0),
+            height: values.value(at: 1, fallback: 0))
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case material
+        case cropoffset
+        case width
+        case height
+        case puppet
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        material = try container.decodeFlexibleString(forKey: .material)
+        cropoffset = try container.decodeFlexibleString(forKey: .cropoffset)
+        width = try container.decodeFlexibleDouble(forKey: .width)
+        height = try container.decodeFlexibleDouble(forKey: .height)
+        puppet = try container.decodeFlexibleString(forKey: .puppet)
+    }
+}
+
+private struct MaterialFile: Decodable {
+    let passes: [MaterialPass]?
+}
+
+private struct EffectFile: Decodable {
+    let passes: [EffectFilePass]?
+}
+
+private struct EffectFilePass: Decodable {
+    let material: String?
+}
+
+private struct MaterialPass: Decodable {
+    let shader: String?
+    let blending: String?
+    let textures: [String]
+    let constantshadervalues: [String: SceneJSONValue]?
+    let combos: [String: SceneJSONValue]?
+
+    var blendMode: BlendMode {
+        switch blending?.lowercased() {
+        case "additive", "add", "plus":
+            return .plusLighter
+        case "multiply":
+            return .multiply
+        case "screen":
+            return .screen
+        default:
+            return .normal
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case shader
+        case blending
+        case textures
+        case constantshadervalues
+        case combos
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        shader = try container.decodeFlexibleString(forKey: .shader)
+        blending = try container.decodeFlexibleString(forKey: .blending)
+        textures = try container.decodeStringArray(forKey: .textures)
+        constantshadervalues = try container.decodeLowercasedJSONDictionary(
+            forKey: .constantshadervalues)
+        combos = try container.decodeLowercasedJSONDictionary(forKey: .combos)
+    }
+
+    func double(_ keys: [String], fallback: Double) -> Double {
+        lookup(keys)?.doubleValue ?? fallback
+    }
+
+    private func lookup(_ keys: [String]) -> SceneJSONValue? {
+        let dictionaries = [constantshadervalues, combos]
+        for dictionary in dictionaries {
+            guard let dictionary else { continue }
+            for key in keys {
+                let normalized = key.lowercased()
+                if let value = dictionary[normalized] {
+                    return value
+                }
+                if let match = dictionary.first(where: { $0.key.contains(normalized) })?.value {
+                    return match
+                }
+            }
+        }
+        return nil
+    }
+}
+
+private struct ParticleFile: Decodable {
+    let material: String?
+    let maxcount: Int?
+    let starttime: Double?
+    let emitters: [ParticleComponent]
+    let initializers: [ParticleComponent]
+    let operators: [ParticleComponent]
+    let renderers: [ParticleComponent]
+    let children: [ParticleComponent]
+
+    enum CodingKeys: String, CodingKey {
+        case material
+        case maxcount
+        case starttime
+        case emitter
+        case initializer
+        case operatorValue = "operator"
+        case renderer
+        case children
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        material = try container.decodeFlexibleString(forKey: .material)
+        maxcount = try container.decodeFlexibleDouble(forKey: .maxcount).map { Int($0) }
+        starttime = try container.decodeFlexibleDouble(forKey: .starttime)
+        emitters = try container.decodeComponentArray(forKey: .emitter)
+        initializers = try container.decodeComponentArray(forKey: .initializer)
+        operators = try container.decodeComponentArray(forKey: .operatorValue)
+        renderers = try container.decodeComponentArray(forKey: .renderer)
+        children = try container.decodeComponentArray(forKey: .children)
+    }
+}
+
+private struct ParticleComponent: Decodable {
+    let values: [String: SceneJSONValue]
+
+    var name: String {
+        values["name"]?.flexibleString?.lowercased()
+            ?? values["type"]?.flexibleString?.lowercased()
+            ?? values["file"]?.flexibleString?.lowercased()
+            ?? ""
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: DynamicCodingKey.self)
+        var values: [String: SceneJSONValue] = [:]
+        for key in container.allKeys {
+            values[key.stringValue.lowercased()] = try container.decode(
+                SceneJSONValue.self, forKey: key)
+        }
+        self.values = values
+    }
+
+    func double(_ keys: [String], fallback: Double) -> Double {
+        lookup(keys)?.doubleValue ?? fallback
+    }
+
+    func vector(_ keys: [String], fallback: [Double]) -> [Double] {
+        lookup(keys)?.vectorValue ?? fallback
+    }
+
+    func optionalDouble(_ keys: [String]) -> Double? {
+        lookup(keys)?.doubleValue
+    }
+
+    func optionalVector(_ keys: [String]) -> [Double]? {
+        lookup(keys)?.vectorValue
+    }
+
+    func string(_ keys: [String]) -> String? {
+        lookup(keys)?.flexibleString
+    }
+
+    func particleColor(_ keys: [String], fallback: ParticleColor) -> ParticleColor {
+        guard let vector = lookup(keys)?.vectorValue, vector.count >= 3 else { return fallback }
+        let divisor: Double = vector.prefix(3).contains { $0 > 1 } ? 255 : 1
+        return ParticleColor(
+            red: vector.value(at: 0, fallback: fallback.red) / divisor,
+            green: vector.value(at: 1, fallback: fallback.green) / divisor,
+            blue: vector.value(at: 2, fallback: fallback.blue) / divisor,
+            alpha: vector.value(at: 3, fallback: fallback.alpha))
+    }
+
+    private func lookup(_ keys: [String]) -> SceneJSONValue? {
+        for key in keys {
+            let normalized = key.lowercased()
+            if let value = values[normalized] {
+                return value
+            }
+            if let match = values.first(where: { $0.key.contains(normalized) })?.value {
+                return match
+            }
+        }
+        return nil
+    }
+}
+
+private struct ParticleDefaults {
+    var maxCount: Int
+    let maxCountLimit: Int
+    var lifeRange: ClosedRange<Double>
+    var sizeRange: ClosedRange<Double>
+    var velocityMin: CGVector
+    var velocityMax: CGVector
+    var gravity: CGVector
+    var emitterSize: CGSize
+    var colorMin: ParticleColor
+    var colorMax: ParticleColor
+    var fadeIn: Double
+    var fadeOut: Double
+    var opacity: Double
+
+    init(style: SceneParticleStyle, canvasSize: CGSize) {
+        switch style {
+        case .dust:
+            maxCount = 70
+            maxCountLimit = 160
+            lifeRange = 8...18
+            sizeRange = 2...7
+            velocityMin = CGVector(dx: -8, dy: -12)
+            velocityMax = CGVector(dx: 8, dy: 4)
+            gravity = .zero
+            emitterSize = CGSize(width: canvasSize.width * 0.9, height: canvasSize.height * 0.8)
+            colorMin = .warm
+            colorMax = .white
+            fadeIn = 1.2
+            fadeOut = 2.2
+            opacity = 0.35
+        case .lightShaft:
+            maxCount = 14
+            maxCountLimit = 34
+            lifeRange = 10...24
+            sizeRange = 120...330
+            velocityMin = CGVector(dx: -3, dy: -2)
+            velocityMax = CGVector(dx: 3, dy: 3)
+            gravity = .zero
+            emitterSize = CGSize(width: canvasSize.width, height: canvasSize.height * 0.8)
+            colorMin = ParticleColor(red: 1, green: 0.95, blue: 0.72, alpha: 1)
+            colorMax = .white
+            fadeIn = 2
+            fadeOut = 4
+            opacity = 0.12
+        case .rain:
+            maxCount = 220
+            maxCountLimit = 260
+            lifeRange = 1.2...2.6
+            sizeRange = 1...2.2
+            velocityMin = CGVector(dx: -110, dy: 520)
+            velocityMax = CGVector(dx: -28, dy: 920)
+            gravity = CGVector(dx: 0, dy: 40)
+            emitterSize = CGSize(width: canvasSize.width * 1.4, height: canvasSize.height * 1.2)
+            colorMin = ParticleColor(red: 0.65, green: 0.78, blue: 1, alpha: 1)
+            colorMax = .white
+            fadeIn = 0.05
+            fadeOut = 0.15
+            opacity = 0.55
+        case .splash:
+            maxCount = 64
+            maxCountLimit = 96
+            lifeRange = 0.6...1.0
+            sizeRange = 30...100
+            velocityMin = .zero
+            velocityMax = .zero
+            gravity = .zero
+            emitterSize = CGSize(width: canvasSize.width * 0.65, height: canvasSize.height * 0.08)
+            colorMin = ParticleColor(red: 0.72, green: 0.78, blue: 1, alpha: 1)
+            colorMax = .white
+            fadeIn = 0
+            fadeOut = 0.12
+            opacity = 0.32
+        case .droplet:
+            maxCount = 18
+            maxCountLimit = 48
+            lifeRange = 0.3...0.6
+            sizeRange = 3...9
+            velocityMin = CGVector(dx: -30, dy: -100)
+            velocityMax = CGVector(dx: 30, dy: -40)
+            gravity = CGVector(dx: 0, dy: 120)
+            emitterSize = CGSize(width: canvasSize.width * 0.35, height: canvasSize.height * 0.05)
+            colorMin = ParticleColor(red: 0.72, green: 0.78, blue: 1, alpha: 1)
+            colorMax = .white
+            fadeIn = 0
+            fadeOut = 0.35
+            opacity = 0.36
+        case .snow:
+            maxCount = 110
+            maxCountLimit = 130
+            lifeRange = 8...18
+            sizeRange = 2...7
+            velocityMin = CGVector(dx: -26, dy: 24)
+            velocityMax = CGVector(dx: 26, dy: 88)
+            gravity = CGVector(dx: 0, dy: 2)
+            emitterSize = CGSize(width: canvasSize.width * 1.2, height: canvasSize.height * 1.1)
+            colorMin = ParticleColor(red: 0.85, green: 0.92, blue: 1, alpha: 1)
+            colorMax = .white
+            fadeIn = 1
+            fadeOut = 2
+            opacity = 0.62
+        case .ember:
+            maxCount = 95
+            maxCountLimit = 170
+            lifeRange = 4...10
+            sizeRange = 2...8
+            velocityMin = CGVector(dx: -18, dy: -80)
+            velocityMax = CGVector(dx: 28, dy: -18)
+            gravity = CGVector(dx: 0, dy: -12)
+            emitterSize = CGSize(width: canvasSize.width * 0.75, height: canvasSize.height * 0.35)
+            colorMin = ParticleColor(red: 1, green: 0.36, blue: 0.12, alpha: 1)
+            colorMax = .warm
+            fadeIn = 0.3
+            fadeOut = 1.8
+            opacity = 0.58
+        case .star:
+            maxCount = 100
+            maxCountLimit = 180
+            lifeRange = 6...15
+            sizeRange = 1.5...4
+            velocityMin = CGVector(dx: -3, dy: -2)
+            velocityMax = CGVector(dx: 3, dy: 2)
+            gravity = .zero
+            emitterSize = CGSize(width: canvasSize.width, height: canvasSize.height)
+            colorMin = .cool
+            colorMax = .white
+            fadeIn = 1.5
+            fadeOut = 2.4
+            opacity = 0.72
+        case .smoke, .fog:
+            maxCount = 54
+            maxCountLimit = 110
+            lifeRange = 9...24
+            sizeRange = 36...140
+            velocityMin = CGVector(dx: -14, dy: -18)
+            velocityMax = CGVector(dx: 22, dy: 8)
+            gravity = .zero
+            emitterSize = CGSize(width: canvasSize.width, height: canvasSize.height * 0.8)
+            colorMin = ParticleColor(red: 0.55, green: 0.58, blue: 0.62, alpha: 1)
+            colorMax = .white
+            fadeIn = 3
+            fadeOut = 5
+            opacity = style == .fog ? 0.12 : 0.2
+        case .generic:
+            maxCount = 70
+            maxCountLimit = 140
+            lifeRange = 4...12
+            sizeRange = 3...18
+            velocityMin = CGVector(dx: -12, dy: -12)
+            velocityMax = CGVector(dx: 12, dy: 12)
+            gravity = .zero
+            emitterSize = CGSize(width: canvasSize.width * 0.6, height: canvasSize.height * 0.6)
+            colorMin = .white
+            colorMax = .white
+            fadeIn = 0.7
+            fadeOut = 1.5
+            opacity = 0.45
+        }
+    }
+}
+
+enum SceneJSONValue: Decodable {
+    case string(String)
+    case double(Double)
+    case bool(Bool)
+    case array([SceneJSONValue])
+    case object([String: SceneJSONValue])
+    case null
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .double(value)
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? container.decode([SceneJSONValue].self) {
+            self = .array(value)
+        } else if let value = try? container.decode([String: SceneJSONValue].self) {
+            self = .object(value)
+        } else {
+            self = .null
+        }
+    }
+
+    var flexibleString: String? {
+        switch self {
+        case .string(let value):
+            return value
+        case .double(let value):
+            return value.cleanString
+        case .bool(let value):
+            return value ? "true" : "false"
+        case .array(let values):
+            let parts = values.compactMap(\.flexibleString)
+            return parts.isEmpty ? nil : parts.joined(separator: " ")
+        case .object(let values):
+            return values["value"]?.flexibleString
+        case .null:
+            return nil
+        }
+    }
+
+    var doubleValue: Double? {
+        switch self {
+        case .double(let value):
+            return value
+        case .string(let value):
+            return Double(value)
+        case .bool(let value):
+            return value ? 1 : 0
+        case .array(let values):
+            return values.compactMap(\.doubleValue).first
+        case .object(let values):
+            return values["value"]?.doubleValue
+        case .null:
+            return nil
+        }
+    }
+
+    var boolValue: Bool? {
+        switch self {
+        case .bool(let value):
+            return value
+        case .double(let value):
+            return value != 0
+        case .string(let value):
+            switch value.lowercased() {
+            case "true", "yes", "1":
+                return true
+            case "false", "no", "0":
+                return false
+            default:
+                return nil
+            }
+        case .object(let values):
+            return values["value"]?.boolValue
+        default:
+            return nil
+        }
+    }
+
+    var vectorValue: [Double]? {
+        switch self {
+        case .array(let values):
+            let parsed = values.compactMap(\.doubleValue)
+            return parsed.isEmpty ? nil : parsed
+        case .string(let value):
+            let parsed = parseVector(value, fallback: [])
+            return parsed.isEmpty ? nil : parsed
+        case .double(let value):
+            return [value]
+        case .object(let values):
+            return values["value"]?.vectorValue
+        default:
+            return nil
+        }
+    }
+
+    var objectValue: [String: SceneJSONValue]? {
+        if case .object(let values) = self {
+            return values
+        }
+        return nil
+    }
+
+    var arrayValue: [SceneJSONValue]? {
+        if case .array(let values) = self {
+            return values
+        }
+        return nil
+    }
+
+    func sampledDouble(
+        at time: TimeInterval,
+        settings: SceneRenderDebugSettings? = nil
+    ) -> Double? {
+        if let scripted = settings?.scriptRuntime?.scriptedDouble(from: self, at: time) {
+            return scripted
+        }
+        return sampledVector(at: time, settings: settings)?.first ?? doubleValue
+    }
+
+    func sampledVector(
+        at time: TimeInterval,
+        settings: SceneRenderDebugSettings? = nil,
+        fallback: [Double] = []
+    ) -> [Double]? {
+        if let scripted = settings?.scriptRuntime?.scriptedVector(from: self, at: time) {
+            return scripted
+        }
+        switch self {
+        case .object(let values):
+            let base = values["value"]?.vectorValue ?? fallback
+            guard let animation = values["animation"] else {
+                let staticValue = values["value"]?.vectorValue ?? fallback
+                return staticValue.isEmpty ? nil : staticValue
+            }
+            return sampleAnimationVector(animation, base: base, time: time)
+        default:
+            return vectorValue ?? (fallback.isEmpty ? nil : fallback)
+        }
+    }
+}
+
+private struct SceneAnimationKeyframe {
+    let frame: Double
+    let value: Double
+    let incomingSlope: Double?
+    let outgoingSlope: Double?
+
+    init?(_ value: SceneJSONValue) {
+        guard let object = value.objectValue,
+            let frame = object["frame"]?.doubleValue,
+            let sample = object["value"]?.doubleValue
+        else {
+            return nil
+        }
+        self.frame = frame
+        self.value = sample
+        incomingSlope = SceneAnimationKeyframe.tangentSlope(object["back"])
+        outgoingSlope = SceneAnimationKeyframe.tangentSlope(object["front"])
+    }
+
+    private static func tangentSlope(_ value: SceneJSONValue?) -> Double? {
+        guard let object = value?.objectValue else { return nil }
+        if object["enabled"]?.boolValue == false {
+            return nil
+        }
+        guard let x = object["x"]?.doubleValue,
+            let y = object["y"]?.doubleValue,
+            abs(x) > 0.0001
+        else {
+            return nil
+        }
+        return clamp(y / x, -10_000, 10_000)
+    }
+}
+
+private struct DynamicCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int?
+
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+        intValue = nil
+    }
+
+    init?(intValue: Int) {
+        stringValue = "\(intValue)"
+        self.intValue = intValue
+    }
+}
+
+extension KeyedDecodingContainer {
+    fileprivate func decodeFlexibleString(forKey key: Key) throws -> String? {
+        try decodeIfPresent(SceneJSONValue.self, forKey: key)?.flexibleString
+    }
+
+    fileprivate func decodeFlexibleDouble(forKey key: Key) throws -> Double? {
+        try decodeIfPresent(SceneJSONValue.self, forKey: key)?.doubleValue
+    }
+
+    fileprivate func decodeFlexibleBool(forKey key: Key) throws -> Bool? {
+        try decodeIfPresent(SceneJSONValue.self, forKey: key)?.boolValue
+    }
+
+    fileprivate func decodeStringArray(forKey key: Key) throws -> [String] {
+        guard let value = try decodeIfPresent(SceneJSONValue.self, forKey: key) else {
+            return []
+        }
+        switch value {
+        case .array(let values):
+            return values.compactMap(\.flexibleString).filter { !$0.isEmpty }
+        case .string(let string):
+            return string.isEmpty ? [] : [string]
+        case .object(let object):
+            if let textures = object["textures"]?.vectorValue {
+                return textures.map(\.cleanString)
+            }
+            return object.values.compactMap(\.flexibleString).filter { !$0.isEmpty }
+        default:
+            return []
+        }
+    }
+
+    fileprivate func decodeOptionalStringArray(forKey key: Key) throws -> [String?] {
+        guard let value = try decodeIfPresent(SceneJSONValue.self, forKey: key) else {
+            return []
+        }
+        switch value {
+        case .array(let values):
+            return values.map { value in
+                guard let string = value.flexibleString, !string.isEmpty else { return nil }
+                return string
+            }
+        case .string(let string):
+            return string.isEmpty ? [] : [string]
+        default:
+            return try decodeStringArray(forKey: key).map(Optional.some)
+        }
+    }
+
+    fileprivate func decodeLowercasedJSONDictionary(forKey key: Key) throws
+        -> [String: SceneJSONValue]?
+    {
+        guard let dictionary = try decodeIfPresent([String: SceneJSONValue].self, forKey: key)
+        else {
+            return nil
+        }
+        var normalized: [String: SceneJSONValue] = [:]
+        for (originalKey, value) in dictionary {
+            let lowercasedKey = originalKey.lowercased()
+            if normalized[lowercasedKey] == nil || originalKey == lowercasedKey {
+                normalized[lowercasedKey] = value
+            }
+        }
+        return normalized
+    }
+
+    fileprivate func decodeComponentArray(forKey key: Key) throws -> [ParticleComponent] {
+        if let values = try? decodeIfPresent([ParticleComponent].self, forKey: key) {
+            return values
+        }
+        if let value = try? decodeIfPresent(ParticleComponent.self, forKey: key) {
+            return [value]
+        }
+        return []
+    }
+}
+
+extension Array where Element == ParticleComponent {
+    fileprivate func firstComponent(containing terms: [String]) -> ParticleComponent? {
+        first { component in
+            let normalizedName = component.name
+                .replacingOccurrences(of: "_", with: "")
+                .replacingOccurrences(of: " ", with: "")
+                .replacingOccurrences(of: "-", with: "")
+            return terms.allSatisfy { normalizedName.contains($0.lowercased()) }
+        }
+    }
+}
+
+extension SceneRenderLayer.Content {
+    fileprivate var imageSize: CGSize? {
+        switch self {
+        case .image(let image):
+            return image.size
+        case .puppet(let puppet):
+            return puppet.textureImage.size
+        case .video, .text:
+            return nil
+        }
+    }
+}
+
+private func parseVector(_ value: String?, fallback: [Double]) -> [Double] {
+    guard let value else { return fallback }
+    let parsed =
+        value
+        .split { $0 == " " || $0 == "\t" || $0 == "," }
+        .compactMap { Double($0) }
+    return parsed.isEmpty ? fallback : parsed
+}
+
+private func rotateScenePoint(_ point: CGPoint, radians: Double) -> CGPoint {
+    guard radians != 0 else { return point }
+    let cosValue = cos(radians)
+    let sinValue = sin(radians)
+    return CGPoint(
+        x: CGFloat(Double(point.x) * cosValue - Double(point.y) * sinValue),
+        y: CGFloat(Double(point.x) * sinValue + Double(point.y) * cosValue))
+}
+
+@MainActor
+private func sampleAnimationVector(_ animation: SceneJSONValue, base: [Double], time: TimeInterval)
+    -> [Double]?
+{
+    guard let animationObject = animation.objectValue else {
+        return base.isEmpty ? nil : base
+    }
+
+    let options = animationObject["options"]?.objectValue
+    let declaredLength = options?["length"]?.doubleValue ?? 0
+    let loopMode =
+        options?["mode"]?.flexibleString?.lowercased() == "loop"
+        || options?["wraploop"]?.boolValue == true
+    let channelKeys = animationObject.keys
+        .filter { $0.hasPrefix("c") && Int($0.dropFirst()) != nil }
+        .sorted {
+            Int($0.dropFirst()) ?? 0 < Int($1.dropFirst()) ?? 0
+        }
+    guard !channelKeys.isEmpty else {
+        return base.isEmpty ? nil : base
+    }
+
+    let keyframesByChannel = channelKeys.map { key in
+        (animationObject[key]?.arrayValue ?? []).compactMap { SceneAnimationKeyframe($0) }
+            .sorted { $0.frame < $1.frame }
+    }
+    let inferredLength = keyframesByChannel.compactMap { $0.last?.frame }.max() ?? 0
+    let totalLength = max(declaredLength, inferredLength)
+    let timeMilliseconds = time * 1000
+    let playhead: Double
+    if loopMode, totalLength > 0 {
+        playhead = positiveRemainder(timeMilliseconds, totalLength)
+    } else if totalLength > 0 {
+        playhead = clamp(timeMilliseconds, 0, totalLength)
+    } else {
+        playhead = timeMilliseconds
+    }
+
+    var result = base
+    let relative = animationObject["relative"]?.boolValue ?? false
+    for (index, keyframes) in keyframesByChannel.enumerated() {
+        guard let sample = sampleAnimationChannel(keyframes, at: playhead) else { continue }
+        let baseValue = base.value(at: index, fallback: 0)
+        if result.count <= index {
+            result.append(contentsOf: repeatElement(0, count: index - result.count + 1))
+        }
+        result[index] = relative ? baseValue + sample : sample
+    }
+
+    return result.isEmpty ? nil : result
+}
+
+@MainActor
+private func sampleAnimationChannel(_ keyframes: [SceneAnimationKeyframe], at time: Double)
+    -> Double?
+{
+    guard let first = keyframes.first else { return nil }
+    guard keyframes.count > 1 else { return first.value }
+    if time <= first.frame { return first.value }
+
+    for index in 1..<keyframes.count {
+        let previous = keyframes[index - 1]
+        let next = keyframes[index]
+        if time <= next.frame {
+            let duration = max(0.0001, next.frame - previous.frame)
+            let progress = (time - previous.frame) / duration
+            let linearSlope = (next.value - previous.value) / duration
+            let outgoingSlope = previous.outgoingSlope ?? linearSlope
+            let incomingSlope = next.incomingSlope ?? linearSlope
+            return cubicHermite(
+                start: previous.value,
+                end: next.value,
+                startSlope: outgoingSlope,
+                endSlope: incomingSlope,
+                duration: duration,
+                progress: progress)
+        }
+    }
+
+    return keyframes.last?.value
+}
+
+private func cubicHermite(
+    start: Double,
+    end: Double,
+    startSlope: Double,
+    endSlope: Double,
+    duration: Double,
+    progress: Double
+) -> Double {
+    let t = clamp(progress, 0, 1)
+    let t2 = t * t
+    let t3 = t2 * t
+    let h00 = 2 * t3 - 3 * t2 + 1
+    let h10 = t3 - 2 * t2 + t
+    let h01 = -2 * t3 + 3 * t2
+    let h11 = t3 - t2
+    return h00 * start + h10 * startSlope * duration + h01 * end + h11 * endSlope * duration
+}
+
+private func lerp(_ start: Double, _ end: Double, _ amount: Double) -> Double {
+    start + (end - start) * max(0, min(1, amount))
+}
+
+func clamp(_ value: Double, _ lower: Double, _ upper: Double) -> Double {
+    min(max(value, lower), upper)
+}
+
+private func displayParticleVector(
+    _ vector: [Double],
+    scale: CGSize,
+    fallback: CGVector
+) -> CGVector {
+    CGVector(
+        dx: vector.value(at: 0, fallback: Double(fallback.dx)) * scale.width,
+        dy: -vector.value(at: 1, fallback: -Double(fallback.dy)) * scale.height)
+}
+
+private func displayEmitterVelocity(
+    speed: Double,
+    directions: [Double],
+    sign: [Double],
+    scale: CGSize,
+    lowSide: Bool
+) -> CGVector {
+    let xDirection = max(0, abs(directions.value(at: 0, fallback: 1)))
+    let yDirection = max(0, abs(directions.value(at: 1, fallback: 1)))
+    let signedX = signedEmitterComponent(
+        magnitude: speed * xDirection,
+        sign: sign.value(at: 0, fallback: 0),
+        lowSide: lowSide)
+    let signedY = signedEmitterComponent(
+        magnitude: speed * yDirection,
+        sign: sign.value(at: 1, fallback: 0),
+        lowSide: lowSide)
+    return CGVector(dx: signedX * scale.width, dy: -signedY * scale.height)
+}
+
+private func signedEmitterComponent(magnitude: Double, sign: Double, lowSide: Bool) -> Double {
+    if sign > 0 {
+        return magnitude
+    }
+    if sign < 0 {
+        return -magnitude
+    }
+    return lowSide ? -magnitude : magnitude
+}
+
+private func particleEmitterSize(
+    _ vector: [Double],
+    directions: [Double],
+    shape: SceneParticleEmitterShape,
+    scale: CGSize
+) -> CGSize {
+    let baseWidth = abs(vector.value(at: 0, fallback: 1))
+    let baseHeight = abs(vector.value(at: 1, fallback: baseWidth))
+    let directionX = shape == .sphere ? max(0.04, abs(directions.value(at: 0, fallback: 1))) : 1
+    let directionY = shape == .sphere ? max(0.04, abs(directions.value(at: 1, fallback: 1))) : 1
+    return CGSize(
+        width: max(1, baseWidth * 2 * directionX * scale.width),
+        height: max(1, baseHeight * 2 * directionY * scale.height))
+}
+
+private func particleSizeMultiplier(style: SceneParticleStyle, scale: CGSize) -> Double {
+    let geometricScale = sqrt(max(0.0001, abs(scale.width * scale.height)))
+    switch style {
+    case .snow:
+        return clamp(geometricScale * 2.2, 0.32, 1.0)
+    case .splash:
+        return clamp(geometricScale * 0.65, 0.55, 1.35)
+    case .droplet:
+        return clamp(geometricScale, 0.55, 1.5)
+    case .rain:
+        return clamp(geometricScale, 0.45, 1.6)
+    case .lightShaft:
+        return clamp(geometricScale, 0.5, 1.4)
+    default:
+        return clamp(geometricScale, 0.35, 2.0)
+    }
+}
+
+func unitRandom(_ seed: Double) -> Double {
+    let value = sin(seed * 12.9898) * 43_758.5453
+    return value - floor(value)
+}
+
+private func positiveRemainder(_ value: Double, _ divisor: Double) -> Double {
+    guard divisor > 0 else { return 0 }
+    let remainder = value.truncatingRemainder(dividingBy: divisor)
+    return remainder < 0 ? remainder + divisor : remainder
+}
+
+private func wrappedOffset(speed: Double, time: TimeInterval, length: Double) -> Double {
+    guard length > 1 else { return 0 }
+    return positiveRemainder(speed * time + length / 2, length) - length / 2
+}
+
+private func sceneRotationRadians(_ value: Double) -> Double {
+    abs(value) > .pi * 2 ? value * .pi / 180 : value
+}
+
+extension String {
+    fileprivate var stableHash: Int {
+        unicodeScalars.reduce(2_166_136_261) { hash, scalar in
+            (hash ^ Int(scalar.value)) &* 16_777_619
+        }
+    }
+}
+
+extension Double {
+    fileprivate var cleanString: String {
+        rounded() == self ? String(Int(self)) : String(self)
+    }
+}
+
+extension ClosedRange where Bound == Double {
+    fileprivate var normalized: ClosedRange<Double> {
+        lowerBound <= upperBound ? self : upperBound...lowerBound
+    }
+}
+
+extension Array where Element == Double {
+    func value(at index: Int, fallback: Double) -> Double {
+        indices.contains(index) ? self[index] : fallback
+    }
+
+    fileprivate var firstPositive: Double? {
+        first { $0 > 0 }
+    }
+}
+
+extension ArraySlice where Element == Double {
+    fileprivate var firstPositive: Double? {
+        first { $0 > 0 }
+    }
+}
