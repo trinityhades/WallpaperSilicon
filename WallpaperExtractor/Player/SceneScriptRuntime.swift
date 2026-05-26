@@ -397,6 +397,16 @@ extension SceneEffectKind {
             return "xray"
         case .generic:
             return "generic"
+        case .skew:
+            return "skew"
+        case .caustics:
+            return "caustic"
+        case .shimmer:
+            return "shimmer"
+        case .audioBar:
+            return "audioBar"
+        case .fluidSimulation:
+            return "fluidSimulation"
         }
     }
 }
@@ -575,6 +585,18 @@ final class SceneScriptRuntime: ObservableObject {
 
     func propertyValue(groupID: String, name: String) -> SceneScriptPropertyValue? {
         values[groupID]?[name]
+    }
+
+    func propertyValue(named name: String) -> SceneScriptPropertyValue? {
+        for control in controls {
+            guard control.properties.contains(where: { $0.name == name }) else {
+                continue
+            }
+            if let value = values[control.id]?[name] {
+                return value
+            }
+        }
+        return nil
     }
 
     func scriptedDouble(from value: SceneJSONValue, at time: TimeInterval) -> Double? {

@@ -643,6 +643,7 @@ struct SceneCanvasView: View {
         let canvasRect = CGRect(origin: .zero, size: document.canvasSize).insetBy(
             dx: -320, dy: -320)
         return document.layers.compactMap { layer in
+            guard layer.isVisible(settings: debugSettings) else { return nil }
             let geometry = layer.resolvedState(at: time, settings: debugSettings)
             let runtime = layer.runtimeState(at: time, settings: debugSettings)
 
@@ -682,9 +683,11 @@ struct SceneCanvasView: View {
                 width: max(1, layer.fallbackSize.width * scale),
                 height: max(1, layer.fallbackSize.height * scale))
             let rasterizedEffects = layer.rasterizedEffects(
-                showEffectOverlays: debugSettings.showEffectOverlays)
+                showEffectOverlays: debugSettings.showEffectOverlays,
+                settings: debugSettings)
             let overlayEffects = layer.overlayEffects(
-                showEffectOverlays: debugSettings.showEffectOverlays)
+                showEffectOverlays: debugSettings.showEffectOverlays,
+                settings: debugSettings)
 
             return SceneLayerFrameState(
                 layer: layer,
@@ -1947,7 +1950,7 @@ struct SceneParticleSystemView: View {
             width: max(1, particle.size.width * scale),
             height: max(1, particle.size.height * scale))
 
-        if let sprite = system.sprite {
+        if let sprite = system.sprite(for: particle.spriteFrameIndex) {
             var localContext = context
             localContext.opacity = particle.opacity
             localContext.draw(Image(nsImage: sprite), in: rect)
@@ -1959,7 +1962,7 @@ struct SceneParticleSystemView: View {
     }
 
     private func drawSnow(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
-        if let sprite = system.sprite {
+        if let sprite = system.sprite(for: particle.spriteFrameIndex) {
             var localContext = context
             localContext.opacity = particle.opacity
             let rect = CGRect(
@@ -2011,7 +2014,7 @@ struct SceneParticleSystemView: View {
     }
 
     private func drawRain(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
-        if let sprite = system.sprite {
+        if let sprite = system.sprite(for: particle.spriteFrameIndex) {
             let center = CGPoint(x: particle.position.x * scale, y: particle.position.y * scale)
             let velocityMagnitude = hypot(particle.velocity.dx, particle.velocity.dy)
             let width = clamp(particle.size.width * scale * 0.05, 0.75, 4.2)
@@ -2059,7 +2062,7 @@ struct SceneParticleSystemView: View {
     }
 
     private func drawSplash(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
-        if let sprite = system.sprite {
+        if let sprite = system.sprite(for: particle.spriteFrameIndex) {
             let width = clamp(particle.size.width * scale * 0.22, 2.5, 22)
             let height = clamp(particle.size.height * scale * 0.38, 1.5, 12)
             let rect = CGRect(

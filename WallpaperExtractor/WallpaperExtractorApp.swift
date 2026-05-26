@@ -10,6 +10,7 @@ import SwiftUI
 @main
 struct WallpaperExtractorApp: App {
     @StateObject private var extractor = PackageExtractor()
+    @StateObject private var desktopPlayer = WallpaperDesktopPlayer.shared
 
     var body: some Scene {
         WindowGroup {
@@ -27,5 +28,14 @@ struct WallpaperExtractorApp: App {
                     }
                 }
         }
+
+        MenuBarExtra {
+            DesktopWallpaperMenuBarView()
+        } label: {
+            Label(
+                "Wallpaper",
+                systemImage: desktopPlayer.isActive ? "display" : "display.trianglebadge.exclamationmark")
+        }
+        .menuBarExtraStyle(.window)
     }
 }

@@ -13,8 +13,8 @@ DerivedData/
 xcuserdata/
 *.xcscmblueprint
 *.derived-data
-examples/
 WallpaperExtractor/assets/
+examples/
 
 # Swift Package Manager
 .build/

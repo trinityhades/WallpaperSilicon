@@ -79,78 +79,80 @@ private final class SceneMetalShakeRenderer {
     }
 
     private static let shaderSource = """
-        #include <metal_stdlib>
-        using namespace metal;
+    #include <metal_stdlib>
+    using namespace metal;
 
-        struct Parameters {
-            float2 outputSize;
-            float time;
-            float speed;
-            float amp;
-            float2 friction;
-            float2 bounds;
-            float directionMode;
-            float useTimeOffset;
-            float useMask;
-        };
+    struct Parameters {
+        float2 outputSize;
+        float time;
+        float speed;
+        float amp;
+        float2 friction;
+        float2 bounds;
+        float directionMode;
+        float useTimeOffset;
+        float useMask;
+    };
 
-        kernel void shakeWarpKernel(
-            texture2d<float, access::sample> sourceTexture [[texture(0)]],
-            texture2d<float, access::sample> flowTexture [[texture(1)]],
-            texture2d<float, access::sample> timeOffsetTexture [[texture(2)]],
-            texture2d<float, access::sample> maskTexture [[texture(3)]],
-            texture2d<float, access::write> destinationTexture [[texture(4)]],
-            constant Parameters& params [[buffer(0)]],
-            sampler sourceSampler [[sampler(0)]],
-            uint2 gid [[thread_position_in_grid]]
-        ) {
-            if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
-                return;
-            }
-
-            float2 d = float2(gid) + 0.5;
-            float2 uv = d / params.outputSize;
-
-            float phase = 0.0;
-            if (params.useTimeOffset > 0.5) {
-                phase = timeOffsetTexture.sample(sourceSampler, uv).r * 6.28318530718;
-            }
-
-            float2 flowColors = flowTexture.sample(sourceSampler, uv).rg;
-            flowColors = pow(clamp(flowColors, float2(0.0), float2(1.0)), float2(0.45454545));
-            float2 flowMask = float2(flowColors.x - 0.498, 0.498 - flowColors.y) * 2.0;
-
-            float t = params.speed * params.time + phase;
-            float shaped = sin(fract(t / 6.28318530718) * 6.28318530718);
-            shaped = shaped * 0.498 + 0.5;
-            float base = step(0.0, cos(t));
-            shaped = mix(
-                1.0 - pow(max(0.0, 1.0 - shaped), max(params.friction.x, 0.01)),
-                pow(clamp(shaped, 0.0, 1.0), max(params.friction.y, 0.01)),
-                base);
-
-            float boundsInv = 1.0 / max(0.0001, params.bounds.y - params.bounds.x);
-            float offset = clamp((shaped - params.bounds.x) * boundsInv, 0.0, 1.0);
-
-            if (params.directionMode < 0.5) {
-                offset = offset * 2.0 - 1.0;
-            } else if (params.directionMode > 1.5) {
-                offset = offset - 1.0;
-            }
-
-            float2 pixelOffset = offset * params.amp * params.amp * flowMask * params.outputSize;
-            float2 sampleUV = clamp((d + pixelOffset) / max(float2(1.0), params.outputSize), 0.0, 1.0);
-            float4 warped = sourceTexture.sample(sourceSampler, sampleUV);
-
-            if (params.useMask > 0.5) {
-                float mask = clamp(maskTexture.sample(sourceSampler, sampleUV).r, 0.0, 1.0);
-                float4 original = sourceTexture.sample(sourceSampler, uv);
-                warped = mix(original, warped, mask);
-            }
-
-            destinationTexture.write(warped, gid);
+    kernel void shakeWarpKernel(
+        texture2d<float, access::sample> sourceTexture [[texture(0)]],
+        texture2d<float, access::sample> flowTexture [[texture(1)]],
+        texture2d<float, access::sample> timeOffsetTexture [[texture(2)]],
+        texture2d<float, access::sample> maskTexture [[texture(3)]],
+        texture2d<float, access::write> destinationTexture [[texture(4)]],
+        constant Parameters& params [[buffer(0)]],
+        sampler sourceSampler [[sampler(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
+            return;
         }
-        """
+
+        float2 d = float2(gid) + 0.5;
+        float2 uv = d / params.outputSize;
+
+        float phase = 0.0;
+        if (params.useTimeOffset > 0.5) {
+            phase = timeOffsetTexture.sample(sourceSampler, uv).r * 6.28318530718;
+        }
+
+        float2 flowColors = flowTexture.sample(sourceSampler, uv).rg;
+        flowColors = pow(clamp(flowColors, float2(0.0), float2(1.0)), float2(0.45454545));
+        float2 flowMask = float2(flowColors.x - 0.498, 0.498 - flowColors.y) * 2.0;
+
+        float t = params.speed * params.time + phase;
+        float shaped = sin(fract(t / 6.28318530718) * 6.28318530718);
+        shaped = shaped * 0.498 + 0.5;
+        float base = step(0.0, cos(t));
+        shaped = mix(
+            1.0 - pow(max(0.0, 1.0 - shaped), max(params.friction.x, 0.01)),
+            pow(clamp(shaped, 0.0, 1.0), max(params.friction.y, 0.01)),
+            base);
+
+        float boundsInv = 1.0 / max(0.0001, params.bounds.y - params.bounds.x);
+        float offset = clamp((shaped - params.bounds.x) * boundsInv, 0.0, 1.0);
+
+        if (params.directionMode < 0.5) {
+            offset = offset * 2.0 - 1.0;
+        } else if (params.directionMode > 1.5) {
+            offset = offset - 1.0;
+        }
+
+        float2 pixelOffset = offset * params.amp * params.amp * flowMask * params.outputSize;
+        float2 sampleUV = clamp((d + pixelOffset) / max(float2(1.0), params.outputSize), 0.0, 1.0);
+        float4 warped = sourceTexture.sample(sourceSampler, sampleUV);
+
+        if (params.useMask > 0.5) {
+            float mask = clamp(maskTexture.sample(sourceSampler, sampleUV).r, 0.0, 1.0);
+            float4 original = sourceTexture.sample(sourceSampler, uv);
+            warped = mix(original, warped, mask);
+        }
+
+        warped = clamp(warped, 0.0, 1.0);
+        warped.rgb *= warped.a;
+        destinationTexture.write(warped, gid);
+    }
+    """
 }
 
 private final class SceneMetalWaterRenderer {
@@ -221,49 +223,50 @@ private final class SceneMetalWaterRenderer {
     }
 
     private static let shaderSource = """
-        #include <metal_stdlib>
-        using namespace metal;
+    #include <metal_stdlib>
+    using namespace metal;
 
-        struct Parameters {
-            float2 outputSize;
-            float time;
-            float speed;
-            float strength;
-            float phaseScale;
-            float usePhase;
-        };
+    struct Parameters {
+        float2 outputSize;
+        float time;
+        float speed;
+        float strength;
+        float phaseScale;
+        float usePhase;
+    };
 
-        kernel void waterWarpKernel(
-            texture2d<float, access::sample> sourceTexture [[texture(0)]],
-            texture2d<float, access::sample> flowTexture [[texture(1)]],
-            texture2d<float, access::sample> phaseTexture [[texture(2)]],
-            texture2d<float, access::write> destinationTexture [[texture(3)]],
-            constant Parameters& params [[buffer(0)]],
-            sampler sourceSampler [[sampler(0)]],
-            uint2 gid [[thread_position_in_grid]]
-        ) {
-            if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
-                return;
-            }
-
-            float2 d = float2(gid) + 0.5;
-            float2 uv = d / max(float2(1.0), params.outputSize);
-            float2 flow = flowTexture.sample(sourceSampler, uv).rg;
-            flow = (flow - float2(0.498, 0.498)) * 2.0;
-
-            float phase = 0.0;
-            if (params.usePhase > 0.5) {
-                phase = phaseTexture.sample(sourceSampler, uv * params.phaseScale).r;
-            }
-
-            float wave = sin((params.time * params.speed + phase) * 6.28318530718);
-            float2 pixelOffset = flow * wave * params.strength * params.outputSize * 0.08;
-            float2 sampleUV = clamp((d + pixelOffset) / max(float2(1.0), params.outputSize), 0.0, 1.0);
-
-            float4 color = sourceTexture.sample(sourceSampler, sampleUV);
-            destinationTexture.write(color, gid);
+    kernel void waterWarpKernel(
+        texture2d<float, access::sample> sourceTexture [[texture(0)]],
+        texture2d<float, access::sample> flowTexture [[texture(1)]],
+        texture2d<float, access::sample> phaseTexture [[texture(2)]],
+        texture2d<float, access::write> destinationTexture [[texture(3)]],
+        constant Parameters& params [[buffer(0)]],
+        sampler sourceSampler [[sampler(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
+            return;
         }
-        """
+
+        float2 d = float2(gid) + 0.5;
+        float2 uv = d / max(float2(1.0), params.outputSize);
+        float2 flow = flowTexture.sample(sourceSampler, uv).rg;
+        flow = (flow - float2(0.498, 0.498)) * 2.0;
+
+        float phase = 0.0;
+        if (params.usePhase > 0.5) {
+            phase = phaseTexture.sample(sourceSampler, uv * params.phaseScale).r;
+        }
+
+        float wave = sin((params.time * params.speed + phase) * 6.28318530718);
+        float2 pixelOffset = flow * wave * params.strength * params.outputSize * 0.08;
+        float2 sampleUV = clamp((d + pixelOffset) / max(float2(1.0), params.outputSize), 0.0, 1.0);
+
+        float4 color = clamp(sourceTexture.sample(sourceSampler, sampleUV), 0.0, 1.0);
+        color.rgb *= color.a;
+        destinationTexture.write(color, gid);
+    }
+    """
 }
 
 private final class SceneMetalVHSRenderer {
@@ -325,50 +328,52 @@ private final class SceneMetalVHSRenderer {
     }
 
     private static let shaderSource = """
-        #include <metal_stdlib>
-        using namespace metal;
+    #include <metal_stdlib>
+    using namespace metal;
 
-        struct Parameters {
-            float2 outputSize;
-            float time;
-            float noiseAlpha;
-            float saturation;
-            float contrast;
-        };
+    struct Parameters {
+        float2 outputSize;
+        float time;
+        float noiseAlpha;
+        float saturation;
+        float contrast;
+    };
 
-        inline float hash21(float2 p) {
-            p = fract(p * float2(123.34, 456.21));
-            p += dot(p, p + 45.32);
-            return fract(p.x * p.y);
+    inline float hash21(float2 p) {
+        p = fract(p * float2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+    }
+
+    kernel void vhsKernel(
+        texture2d<float, access::sample> sourceTexture [[texture(0)]],
+        texture2d<float, access::write> destinationTexture [[texture(1)]],
+        constant Parameters& params [[buffer(0)]],
+        sampler linearSampler [[sampler(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
+            return;
         }
 
-        kernel void vhsKernel(
-            texture2d<float, access::sample> sourceTexture [[texture(0)]],
-            texture2d<float, access::write> destinationTexture [[texture(1)]],
-            constant Parameters& params [[buffer(0)]],
-            sampler linearSampler [[sampler(0)]],
-            uint2 gid [[thread_position_in_grid]]
-        ) {
-            if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
-                return;
-            }
+        float2 uv = (float2(gid) + 0.5) / max(float2(1.0), params.outputSize);
+        float4 src = sourceTexture.sample(linearSampler, uv);
+        float3 color = src.rgb;
 
-            float2 uv = (float2(gid) + 0.5) / max(float2(1.0), params.outputSize);
-            float4 src = sourceTexture.sample(linearSampler, uv);
-            float3 color = src.rgb;
+        float luma = dot(color, float3(0.299, 0.587, 0.114));
+        color = mix(float3(luma), color, params.saturation);
+        color = (color - 0.5) * params.contrast + 0.5;
+        color += float3(-0.01);
 
-            float luma = dot(color, float3(0.299, 0.587, 0.114));
-            color = mix(float3(luma), color, params.saturation);
-            color = (color - 0.5) * params.contrast + 0.5;
-            color += float3(-0.01);
+        float n = hash21(float2(gid) + params.time * float2(29.0, 17.0));
+        float grain = (n - 0.5) * min(0.25, params.noiseAlpha) * 0.8;
+        color += (2.0 * color - 1.0) * grain;
 
-            float n = hash21(float2(gid) + params.time * float2(29.0, 17.0));
-            float grain = (n - 0.5) * min(0.25, params.noiseAlpha) * 0.8;
-            color += (2.0 * color - 1.0) * grain;
-
-            destinationTexture.write(float4(clamp(color, 0.0, 1.0), src.a), gid);
-        }
-        """
+        float4 outColor = float4(clamp(color, 0.0, 1.0), clamp(src.a, 0.0, 1.0));
+        outColor.rgb *= outColor.a;
+        destinationTexture.write(outColor, gid);
+    }
+    """
 }
 
 private final class SceneMetalIrisRenderer {
@@ -430,35 +435,36 @@ private final class SceneMetalIrisRenderer {
     }
 
     private static let shaderSource = """
-        #include <metal_stdlib>
-        using namespace metal;
+    #include <metal_stdlib>
+    using namespace metal;
 
-        struct Parameters {
-            float2 outputSize;
-            float2 offsetPixels;
-            float useMask;
-        };
+    struct Parameters {
+        float2 outputSize;
+        float2 offsetPixels;
+        float useMask;
+    };
 
-        kernel void irisKernel(
-            texture2d<float, access::sample> sourceTexture [[texture(0)]],
-            texture2d<float, access::sample> maskTexture [[texture(1)]],
-            texture2d<float, access::write> destinationTexture [[texture(2)]],
-            constant Parameters& params [[buffer(0)]],
-            sampler linearSampler [[sampler(0)]],
-            uint2 gid [[thread_position_in_grid]]
-        ) {
-            if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
-                return;
-            }
-
-            float2 d = float2(gid) + 0.5;
-            float2 uv = d / max(float2(1.0), params.outputSize);
-            float mask = params.useMask > 0.5 ? clamp(maskTexture.sample(linearSampler, uv).r, 0.0, 1.0) : 1.0;
-            float2 shiftedUV = clamp((d + params.offsetPixels * mask) / max(float2(1.0), params.outputSize), 0.0, 1.0);
-            float4 color = sourceTexture.sample(linearSampler, shiftedUV);
-            destinationTexture.write(color, gid);
+    kernel void irisKernel(
+        texture2d<float, access::sample> sourceTexture [[texture(0)]],
+        texture2d<float, access::sample> maskTexture [[texture(1)]],
+        texture2d<float, access::write> destinationTexture [[texture(2)]],
+        constant Parameters& params [[buffer(0)]],
+        sampler linearSampler [[sampler(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
+            return;
         }
-        """
+
+        float2 d = float2(gid) + 0.5;
+        float2 uv = d / max(float2(1.0), params.outputSize);
+        float mask = params.useMask > 0.5 ? clamp(maskTexture.sample(linearSampler, uv).r, 0.0, 1.0) : 1.0;
+        float2 shiftedUV = clamp((d + params.offsetPixels * mask) / max(float2(1.0), params.outputSize), 0.0, 1.0);
+        float4 color = clamp(sourceTexture.sample(linearSampler, shiftedUV), 0.0, 1.0);
+        color.rgb *= color.a;
+        destinationTexture.write(color, gid);
+    }
+    """
 }
 
 private final class SceneMetalEffectStackRenderer {
@@ -479,6 +485,16 @@ private final class SceneMetalEffectStackRenderer {
         case contrast = 14
         case godRays = 15
         case baseMask = 16
+        case rotate2D = 17
+        case clouds = 18
+        case lightShafts = 19
+        case skew = 20
+        case genericImage = 21
+        case caustics = 22
+        case shimmer = 23
+        case audioBar = 24
+        case fluidSimulation = 25
+        case scroll = 26
     }
 
     struct Parameters {
@@ -489,6 +505,7 @@ private final class SceneMetalEffectStackRenderer {
         var p0: SIMD4<Float> = .zero
         var p1: SIMD4<Float> = .zero
         var p2: SIMD4<Float> = .zero
+        var p3: SIMD4<Float> = .zero
         var flags: SIMD4<Float> = .zero
     }
 
@@ -549,281 +566,597 @@ private final class SceneMetalEffectStackRenderer {
     }
 
     private static let shaderSource = """
-        #include <metal_stdlib>
-        using namespace metal;
+    #include <metal_stdlib>
+    using namespace metal;
 
-        struct Parameters {
-            float2 outputSize;
-            float time;
-            float effectType;
-            float reserved;
-            float4 p0;
-            float4 p1;
-            float4 p2;
-            float4 flags;
-        };
+    struct Parameters {
+        float2 outputSize;
+        float time;
+        float effectType;
+        float reserved;
+        float4 p0;
+        float4 p1;
+        float4 p2;
+        float4 p3;
+        float4 flags;
+    };
 
-        inline float hash21(float2 p) {
-            p = fract(p * float2(123.34, 456.21));
-            p += dot(p, p + 45.32);
-            return fract(p.x * p.y);
+    inline float hash21(float2 p) {
+        p = fract(p * float2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+    }
+
+    inline float4 sampleClamped(texture2d<float, access::sample> texture, sampler s, float2 uv) {
+        return texture.sample(s, clamp(uv, 0.0, 1.0));
+    }
+
+    inline float luma(float3 color) {
+        return dot(color, float3(0.299, 0.587, 0.114));
+    }
+
+    inline float3 screenBlend(float3 base, float3 top) {
+        return 1.0 - (1.0 - base) * (1.0 - top);
+    }
+
+    inline float3 softLight(float3 base, float3 top) {
+        return mix(
+            2.0 * base * top + base * base * (1.0 - 2.0 * top),
+            sqrt(max(base, 0.0)) * (2.0 * top - 1.0) + 2.0 * base * (1.0 - top),
+            step(0.5, top));
+    }
+
+    inline float opacityMaskSample(texture2d<float, access::sample> maskTexture, sampler s, float2 uv) {
+        float4 mask = maskTexture.sample(s, uv);
+        float rgbMask = max(mask.r, max(mask.g, mask.b));
+        float alphaMask = mask.a < 0.999 ? mask.a : 0.0;
+        return clamp(max(rgbMask, alphaMask), 0.0, 1.0);
+    }
+
+    inline float3 colorBlend(float3 base, float3 top) {
+        float baseLuma = luma(base);
+        float topLuma = max(luma(top), 0.001);
+        return clamp(top * (baseLuma / topLuma), 0.0, 1.0);
+    }
+
+    inline float3 applyImageBlend(int mode, float3 base, float3 top) {
+        if (mode == 6 || mode == 9 || mode == 11) {
+            return screenBlend(base, top);
         }
-
-        inline float4 sampleClamped(texture2d<float, access::sample> texture, sampler s, float2 uv) {
-            return texture.sample(s, clamp(uv, 0.0, 1.0));
+        if (mode == 21 || mode == 31) {
+            return clamp(base + top, 0.0, 1.0);
         }
-
-        inline float luma(float3 color) {
-            return dot(color, float3(0.299, 0.587, 0.114));
+        if (mode == 28) {
+            return base * top;
         }
-
-        inline float3 screenBlend(float3 base, float3 top) {
-            return 1.0 - (1.0 - base) * (1.0 - top);
+        if (mode == 30) {
+            return colorBlend(base, top);
         }
-
-        inline float3 softLight(float3 base, float3 top) {
-            return mix(
-                2.0 * base * top + base * base * (1.0 - 2.0 * top),
-                sqrt(max(base, 0.0)) * (2.0 * top - 1.0) + 2.0 * base * (1.0 - top),
-                step(0.5, top));
+        if (mode == 32) {
+            return softLight(base, top);
         }
+        return top;
+    }
 
-        inline float opacityMaskSample(texture2d<float, access::sample> maskTexture, sampler s, float2 uv) {
-            float4 mask = maskTexture.sample(s, uv);
-            float rgbMask = max(mask.r, max(mask.g, mask.b));
-            float alphaMask = mask.a < 0.999 ? mask.a : 0.0;
-            return clamp(max(rgbMask, alphaMask), 0.0, 1.0);
+    inline float4 maskedMix(float4 original, float4 changed, texture2d<float, access::sample> maskTexture, sampler s, float2 uv, float useMask, float opacity) {
+        float mask = useMask > 0.5 ? opacityMaskSample(maskTexture, s, uv) : 1.0;
+        return mix(original, changed, clamp(mask * opacity, 0.0, 1.0));
+    }
+
+    inline float4 gaussian(texture2d<float, access::sample> source, sampler s, float2 uv, float2 texel, float radius) {
+        float r = max(radius, 0.0);
+        if (r < 0.5) {
+            return source.sample(s, uv);
         }
-
-        inline float3 colorBlend(float3 base, float3 top) {
-            float baseLuma = luma(base);
-            float topLuma = max(luma(top), 0.001);
-            return clamp(top * (baseLuma / topLuma), 0.0, 1.0);
-        }
-
-        inline float3 applyImageBlend(int mode, float3 base, float3 top) {
-            if (mode == 6 || mode == 9 || mode == 11) {
-                return screenBlend(base, top);
+        float4 sum = float4(0.0);
+        float weightSum = 0.0;
+        for (int y = -4; y <= 4; y++) {
+            for (int x = -4; x <= 4; x++) {
+                float2 offset = float2(x, y);
+                float w = exp(-dot(offset, offset) / 10.0);
+                sum += source.sample(s, clamp(uv + offset * texel * r * 0.35, 0.0, 1.0)) * w;
+                weightSum += w;
             }
-            if (mode == 21 || mode == 31) {
-                return clamp(base + top, 0.0, 1.0);
-            }
-            if (mode == 28) {
-                return base * top;
-            }
-            if (mode == 30) {
-                return colorBlend(base, top);
-            }
-            if (mode == 32) {
-                return softLight(base, top);
-            }
-            return top;
+        }
+        return sum / max(weightSum, 0.0001);
+    }
+
+    kernel void sceneEffectStackKernel(
+        texture2d<float, access::sample> sourceTexture [[texture(0)]],
+        texture2d<float, access::sample> auxTexture [[texture(1)]],
+        texture2d<float, access::sample> auxTexture2 [[texture(2)]],
+        texture2d<float, access::sample> maskTexture [[texture(3)]],
+        texture2d<float, access::write> destinationTexture [[texture(4)]],
+        constant Parameters& params [[buffer(0)]],
+        sampler linearSampler [[sampler(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
+            return;
         }
 
-        inline float4 maskedMix(float4 original, float4 changed, texture2d<float, access::sample> maskTexture, sampler s, float2 uv, float useMask, float opacity) {
-            float mask = useMask > 0.5 ? opacityMaskSample(maskTexture, s, uv) : 1.0;
-            return mix(original, changed, clamp(mask * opacity, 0.0, 1.0));
-        }
+        float2 pixel = float2(gid) + 0.5;
+        float2 outputSize = max(params.outputSize, float2(1.0));
+        float2 uv = pixel / outputSize;
+        float2 texel = 1.0 / outputSize;
+        float4 original = sourceTexture.sample(linearSampler, uv);
+        float4 result = original;
+        int effectType = int(round(params.effectType));
 
-        inline float4 gaussian(texture2d<float, access::sample> source, sampler s, float2 uv, float2 texel, float radius) {
-            float r = max(radius, 0.0);
-            if (r < 0.5) {
-                return source.sample(s, uv);
+        if (effectType == 1) {
+            float speed = params.p0.x;
+            float amp = params.p0.y;
+            float2 friction = max(params.p0.zw, float2(0.01));
+            float2 bounds = params.p1.xy;
+            float directionMode = params.p1.z;
+            float phase = params.flags.x > 0.5 ? auxTexture2.sample(linearSampler, uv).r * 6.28318530718 : 0.0;
+            float2 flowColors = pow(clamp(auxTexture.sample(linearSampler, uv).rg, 0.0, 1.0), float2(0.45454545));
+            float2 flowMask = float2(flowColors.x - 0.498, 0.498 - flowColors.y) * 2.0;
+            float t = speed * params.time + phase;
+            float shaped = sin(fract(t / 6.28318530718) * 6.28318530718);
+            shaped = shaped * 0.498 + 0.5;
+            float base = step(0.0, cos(t));
+            shaped = mix(
+                1.0 - pow(max(0.0, 1.0 - shaped), friction.x),
+                pow(clamp(shaped, 0.0, 1.0), friction.y),
+                base);
+            float offset = clamp((shaped - bounds.x) / max(0.0001, bounds.y - bounds.x), 0.0, 1.0);
+            if (directionMode < 0.5) {
+                offset = offset * 2.0 - 1.0;
+            } else if (directionMode > 1.5) {
+                offset = offset - 1.0;
             }
-            float4 sum = float4(0.0);
-            float weightSum = 0.0;
-            for (int y = -4; y <= 4; y++) {
-                for (int x = -4; x <= 4; x++) {
-                    float2 offset = float2(x, y);
-                    float w = exp(-dot(offset, offset) / 10.0);
-                    sum += source.sample(s, clamp(uv + offset * texel * r * 0.35, 0.0, 1.0)) * w;
-                    weightSum += w;
+            float2 sampleUV = clamp((pixel + offset * amp * amp * flowMask * outputSize) / outputSize, 0.0, 1.0);
+            result = sourceTexture.sample(linearSampler, sampleUV);
+            result = maskedMix(original, result, maskTexture, linearSampler, sampleUV, params.flags.y, 1.0);
+        } else if (effectType == 2) {
+            float speed = params.p0.x;
+            float strength = params.p0.y;
+            float phaseScale = params.p0.z;
+            float2 flow = auxTexture.sample(linearSampler, uv).rg;
+            flow = (flow - float2(0.498, 0.498)) * 2.0;
+            float phase = params.flags.x > 0.5 ? auxTexture2.sample(linearSampler, uv * phaseScale).r : 0.0;
+            float wave = sin((params.time * speed + phase) * 6.28318530718);
+            float2 sampleUV = clamp((pixel + flow * wave * strength * outputSize * 0.08) / outputSize, 0.0, 1.0);
+            result = sourceTexture.sample(linearSampler, sampleUV);
+            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.y, 1.0);
+        } else if (effectType == 3) {
+            float speed = params.p0.x;
+            float amount = params.p0.y;
+            float phase = params.p0.z;
+            float power = max(params.p0.w, 0.01);
+            float noiseAmount = params.p1.x;
+            float noiseSpeed = params.p1.y;
+            float2 bounds = params.p1.zw;
+            float pulseInput = sin(params.time * speed + phase) * 0.5 + 0.5;
+            float pulse = smoothstep(bounds.x, bounds.y, pulseInput);
+            pulse = clamp(pow(max(0.0, pulse * amount + (sin(params.time * noiseSpeed * 6.0) * 0.5 + 0.5) * noiseAmount), power), 0.0, 1.0);
+            float3 tint = mix(params.p2.rgb, params.flags.xyz, pulse);
+            result.rgb = mix(result.rgb, result.rgb * tint, pulse);
+            result.a *= mix(1.0, pulse, params.flags.w);
+            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.p2.w, 1.0);
+        } else if (effectType == 4) {
+            float strength = params.p0.x;
+            float ratio = params.p0.y;
+            float speed = params.p0.z * 3.0;
+            float phase = params.p0.w;
+            float direction = params.p1.x;
+            float noiseScale = max(params.p1.y, 0.005);
+            float2 noiseUV = uv * noiseScale;
+            float3 noise = params.flags.y > 0.5
+                ? auxTexture.sample(linearSampler, fract(noiseUV)).rgb
+                : float3(
+                    hash21(noiseUV * outputSize + 11.0),
+                    hash21(noiseUV * outputSize + 29.0),
+                    hash21(noiseUV * outputSize + 47.0));
+            float mask = params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0;
+            float amp = strength * strength * 0.005 * mask * original.a;
+            float aspect = max(0.0001, (outputSize.x / max(outputSize.y, 1.0)) * max(ratio, 0.01));
+            float s = sin(direction);
+            float c = cos(direction);
+            float2 directionWeight = float2((1.0 / aspect) * c - aspect * s, (1.0 / aspect) * s + aspect * c);
+            float2 rotatedUV = float2(uv.x * c - uv.y * s, uv.x * s + uv.y * c);
+            float phaseValue = (noise.g * 6.28318530718 + rotatedUV.x * 10.0 + rotatedUV.y * 5.0) * phase;
+            float4 sines = sin(phaseValue + speed * params.time * float4(1.0, -0.16161616, 0.0083333, -0.00019841));
+            float4 csines = sin(0.4 + phaseValue + speed * params.time * float4(-0.5, 0.041666666, -0.0013888889, 0.000024801587));
+            float safePower = max(params.p1.z, 0.01);
+            sines = pow(abs(sines), float4(safePower)) * sign(sines);
+            csines = pow(abs(csines), float4(safePower)) * sign(csines);
+            float2 sampleUV = clamp(
+                uv + float2(dot(sines, float4(amp)) * directionWeight.x, dot(csines, float4(amp)) * directionWeight.y),
+                0.0,
+                1.0);
+            result = sourceTexture.sample(linearSampler, sampleUV);
+        } else if (effectType == 5) {
+            result = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.x);
+            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, params.p0.y);
+        } else if (effectType == 6) {
+            float mask = params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0;
+            if (params.flags.y > 0.5) {
+                mask = 1.0 - mask;
+            }
+            float opacity = clamp(params.p0.w * mask * original.a, 0.0, 1.0);
+            float3 tintColor = clamp(params.p0.rgb, 0.0, 1.0);
+            int mode = int(round(params.p1.x));
+            result.rgb = mix(original.rgb, applyImageBlend(mode, original.rgb, tintColor), opacity);
+        } else if (effectType == 7) {
+            float l = luma(result.rgb);
+            result.rgb = mix(float3(l), result.rgb, params.p0.y);
+            result.rgb = (result.rgb - 0.5) * params.p0.z + 0.5 - 0.01;
+            float n = hash21(float2(gid) + params.time * float2(29.0, 17.0));
+            result.rgb += (2.0 * result.rgb - 1.0) * ((n - 0.5) * min(0.25, params.p0.x) * 0.8);
+            result.rgb = clamp(result.rgb, 0.0, 1.0);
+        } else if (effectType == 8) {
+            float n = hash21(float2(gid) * max(params.p0.y, 0.25) + params.time * float2(41.0, 29.0));
+            float grain = (n - 0.5) * params.p0.x;
+            result.rgb = softLight(result.rgb, clamp(result.rgb + grain, 0.0, 1.0));
+        } else if (effectType == 9) {
+            float4 glow = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.x);
+            result.rgb = screenBlend(result.rgb, glow.rgb * params.p0.y);
+        } else if (effectType == 10) {
+            float mask = params.flags.x > 0.5 ? maskTexture.sample(linearSampler, uv).r : 1.0;
+            result = sourceTexture.sample(linearSampler, clamp(uv + params.p0.xy * mask / outputSize, 0.0, 1.0));
+        } else if (effectType == 11) {
+            float2 normal = auxTexture.sample(linearSampler, uv * max(params.p0.zw, float2(0.01))).rg * 2.0 - 1.0;
+            result = sourceTexture.sample(linearSampler, clamp(uv + normal * params.p0.xy, 0.0, 1.0));
+            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, 1.0);
+        } else if (effectType == 12) {
+            float2 blendUV = uv;
+            float transformClip = 1.0;
+            if (params.flags.y > 0.5) {
+                float2 sourceSize = outputSize;
+                float2 blendSize = float2(
+                    float(max(auxTexture.get_width(), 1u)),
+                    float(max(auxTexture.get_height(), 1u)));
+                float2 transformOffset = (params.p1.xy - (sourceSize - blendSize) * 0.5) / sourceSize;
+                blendUV -= transformOffset;
+                blendUV -= 0.5;
+
+                float s = sin(params.p1.z);
+                float c = cos(params.p1.z);
+                blendUV = float2(blendUV.x * c - blendUV.y * s, blendUV.x * s + blendUV.y * c);
+                blendUV *= (sourceSize / blendSize) / max(params.p1.w, 0.001);
+                blendUV += 0.5;
+
+                if (params.flags.z > 0.5 && params.flags.z < 1.5) {
+                    blendUV = fract(blendUV);
+                } else if (params.flags.z > 1.5) {
+                    blendUV = clamp(blendUV, 0.0, 1.0);
+                } else {
+                    float2 inRange = step(float2(0.0), blendUV) * step(blendUV, float2(1.0));
+                    transformClip = inRange.x * inRange.y;
                 }
             }
-            return sum / max(weightSum, 0.0001);
-        }
 
-        kernel void sceneEffectStackKernel(
-            texture2d<float, access::sample> sourceTexture [[texture(0)]],
-            texture2d<float, access::sample> auxTexture [[texture(1)]],
-            texture2d<float, access::sample> auxTexture2 [[texture(2)]],
-            texture2d<float, access::sample> maskTexture [[texture(3)]],
-            texture2d<float, access::write> destinationTexture [[texture(4)]],
-            constant Parameters& params [[buffer(0)]],
-            sampler linearSampler [[sampler(0)]],
-            uint2 gid [[thread_position_in_grid]]
-        ) {
-            if (gid.x >= destinationTexture.get_width() || gid.y >= destinationTexture.get_height()) {
-                return;
+            float4 top = auxTexture.sample(linearSampler, clamp(blendUV, 0.0, 1.0));
+            float opacity =
+                params.p0.x
+                * transformClip
+                * (params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0);
+            int mode = int(round(params.p0.y));
+            float3 blended = applyImageBlend(mode, original.rgb, top.rgb);
+            result = float4(mix(original.rgb, blended, clamp(opacity * top.a, 0.0, 1.0)), original.a);
+        } else if (effectType == 13) {
+            float2 offset = params.p0.xy / outputSize;
+            float3 r = sourceTexture.sample(linearSampler, clamp(uv + offset, 0.0, 1.0)).rgb * float3(1.0, 0.0, 0.0);
+            float3 g = result.rgb * float3(0.0, 1.0, 0.0);
+            float3 b = sourceTexture.sample(linearSampler, clamp(uv - offset, 0.0, 1.0)).rgb * float3(0.0, 0.0, 1.0);
+            result.rgb = r + g + b;
+        } else if (effectType == 14) {
+            float4 blur = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.y);
+            result.rgb = clamp(result.rgb + (result.rgb - blur.rgb) * params.p0.x, 0.0, 1.0);
+        } else if (effectType == 15) {
+            float2 center = params.p0.xy;
+            float2 direction = center - uv;
+            float decay = params.p0.z;
+            float exposure = params.p0.w;
+            float3 rays = float3(0.0);
+            float weight = 1.0;
+            float2 stepUV = direction * params.p1.x / 24.0;
+            float2 sampleUV = uv;
+            for (int i = 0; i < 24; i++) {
+                sampleUV += stepUV;
+                float4 sampleColor = sourceTexture.sample(linearSampler, clamp(sampleUV, 0.0, 1.0));
+                float lum = smoothstep(params.p1.y, 1.0, luma(sampleColor.rgb));
+                rays += sampleColor.rgb * lum * weight;
+                weight *= decay;
+            }
+            rays *= exposure / 24.0;
+            result.rgb = screenBlend(result.rgb, rays);
+            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, 1.0);
+        } else if (effectType == 16) {
+            float mask = opacityMaskSample(maskTexture, linearSampler, uv);
+            result = float4(original.rgb, original.a * mask);
+        } else if (effectType == 17) {
+            float2 center = params.p0.xy;
+            float2 texCoord = uv - center;
+            float aspect = max(params.p1.y, 0.0001);
+            float ratio = max(params.p1.z, 0.0001);
+            texCoord.x *= aspect;
+
+            if (params.flags.x > 0.5) {
+                float axisSin = sin(params.p1.w);
+                float axisCos = cos(params.p1.w);
+                texCoord = float2(
+                    texCoord.x * axisCos - texCoord.y * axisSin,
+                    texCoord.x * axisSin + texCoord.y * axisCos);
+                texCoord.x *= ratio;
             }
 
-            float2 pixel = float2(gid) + 0.5;
-            float2 outputSize = max(params.outputSize, float2(1.0));
-            float2 uv = pixel / outputSize;
-            float2 texel = 1.0 / outputSize;
-            float4 original = sourceTexture.sample(linearSampler, uv);
-            float4 result = original;
-            int effectType = int(round(params.effectType));
+            float anim = sin(params.time * params.p1.x) * params.p0.w;
+            if (params.flags.y > 0.5) {
+                anim += sin(params.p2.x * params.p2.y) * params.p2.z;
+            }
 
-            if (effectType == 1) {
-                float speed = params.p0.x;
-                float amp = params.p0.y;
-                float2 friction = max(params.p0.zw, float2(0.01));
-                float2 bounds = params.p1.xy;
-                float directionMode = params.p1.z;
-                float phase = params.flags.x > 0.5 ? auxTexture2.sample(linearSampler, uv).r * 6.28318530718 : 0.0;
-                float2 flowColors = pow(clamp(auxTexture.sample(linearSampler, uv).rg, 0.0, 1.0), float2(0.45454545));
-                float2 flowMask = float2(flowColors.x - 0.498, 0.498 - flowColors.y) * 2.0;
-                float t = speed * params.time + phase;
-                float shaped = sin(fract(t / 6.28318530718) * 6.28318530718);
-                shaped = shaped * 0.498 + 0.5;
-                float base = step(0.0, cos(t));
-                shaped = mix(
-                    1.0 - pow(max(0.0, 1.0 - shaped), friction.x),
-                    pow(clamp(shaped, 0.0, 1.0), friction.y),
-                    base);
-                float offset = clamp((shaped - bounds.x) / max(0.0001, bounds.y - bounds.x), 0.0, 1.0);
-                if (directionMode < 0.5) {
-                    offset = offset * 2.0 - 1.0;
-                } else if (directionMode > 1.5) {
-                    offset = offset - 1.0;
-                }
-                float2 sampleUV = clamp((pixel + offset * amp * amp * flowMask * outputSize) / outputSize, 0.0, 1.0);
-                result = sourceTexture.sample(linearSampler, sampleUV);
-                result = maskedMix(original, result, maskTexture, linearSampler, sampleUV, params.flags.y, 1.0);
-            } else if (effectType == 2) {
-                float speed = params.p0.x;
-                float strength = params.p0.y;
-                float phaseScale = params.p0.z;
-                float2 flow = auxTexture.sample(linearSampler, uv).rg;
-                flow = (flow - float2(0.498, 0.498)) * 2.0;
-                float phase = params.flags.x > 0.5 ? auxTexture2.sample(linearSampler, uv * phaseScale).r : 0.0;
-                float wave = sin((params.time * speed + phase) * 6.28318530718);
-                float2 sampleUV = clamp((pixel + flow * wave * strength * outputSize * 0.08) / outputSize, 0.0, 1.0);
-                result = sourceTexture.sample(linearSampler, sampleUV);
-                result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.y, 1.0);
-            } else if (effectType == 3) {
-                float speed = params.p0.x;
-                float amount = params.p0.y;
-                float phase = params.p0.z;
-                float power = max(params.p0.w, 0.01);
-                float noiseAmount = params.p1.x;
-                float noiseSpeed = params.p1.y;
-                float2 bounds = params.p1.zw;
-                float pulseInput = sin(params.time * speed + phase) * 0.5 + 0.5;
-                float pulse = smoothstep(bounds.x, bounds.y, pulseInput);
-                pulse = clamp(pow(max(0.0, pulse * amount + (sin(params.time * noiseSpeed * 6.0) * 0.5 + 0.5) * noiseAmount), power), 0.0, 1.0);
-                float3 tint = mix(params.p2.rgb, params.flags.xyz, pulse);
-                result.rgb = mix(result.rgb, result.rgb * tint, pulse);
-                result.a *= mix(1.0, pulse, params.flags.w);
-                result = maskedMix(original, result, maskTexture, linearSampler, uv, params.p2.w, 1.0);
-            } else if (effectType == 4) {
-                float strength = params.p0.x;
-                float ratio = params.p0.y;
-                float speed = params.p0.z * 3.0;
-                float phase = params.p0.w;
-                float direction = params.p1.x;
-                float noiseScale = max(params.p1.y, 0.005);
-                float2 noiseUV = uv * noiseScale;
-                float3 noise = params.flags.y > 0.5
-                    ? auxTexture.sample(linearSampler, fract(noiseUV)).rgb
-                    : float3(
-                        hash21(noiseUV * outputSize + 11.0),
-                        hash21(noiseUV * outputSize + 29.0),
-                        hash21(noiseUV * outputSize + 47.0));
-                float mask = params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0;
-                float amp = strength * strength * 0.005 * mask * original.a;
-                float aspect = max(0.0001, (outputSize.x / max(outputSize.y, 1.0)) * max(ratio, 0.01));
-                float s = sin(direction);
-                float c = cos(direction);
-                float2 directionWeight = float2((1.0 / aspect) * c - aspect * s, (1.0 / aspect) * s + aspect * c);
-                float2 rotatedUV = float2(uv.x * c - uv.y * s, uv.x * s + uv.y * c);
-                float phaseValue = (noise.g * 6.28318530718 + rotatedUV.x * 10.0 + rotatedUV.y * 5.0) * phase;
-                float4 sines = sin(phaseValue + speed * params.time * float4(1.0, -0.16161616, 0.0083333, -0.00019841));
-                float4 csines = sin(0.4 + phaseValue + speed * params.time * float4(-0.5, 0.041666666, -0.0013888889, 0.000024801587));
-                float safePower = max(params.p1.z, 0.01);
-                sines = pow(abs(sines), float4(safePower)) * sign(sines);
-                csines = pow(abs(csines), float4(safePower)) * sign(csines);
-                float2 sampleUV = clamp(
-                    uv + float2(dot(sines, float4(amp)) * directionWeight.x, dot(csines, float4(amp)) * directionWeight.y),
-                    0.0,
-                    1.0);
-                result = sourceTexture.sample(linearSampler, sampleUV);
-            } else if (effectType == 5) {
-                result = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.x);
-                result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, params.p0.y);
-            } else if (effectType == 6) {
-                float mask = params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0;
-                if (params.flags.y > 0.5) {
-                    mask = 1.0 - mask;
-                }
-                float opacity = clamp(params.p0.w * mask * original.a, 0.0, 1.0);
-                float3 tintColor = clamp(params.p0.rgb, 0.0, 1.0);
-                int mode = int(round(params.p1.x));
-                result.rgb = mix(original.rgb, applyImageBlend(mode, original.rgb, tintColor), opacity);
-            } else if (effectType == 7) {
-                float l = luma(result.rgb);
-                result.rgb = mix(float3(l), result.rgb, params.p0.y);
-                result.rgb = (result.rgb - 0.5) * params.p0.z + 0.5 - 0.01;
-                float n = hash21(float2(gid) + params.time * float2(29.0, 17.0));
-                result.rgb += (2.0 * result.rgb - 1.0) * ((n - 0.5) * min(0.25, params.p0.x) * 0.8);
-                result.rgb = clamp(result.rgb, 0.0, 1.0);
-            } else if (effectType == 8) {
-                float n = hash21(float2(gid) * max(params.p0.y, 0.25) + params.time * float2(41.0, 29.0));
-                float grain = (n - 0.5) * params.p0.x;
-                result.rgb = softLight(result.rgb, clamp(result.rgb + grain, 0.0, 1.0));
-            } else if (effectType == 9) {
-                float4 glow = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.x);
-                result.rgb = screenBlend(result.rgb, glow.rgb * params.p0.y);
-            } else if (effectType == 10) {
-                float mask = params.flags.x > 0.5 ? maskTexture.sample(linearSampler, uv).r : 1.0;
-                result = sourceTexture.sample(linearSampler, clamp(uv + params.p0.xy * mask / outputSize, 0.0, 1.0));
-            } else if (effectType == 11) {
-                float2 normal = auxTexture.sample(linearSampler, uv * max(params.p0.zw, float2(0.01))).rg * 2.0 - 1.0;
-                result = sourceTexture.sample(linearSampler, clamp(uv + normal * params.p0.xy, 0.0, 1.0));
-                result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, 1.0);
-            } else if (effectType == 12) {
-                float4 top = auxTexture.sample(linearSampler, uv);
-                float opacity = params.p0.x * (params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0);
-                int mode = int(round(params.p0.y));
-                float3 blended = applyImageBlend(mode, original.rgb, top.rgb);
-                result = float4(mix(original.rgb, blended, clamp(opacity * top.a, 0.0, 1.0)), original.a);
-            } else if (effectType == 13) {
-                float2 offset = params.p0.xy / outputSize;
-                float3 r = sourceTexture.sample(linearSampler, clamp(uv + offset, 0.0, 1.0)).rgb * float3(1.0, 0.0, 0.0);
-                float3 g = result.rgb * float3(0.0, 1.0, 0.0);
-                float3 b = sourceTexture.sample(linearSampler, clamp(uv - offset, 0.0, 1.0)).rgb * float3(0.0, 0.0, 1.0);
-                result.rgb = r + g + b;
-            } else if (effectType == 14) {
-                float4 blur = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.y);
-                result.rgb = clamp(result.rgb + (result.rgb - blur.rgb) * params.p0.x, 0.0, 1.0);
-            } else if (effectType == 15) {
-                float2 center = params.p0.xy;
-                float2 direction = center - uv;
-                float decay = params.p0.z;
-                float exposure = params.p0.w;
-                float3 rays = float3(0.0);
-                float weight = 1.0;
-                float2 stepUV = direction * params.p1.x / 24.0;
-                float2 sampleUV = uv;
-                for (int i = 0; i < 24; i++) {
-                    sampleUV += stepUV;
-                    float4 sampleColor = sourceTexture.sample(linearSampler, clamp(sampleUV, 0.0, 1.0));
-                    float lum = smoothstep(params.p1.y, 1.0, luma(sampleColor.rgb));
-                    rays += sampleColor.rgb * lum * weight;
-                    weight *= decay;
-                }
-                rays *= exposure / 24.0;
-                result.rgb = screenBlend(result.rgb, rays);
-                result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, 1.0);
-            } else if (effectType == 16) {
+            float animSin = sin(anim);
+            float animCos = cos(anim);
+            texCoord = float2(
+                texCoord.x * animCos - texCoord.y * animSin,
+                texCoord.x * animSin + texCoord.y * animCos);
+
+            if (params.flags.x > 0.5) {
+                float axisSin2 = sin(params.p1.w);
+                float axisCos2 = cos(params.p1.w);
+                texCoord = float2(
+                    texCoord.x * axisCos2 - texCoord.y * axisSin2,
+                    texCoord.x * axisSin2 + texCoord.y * axisCos2);
+                texCoord.x *= ratio;
+            }
+
+            texCoord.x /= aspect;
+            texCoord += center;
+            if (params.flags.z > 0.5) {
+                texCoord = fract(texCoord);
+            }
+
+            float2 sampleUV = clamp(texCoord, 0.0, 1.0);
+            result = sourceTexture.sample(linearSampler, sampleUV);
+            if (params.flags.w > 0.5) {
                 float mask = opacityMaskSample(maskTexture, linearSampler, uv);
-                result = float4(original.rgb, original.a * mask);
+                result = mix(original, result, clamp(mask, 0.0, 1.0));
+            }
+        } else if (effectType == 18) {
+            float aspect = outputSize.x / max(outputSize.y, 1.0);
+            float2 cloudUV0 = (uv + float2(params.time * params.p1.x)) * params.p1.zw;
+            float2 cloudUV1 = (uv + float2(params.time * params.p1.y)) * params.p2.xy;
+            cloudUV0.x *= aspect;
+            cloudUV1.x *= aspect;
+            cloudUV1 = float2(-cloudUV1.y, cloudUV1.x);
+
+            float cloud0 = auxTexture.sample(linearSampler, fract(cloudUV0)).r;
+            float cloud1 = auxTexture.sample(linearSampler, fract(cloudUV1)).r;
+            float cloudBlend = cloud0 * cloud1;
+            cloudBlend = smoothstep(params.p0.y, params.p0.y + max(params.p0.z, 0.001), cloudBlend);
+
+            float blend = cloudBlend * params.p0.x;
+            if (params.p2.w > 0.5) {
+                blend *= opacityMaskSample(maskTexture, linearSampler, uv);
             }
 
-            destinationTexture.write(clamp(result, 0.0, 1.0), gid);
+            float3 colorStart = clamp(params.p3.rgb, 0.0, 1.0);
+            float3 colorEnd = clamp(params.flags.rgb, 0.0, 1.0);
+            float3 cloudColor = mix(colorEnd, colorStart, blend);
+            if (params.p3.w > 0.5) {
+                cloudColor *= cloud0 * cloud1;
+            }
+
+            int mode = int(round(params.p2.z));
+            float3 blended = applyImageBlend(mode, original.rgb, cloudColor);
+            result.rgb = mix(original.rgb, blended, clamp(blend, 0.0, 1.0));
+            if (params.flags.w > 0.5) {
+                result.a = clamp(blend, 0.0, 1.0);
+            }
+        } else if (effectType == 19) {
+            int rayMode = int(round(params.p0.x));
+            float speed = params.p0.y;
+            float smoothness = clamp(params.p0.z, 0.1, 1.0);
+            float intensity = max(params.p0.w, 0.0);
+            float2 shapeScale = max(params.p1.xy, float2(0.001));
+            float2 feather = clamp(params.p1.zw, float2(0.0), float2(0.5));
+            float radius = clamp(params.p2.x, 0.0, 1.0);
+            float noiseScale = max(params.p2.y, 0.0);
+            float noiseAmount = clamp(params.p2.z, 0.0, 1.0);
+            float exponent = max(params.p2.w, 0.2);
+            float2 fxCoord = uv;
+            float2 fxCoordRef = fxCoord;
+            float shaftMask = 1.0;
+
+            if (rayMode == 1) {
+                float2 rayDelta = fxCoord - float2(0.5);
+                fxCoord.x = atan2(rayDelta.y, rayDelta.x) / 6.28318530718 + 0.5;
+                fxCoord.y = smoothstep(radius, 1.0, length(rayDelta) * 2.0);
+                fxCoordRef = fxCoord;
+                shapeScale.x *= 4.0;
+                shaftMask *= smoothstep(0.50001, 0.5 - feather.y, abs(fxCoord.y - 0.5));
+            } else if (rayMode == 2) {
+                float2 rayDelta = fxCoord;
+                fxCoord.x = atan2(rayDelta.y, rayDelta.x) / 6.28318530718 * 4.0;
+                fxCoord.y = max(rayDelta.x, rayDelta.y);
+                fxCoord.y += auxTexture.sample(linearSampler, float2(fxCoord.x * 0.054111 * noiseScale, 0.0)).r * noiseAmount - noiseAmount * 0.5;
+                fxCoord.y = smoothstep(radius, 1.0, fxCoord.y);
+                fxCoordRef = fxCoord;
+                shapeScale.x *= 4.0;
+                shaftMask *= smoothstep(0.50001, 0.5 - feather.x, abs(fxCoord.x - 0.5));
+                shaftMask *= smoothstep(0.50001, 0.5 - feather.y, abs(fxCoord.y - 0.5));
+            } else {
+                fxCoordRef = fxCoord;
+                shaftMask *= smoothstep(0.50001, 0.5 - feather.x, abs(fxCoord.x - 0.5));
+                shaftMask *= smoothstep(0.50001, 0.5 - feather.y, abs(fxCoord.y - 0.5));
+            }
+
+            float grad = clamp(1.0 - fxCoord.y, 0.0, 1.0);
+            shaftMask *= grad;
+
+            float2 noiseUV0 = fxCoord * float2(0.054111 * shapeScale.x, 0.003111 * shapeScale.y);
+            float2 noiseUV1 = fxCoord * float2(0.07333 * shapeScale.x, 0.005967111 * shapeScale.y);
+            noiseUV0 += params.time * speed * float2(0.003, 0.000375111);
+            noiseUV1 -= params.time * speed * float2(0.0047111, 0.0007399);
+            float fx0 = auxTexture.sample(linearSampler, fract(noiseUV0)).r;
+            float fx1 = auxTexture.sample(linearSampler, fract(noiseUV1)).r;
+            float rays = pow(max(0.0, fx0 * fx1), exponent);
+            rays = smoothstep((1.0 - smoothness) * 0.29999, 0.3 + smoothness * 0.7, rays);
+
+            if (params.flags.w > 0.5) {
+                shaftMask *= opacityMaskSample(maskTexture, linearSampler, uv);
+            }
+
+            float coverage = clamp(rays * shaftMask, 0.0, 1.0);
+            float3 rayColor = mix(params.p3.rgb, params.flags.rgb, clamp(fxCoordRef.y, 0.0, 1.0));
+            int mode = int(round(params.p3.w));
+            float3 blended = applyImageBlend(mode, original.rgb, rayColor * intensity);
+            result.rgb = mix(original.rgb, blended, coverage);
+            result.a = max(original.a, coverage);
+        } else if (effectType == 20) {
+            float2 skewUV = uv;
+            if (params.flags.y < 0.5) {
+                skewUV.x -= (uv.y <= 0.5 ? params.p0.x : params.p0.y);
+                skewUV.y += (uv.x <= 0.5 ? params.p0.z : params.p0.w);
+            } else {
+                float2 vertexOffset = float2(
+                    uv.y <= 0.5 ? params.p0.x : params.p0.y,
+                    uv.x <= 0.5 ? params.p0.z : params.p0.w);
+                skewUV = uv - vertexOffset;
+            }
+
+            float inRange = 1.0;
+            if (params.flags.x > 0.5) {
+                skewUV = fract(skewUV);
+            } else {
+                float2 range = step(float2(0.0), skewUV) * step(skewUV, float2(1.0));
+                inRange = range.x * range.y;
+                skewUV = clamp(skewUV, 0.0, 1.0);
+            }
+            result = sourceTexture.sample(linearSampler, skewUV) * inRange;
+        } else if (effectType == 21) {
+            result = original;
+        } else if (effectType == 22) {
+            float brightness = params.p0.x;
+            float glow = params.p0.y;
+            float scale = params.p0.z;
+            float speed = params.p0.w;
+            float timeValue = params.time * speed + params.p1.x;
+            float distortion = params.p1.y;
+            float chromatic = params.p1.z;
+            int mode = int(round(params.p1.w));
+            float aspect = outputSize.x / max(outputSize.y, 1.0);
+            float2 coord = uv * float2(aspect, 1.0) * scale;
+            float2 shift = float2(
+                hash21(coord * 13.7 + timeValue * 0.17),
+                hash21(coord * 9.3 - timeValue * 0.13)) - 0.5;
+            float2 sampleCoord = coord + shift * distortion * 0.18;
+            float c0 = auxTexture.sample(linearSampler, fract(sampleCoord + float2(-0.01 * chromatic, 0.0))).r;
+            float c1 = auxTexture.sample(linearSampler, fract(sampleCoord)).r;
+            float c2 = auxTexture.sample(linearSampler, fract(sampleCoord + float2(0.01 * chromatic, 0.0))).r;
+            float noise = auxTexture2.sample(linearSampler, fract(coord * 0.08 + timeValue * float2(0.004, 0.006))).r;
+            float lines = smoothstep(noise * 0.7, 1.0 - noise * 0.15, (c0 + c1 + c2) * 0.3333);
+            lines = clamp(lines + c1 * glow * 0.35, 0.0, 1.0);
+            float mask = params.p2.w > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0;
+            float3 causticColor = mix(params.p2.rgb, params.flags.rgb, noise) * brightness;
+            causticColor *= mix(float3(c1), float3(c0, c1, c2), clamp(chromatic, 0.0, 1.0));
+            float3 blended = applyImageBlend(mode, original.rgb, causticColor);
+            result.rgb = mix(original.rgb, blended, clamp(mask * lines, 0.0, 1.0));
+        } else if (effectType == 23) {
+            float direction = params.p0.x;
+            float scale = params.p0.y;
+            float speed = params.p0.z;
+            float delay = max(params.p0.w, 0.01);
+            float width = max(params.p1.x, 0.001);
+            float amount = params.p1.y;
+            float offset = params.p1.z;
+            float timeScale = params.p1.w;
+            float sdir = sin(-direction + 1.57079632679);
+            float cdir = cos(-direction + 1.57079632679);
+            float2 rotated = float2(uv.x * cdir - uv.y * sdir, uv.x * sdir + uv.y * cdir) * scale;
+            float timeOffset = params.flags.y > 0.5 ? auxTexture2.sample(linearSampler, uv).r * timeScale : 0.0;
+            float mode = params.flags.z;
+            if (mode > 0.5) {
+                rotated.x += offset + width * sin(speed * params.time + timeOffset);
+            } else {
+                rotated.x += offset + speed * (params.time + timeOffset);
+            }
+            float stripe = fract(rotated.x / max(scale * delay, 0.001)) * scale * delay;
+            float band = smoothstep(0.0, 0.18 * max(width, 0.2), stripe)
+                * (1.0 - smoothstep(0.55 * max(width, 0.2), max(width, 0.2), stripe));
+            float gradient = auxTexture.sample(linearSampler, fract(float2(stripe, rotated.y))).r;
+            float coverage = clamp(band * gradient * amount, 0.0, 1.0);
+            if (params.flags.x > 0.5) {
+                coverage *= opacityMaskSample(maskTexture, linearSampler, uv);
+            }
+            int blendMode = int(round(params.p2.w));
+            float3 shimmerColor = params.p2.rgb * max(gradient, 0.25);
+            float3 blended = applyImageBlend(blendMode, original.rgb, shimmerColor);
+            result.rgb = mix(original.rgb, blended, coverage);
+        } else if (effectType == 24) {
+            float samples = clamp(params.p1.z, 8.0, 128.0);
+            float gap = params.p0.x / (100.0 * samples);
+            float width = max(0.001, (1.0 - samples * gap) / samples);
+            float origin = params.p0.w;
+            float lengthValue = params.p0.z;
+            float alpha = params.p1.y;
+            int barStyle = int(round(params.p1.w));
+            float i = floor(uv.x * samples);
+            float x = i * (width + gap) + gap * 0.5;
+            float band = hash21(float2(i, floor(params.time * 20.0)));
+            band = clamp(0.18 + band * 0.82 + 0.18 * sin(params.time * (2.0 + i * 0.09)), 0.0, 1.0);
+            float height = band * lengthValue;
+            float y = origin;
+            if (barStyle == 1) {
+                height = min(params.p1.x, band);
+                y = max(0.0, band - params.p1.x);
+            } else if (barStyle == 2) {
+                y = 0.5 - height * 0.5;
+            }
+            float insideX = step(x, uv.x) * step(uv.x, x + width);
+            float insideY = step(y, 1.0 - uv.y) * step(1.0 - uv.y, y + height);
+            float solid = insideX * insideY;
+            float3 barColor = mix(params.p2.rgb, params.flags.rgb, uv.y);
+            float coverage = solid * alpha;
+            int blendMode = int(round(params.p3.y));
+            if (params.p3.x > 0.5) {
+                result = float4(barColor, coverage);
+            } else {
+                result.rgb = mix(original.rgb, applyImageBlend(blendMode, original.rgb, barColor), coverage);
+                result.a = max(original.a, coverage);
+            }
+        } else if (effectType == 25) {
+            float opacity = params.p0.x;
+            float brightness = params.p0.y;
+            float hue = params.p0.z;
+            float feather = params.p0.w;
+            float2 p0 = params.p1.xy;
+            float2 p1 = params.p1.zw;
+            float2 d0 = uv - p0;
+            float2 d1 = uv - p1;
+            float plume0 = exp(-dot(d0, d0) / max(params.p2.x * feather, 0.001));
+            float plume1 = exp(-dot(d1, d1) / max(params.p2.y * feather, 0.001));
+            float curl = sin((uv.x + uv.y + params.time * 0.15) * params.p3.z * 18.0);
+            float2 flow = float2(cos(params.p2.z), sin(params.p2.z)) * plume0
+                + float2(cos(params.p2.w), sin(params.p2.w)) * plume1;
+            flow += float2(curl, -curl) * 0.015;
+            float2 sampleUV = clamp(uv - flow * opacity * 0.03, 0.0, 1.0);
+            result = sourceTexture.sample(linearSampler, sampleUV);
+            float plume = clamp((plume0 + plume1) * (0.65 + 0.35 * hash21(uv * outputSize * 0.05 + params.time)), 0.0, 1.0);
+            float3 fluidColor = float3(
+                0.45 + 0.45 * sin(6.2831853 * (params.p0.z + 0.00)),
+                0.45 + 0.45 * sin(6.2831853 * (params.p0.z + 0.33)),
+                0.45 + 0.45 * sin(6.2831853 * (params.p0.z + 0.66)));
+            result.rgb = screenBlend(result.rgb, fluidColor * brightness * plume);
+            result = mix(sourceTexture.sample(linearSampler, uv), result, clamp(opacity, 0.0, 1.0));
+        } else if (effectType == 26) {
+            float2 scale = max(abs(params.p0.xy), float2(0.001));
+            float2 speed = params.p0.zw;
+            float2 scroll = sign(speed) * speed * speed * params.time;
+            float2 sampleUV = fract((uv + scroll) * scale);
+            result = sourceTexture.sample(linearSampler, sampleUV);
         }
-        """
+
+        result = clamp(result, 0.0, 1.0);
+        if (params.reserved > 0.5) {
+            result.rgb *= result.a;
+        }
+        destinationTexture.write(result, gid);
+    }
+    """
 }
 
 struct SceneProcessedImageView: View {
@@ -969,7 +1302,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ view: MTKView, context: Context) {
+        func updateNSView(_ view: MTKView, context: Context) {
         context.coordinator.update(
             image: image,
             baseMaskImage: baseMaskImage,
@@ -1186,8 +1519,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 canUseDirectMetalVHSPath(),
                 ensureSourceTexture(for: image),
                 let sourceTexture,
-                let parameters = makeVHSParameters(
-                    effects: effects, time: time, outputSize: drawableSize),
+                let parameters = makeVHSParameters(effects: effects, time: time, outputSize: drawableSize),
                 let renderer = ensureVHSRenderer(),
                 renderer.encode(
                     commandBuffer: commandBuffer,
@@ -1212,8 +1544,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 canUseDirectMetalIrisPath(),
                 ensureSourceTexture(for: image),
                 let sourceTexture,
-                let parameters = makeIrisParameters(
-                    effects: effects, time: time, outputSize: drawableSize),
+                let parameters = makeIrisParameters(effects: effects, time: time, outputSize: drawableSize),
                 let renderer = ensureIrisRenderer(),
                 renderer.encode(
                     commandBuffer: commandBuffer,
@@ -1268,7 +1599,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
         private func canUseDirectMetalShakePath() -> Bool {
             guard baseMaskImage == nil, copyBackground == false else { return false }
-            let activeEffects = effects.filter(\.visible)
+            let activeEffects = effects.filter { $0.isVisible(settings: settings) }
             guard !activeEffects.isEmpty else { return false }
             return activeEffects.allSatisfy { effect in
                 effect.kind == .shake || effect.source.lowercased().contains("shake")
@@ -1277,7 +1608,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
         private func canUseDirectMetalWaterPath() -> Bool {
             guard baseMaskImage == nil, copyBackground == false else { return false }
-            let activeEffects = effects.filter(\.visible)
+            let activeEffects = effects.filter { $0.isVisible(settings: settings) }
             guard !activeEffects.isEmpty else { return false }
             return activeEffects.allSatisfy { effect in
                 effect.kind == .water || effect.kind == .waterFlow
@@ -1287,7 +1618,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
         private func canUseDirectMetalVHSPath() -> Bool {
             guard baseMaskImage == nil, copyBackground == false else { return false }
-            let activeEffects = effects.filter(\.visible)
+            let activeEffects = effects.filter { $0.isVisible(settings: settings) }
             guard !activeEffects.isEmpty else { return false }
             return activeEffects.allSatisfy { effect in
                 effect.kind == .vhs || effect.source.lowercased().contains("vhs")
@@ -1296,7 +1627,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
         private func canUseDirectMetalIrisPath() -> Bool {
             guard baseMaskImage == nil, copyBackground == false else { return false }
-            let activeEffects = effects.filter(\.visible)
+            let activeEffects = effects.filter { $0.isVisible(settings: settings) }
             guard !activeEffects.isEmpty else { return false }
             return activeEffects.allSatisfy { effect in
                 effect.kind == .iris || effect.source.lowercased().contains("iris")
@@ -1305,7 +1636,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
         private func canUseNativeMetalEffectStack() -> Bool {
             guard copyBackground == false else { return false }
-            let activeEffects = effects.filter(\.visible)
+            let activeEffects = effects.filter { $0.isVisible(settings: settings) }
             guard !activeEffects.isEmpty || baseMaskImage != nil else { return false }
             return activeEffects.allSatisfy { effect in
                 nativeMetalEffectType(for: effect) != nil
@@ -1318,6 +1649,27 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             switch effect.kind {
             case .shake:
                 return .shake
+            case .spin:
+                let source = effect.source.lowercased()
+                if source.contains("rotate3d") {
+                    return .shake
+                }
+                if source.contains("rotate2d") {
+                    return .rotate2D
+                }
+                return nil
+            case .generic:
+                let source = effect.source.lowercased()
+                if source.contains("clouds") || source.contains("cloudmotion") {
+                    return .clouds
+                }
+                if source.contains("skew") {
+                    return .skew
+                }
+                if let inferred = nativeMetalEffectTypeFromShaderPasses(for: effect) {
+                    return inferred
+                }
+                return nil
             case .pulse:
                 return .pulse
             case .water, .waterFlow:
@@ -1334,21 +1686,92 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 return .filmGrain
             case .shine:
                 return .shine
-            case .godRays, .lightShafts:
+            case .godRays:
                 return .godRays
+            case .lightShafts:
+                return .lightShafts
             case .iris:
                 return .iris
             case .refraction:
                 return .refraction
+            case .scroll:
+                return .scroll
             case .blend:
                 return .blend
             case .chromatic:
                 return .chromatic
             case .contrast:
                 return .contrast
+            case .skew:
+                return .skew
+            case .caustics:
+                return .caustics
+            case .shimmer:
+                return .shimmer
+            case .audioBar:
+                return .audioBar
+            case .fluidSimulation:
+                return .fluidSimulation
             default:
                 return nil
             }
+        }
+
+        private func nativeMetalEffectTypeFromShaderPasses(for effect: SceneEffectInstance)
+            -> SceneMetalEffectStackRenderer.EffectType?
+        {
+            guard effect.hasAuthoritativeShaderPasses else { return nil }
+            var resolvedTypes: [SceneMetalEffectStackRenderer.EffectType] = []
+            for runtimePass in effect.shaderPasses {
+                let type: SceneMetalEffectStackRenderer.EffectType?
+                switch runtimePass.mslTranslation.kind {
+                case .genericImage:
+                    type = .genericImage
+                case .blend:
+                    type = .blend
+                case .waterFlow, .water:
+                    type = .water
+                case .blur:
+                    type = .blur
+                case .shake:
+                    type = .shake
+                case .vhs:
+                    type = .vhs
+                case .foliage:
+                    type = .foliage
+                case .iris:
+                    type = .iris
+                case .refraction, .depthParallax:
+                    type = .refraction
+                case .godRays:
+                    type = .godRays
+                case .localContrast:
+                    type = .contrast
+                case .tint:
+                    type = .tint
+                case .shine:
+                    type = .shine
+                case .chromaticAberration:
+                    type = .chromatic
+                case .caustics:
+                    type = .caustics
+                case .shimmer:
+                    type = .shimmer
+                case .audioBar:
+                    type = .audioBar
+                case .fluidSimulation:
+                    type = .fluidSimulation
+                case .scroll:
+                    type = .scroll
+                case .unsupported, .missingStage, .xray:
+                    type = nil
+                }
+                guard let type else { return nil }
+                resolvedTypes.append(type)
+            }
+            guard !resolvedTypes.isEmpty else { return nil }
+            let first = resolvedTypes[0]
+            return resolvedTypes.allSatisfy { $0 == first } ? first : nil
         }
 
         private func ensureShakeRenderer() -> SceneMetalShakeRenderer? {
@@ -1408,14 +1831,12 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             outputSize: CGSize,
             renderer: SceneMetalEffectStackRenderer
         ) -> Bool {
-            let activeEffects = effects.filter(\.visible)
+            let activeEffects = effects.filter { $0.isVisible(settings: settings) }
             let hasBaseMask = baseMaskImage != nil
             let totalPassCount = activeEffects.count + (hasBaseMask ? 1 : 0)
             guard totalPassCount > 0,
-                let pingPongA = temporaryTexture(
-                    matching: destinationTexture, outputSize: outputSize, slot: 0),
-                let pingPongB = temporaryTexture(
-                    matching: destinationTexture, outputSize: outputSize, slot: 1),
+                let pingPongA = temporaryTexture(matching: destinationTexture, outputSize: outputSize, slot: 0),
+                let pingPongB = temporaryTexture(matching: destinationTexture, outputSize: outputSize, slot: 1),
                 let white = fallbackWhiteTexture(),
                 let transparent = fallbackTransparentTexture()
             else {
@@ -1438,15 +1859,18 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     index == activeEffects.count - 1 && !hasBaseMask
                     ? destinationTexture
                     : (useFirstPingPong ? pingPongA : pingPongB)
-                guard
-                    renderer.encode(
-                        commandBuffer: commandBuffer,
-                        sourceTexture: currentTexture,
-                        auxTexture: resources.aux,
-                        auxTexture2: resources.aux2,
-                        maskTexture: resources.mask,
-                        destinationTexture: destination,
-                        parameters: parameters)
+                var encodeParameters = parameters
+                if index == activeEffects.count - 1 && !hasBaseMask {
+                    encodeParameters.reserved = 1
+                }
+                guard renderer.encode(
+                    commandBuffer: commandBuffer,
+                    sourceTexture: currentTexture,
+                    auxTexture: resources.aux,
+                    auxTexture2: resources.aux2,
+                    maskTexture: resources.mask,
+                    destinationTexture: destination,
+                    parameters: encodeParameters)
                 else {
                     return false
                 }
@@ -1462,6 +1886,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                         Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
                     time: Float(time),
                     effectType: SceneMetalEffectStackRenderer.EffectType.baseMask.rawValue)
+                parameters.reserved = 1
                 parameters.flags.x = 1
                 guard let mask = texture(from: baseMaskImage),
                     renderer.encode(
@@ -1539,38 +1964,61 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             let aux2: MTLTexture?
             let mask: MTLTexture?
 
-            switch effect.kind {
-            case .shake:
+            switch nativeMetalEffectType(for: effect) {
+            case .shake?:
                 aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFlowTexture()
                 aux2 = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackPhaseTexture()
-                mask =
-                    texture(from: effectTextureImage(effect, at: 3) ?? effect.primaryMaskImage)
-                    ?? whiteTexture
-            case .water, .waterFlow:
-                aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFlowTexture()
-                aux2 = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackPhaseTexture()
-                mask = texture(from: effect.primaryMaskImage) ?? whiteTexture
-            case .foliage:
-                aux =
-                    texture(from: effectTextureImage(effect, at: 2))
-                    ?? fallbackFoliageNoiseTexture()
-                aux2 = fallbackPhaseTexture()
-                mask =
-                    texture(from: effectTextureImage(effect, at: 1) ?? effect.primaryMaskImage)
-                    ?? whiteTexture
-            case .blur, .tint, .pulse, .godRays:
+                mask = texture(from: effectTextureImage(effect, at: 3) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .rotate2D?:
                 aux = transparentTexture
                 aux2 = fallbackPhaseTexture()
-                mask =
-                    texture(
-                        from: effectTextureImage(effect, at: 1) ?? effectTextureImage(effect, at: 2)
-                            ?? effect.primaryMaskImage) ?? whiteTexture
-            case .blend:
+                mask = texture(from: effectTextureImage(effect, at: 1) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .clouds?:
+                aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFoliageNoiseTexture()
+                aux2 = fallbackPhaseTexture()
+                mask = texture(from: effectTextureImage(effect, at: 2) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .skew?, .genericImage?, .audioBar?, .fluidSimulation?, .scroll?:
+                aux = transparentTexture
+                aux2 = fallbackPhaseTexture()
+                mask = whiteTexture
+            case .caustics?:
+                aux = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackFoliageNoiseTexture()
+                aux2 =
+                    texture(from: effectTextureImage(effect, at: 3) ?? effectTextureImage(effect, at: 4))
+                    ?? fallbackFoliageNoiseTexture()
+                mask = texture(from: effectTextureImage(effect, at: 1) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .shimmer?:
+                aux = texture(from: effectTextureImage(effect, at: 3)) ?? fallbackFoliageNoiseTexture()
+                aux2 = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackPhaseTexture()
+                mask = texture(from: effectTextureImage(effect, at: 1) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .water?:
+                aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFlowTexture()
+                aux2 = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackPhaseTexture()
+                mask = texture(from: effect.primaryMaskImage) ?? whiteTexture
+            case .foliage?:
+                aux = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackFoliageNoiseTexture()
+                aux2 = fallbackPhaseTexture()
+                mask = texture(from: effectTextureImage(effect, at: 1) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .blur?, .tint?, .pulse?, .godRays?:
+                aux = transparentTexture
+                aux2 = fallbackPhaseTexture()
+                mask = texture(
+                    from: effectTextureImage(effect, at: 1) ?? effectTextureImage(effect, at: 2)
+                        ?? effect.primaryMaskImage) ?? whiteTexture
+            case .lightShafts?:
+                aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFoliageNoiseTexture()
+                aux2 = texture(from: effectTextureImage(effect, at: 2)) ?? transparentTexture
+                mask = texture(from: effectTextureImage(effect, at: 3) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .blend?:
                 aux = texture(from: effectTextureImage(effect, at: 1)) ?? transparentTexture
                 aux2 = fallbackPhaseTexture()
-                mask = texture(from: effect.primaryMaskImage) ?? whiteTexture
-            case .refraction:
+                mask = texture(from: effectTextureImage(effect, at: 7) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .refraction?:
                 aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFlowTexture()
+                aux2 = fallbackPhaseTexture()
+                mask = texture(from: effectTextureImage(effect, at: 2) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .chromatic?, .contrast?, .filmGrain?, .shine?, .iris?:
+                aux = transparentTexture
                 aux2 = fallbackPhaseTexture()
                 mask = texture(from: effect.primaryMaskImage) ?? whiteTexture
             default:
@@ -1598,29 +2046,17 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
             switch effectType {
             case .shake:
-                let friction = effect.vector(
-                    ["friction"], fallback: [1, 1], at: metalTime, settings: settings)
-                let bounds = effect.vector(
-                    ["bounds"], fallback: [0, 1], at: metalTime, settings: settings)
+                let friction = effect.vector(["friction"], fallback: [1, 1], at: metalTime, settings: settings)
+                let bounds = effect.vector(["bounds"], fallback: [0, 1], at: metalTime, settings: settings)
                 parameters.p0 = SIMD4<Float>(
-                    Float(
-                        effect.double(
-                            ["speed", "frequency", "rate"], fallback: 1, at: metalTime,
-                            settings: settings)),
-                    Float(
-                        effect.double(
-                            ["amp", "amplitude", "strength", "shake"], fallback: 0.1, at: metalTime,
-                            settings: settings)),
+                    Float(effect.double(["speed", "frequency", "rate"], fallback: 1, at: metalTime, settings: settings)),
+                    Float(effect.double(["amp", "amplitude", "strength", "shake"], fallback: 0.1, at: metalTime, settings: settings)),
                     Float(max(0.01, friction.value(at: 0, fallback: 1))),
                     Float(max(0.01, friction.value(at: 1, fallback: 1))))
                 parameters.p1 = SIMD4<Float>(
                     Float(bounds.value(at: 0, fallback: 0)),
                     Float(bounds.value(at: 1, fallback: 1)),
-                    Float(
-                        effect.double(
-                            ["directionmode", "direction_mode", "direction"], fallback: 0,
-                            at: metalTime, settings: settings
-                        ).rounded()),
+                    Float(effect.double(["directionmode", "direction_mode", "direction"], fallback: 0, at: metalTime, settings: settings).rounded()),
                     0)
                 parameters.flags = SIMD4<Float>(
                     hasEffectTexture(effect, at: 2) ? 1 : 0,
@@ -1629,19 +2065,9 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     0)
             case .water:
                 parameters.p0 = SIMD4<Float>(
-                    Float(
-                        effect.double(
-                            ["speed", "flowspeed"], fallback: 1, at: metalTime, settings: settings)),
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["strength", "amount", "amp", "flowamp"], fallback: 0.18,
-                                at: metalTime, settings: settings), 0.01, 2)),
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["phasescale", "scale"], fallback: 1, at: metalTime,
-                                settings: settings), 0.05, 8)),
+                    Float(effect.double(["speed", "flowspeed"], fallback: 1, at: metalTime, settings: settings)),
+                    Float(clamp(effect.double(["strength", "amount", "amp", "flowamp"], fallback: 0.18, at: metalTime, settings: settings), 0.01, 2)),
+                    Float(clamp(effect.double(["phasescale", "scale"], fallback: 1, at: metalTime, settings: settings), 0.05, 8)),
                     0)
                 parameters.flags = SIMD4<Float>(
                     hasEffectTexture(effect, at: 2) ? 1 : 0,
@@ -1649,36 +2075,17 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     0,
                     0)
             case .pulse:
-                let bounds = effect.vector(
-                    ["bounds"], fallback: [0, 1], at: metalTime, settings: settings)
-                let low = normalizedRGB(
-                    effect.vector(
-                        ["tintlow", "colorlow"], fallback: [1, 1, 1], at: metalTime,
-                        settings: settings))
-                let high = normalizedRGB(
-                    effect.vector(
-                        ["tinthigh", "colorhigh"], fallback: [1, 1, 1], at: metalTime,
-                        settings: settings))
+                let bounds = effect.vector(["bounds"], fallback: [0, 1], at: metalTime, settings: settings)
+                let low = normalizedRGB(effect.vector(["tintlow", "colorlow"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                let high = normalizedRGB(effect.vector(["tinthigh", "colorhigh"], fallback: [1, 1, 1], at: metalTime, settings: settings))
                 parameters.p0 = SIMD4<Float>(
-                    Float(
-                        effect.double(
-                            ["speed", "frequency"], fallback: 3, at: metalTime, settings: settings)),
-                    Float(
-                        effect.double(
-                            ["amount", "strength"], fallback: 1, at: metalTime, settings: settings)),
+                    Float(effect.double(["speed", "frequency"], fallback: 3, at: metalTime, settings: settings)),
+                    Float(effect.double(["amount", "strength"], fallback: 1, at: metalTime, settings: settings)),
                     Float(effect.double(["phase"], fallback: 0, at: metalTime, settings: settings)),
-                    Float(
-                        max(
-                            0.01,
-                            effect.double(["power"], fallback: 1, at: metalTime, settings: settings)
-                        )))
+                    Float(max(0.01, effect.double(["power"], fallback: 1, at: metalTime, settings: settings))))
                 parameters.p1 = SIMD4<Float>(
-                    Float(
-                        effect.double(
-                            ["noiseamount"], fallback: 0, at: metalTime, settings: settings)),
-                    Float(
-                        effect.double(
-                            ["noisespeed"], fallback: 0.5, at: metalTime, settings: settings)),
+                    Float(effect.double(["noiseamount"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(effect.double(["noisespeed"], fallback: 0.5, at: metalTime, settings: settings)),
                     Float(bounds.value(at: 0, fallback: 0)),
                     Float(bounds.value(at: 1, fallback: 1)))
                 parameters.p2 = SIMD4<Float>(
@@ -1693,34 +2100,14 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     effect.bool(["pulsealpha"], fallback: false) ? 1 : 0)
             case .foliage:
                 parameters.p0 = SIMD4<Float>(
-                    Float(
-                        effect.double(
-                            ["strength", "amount"], fallback: 0.4, at: metalTime, settings: settings
-                        )),
-                    Float(
-                        effect.double(["ratio"], fallback: 0.3, at: metalTime, settings: settings)),
-                    Float(
-                        effect.double(
-                            ["speeduv", "speed"], fallback: 5, at: metalTime, settings: settings)),
-                    Float(
-                        effect.double(["phase"], fallback: 0.5, at: metalTime, settings: settings)))
+                    Float(effect.double(["strength", "amount"], fallback: 0.4, at: metalTime, settings: settings)),
+                    Float(effect.double(["ratio"], fallback: 0.3, at: metalTime, settings: settings)),
+                    Float(effect.double(["speeduv", "speed"], fallback: 5, at: metalTime, settings: settings)),
+                    Float(effect.double(["phase"], fallback: 0.5, at: metalTime, settings: settings)))
                 parameters.p1 = SIMD4<Float>(
-                    Float(
-                        effect.double(
-                            ["scrolldirection", "direction"], fallback: 0, at: metalTime,
-                            settings: settings)),
-                    Float(
-                        max(
-                            0.005,
-                            abs(
-                                effect.double(
-                                    ["scale", "noisescale"], fallback: 0.05, at: metalTime,
-                                    settings: settings)))),
-                    Float(
-                        max(
-                            0.01,
-                            effect.double(["power"], fallback: 1, at: metalTime, settings: settings)
-                        )),
+                    Float(effect.double(["scrolldirection", "direction"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(max(0.005, abs(effect.double(["scale", "noisescale"], fallback: 0.05, at: metalTime, settings: settings)))),
+                    Float(max(0.01, effect.double(["power"], fallback: 1, at: metalTime, settings: settings))),
                     0)
                 parameters.flags = SIMD4<Float>(
                     hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0,
@@ -1729,21 +2116,11 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     0)
             case .blur:
                 parameters.p0 = SIMD4<Float>(
-                    Float(
-                        max(
-                            0.25,
-                            effect.double(
-                                ["radius", "sigma", "blur", "strength", "amount"], fallback: 6,
-                                at: metalTime, settings: settings))),
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["opacity", "alpha", "multiply"], fallback: 1, at: metalTime,
-                                settings: settings), 0, 1)),
+                    Float(max(0.25, effect.double(["radius", "sigma", "blur", "strength", "amount"], fallback: 6, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["opacity", "alpha", "multiply"], fallback: 1, at: metalTime, settings: settings), 0, 1)),
                     0,
                     0)
-                parameters.flags.x =
-                    hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0
+                parameters.flags.x = hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0
             case .tint:
                 let color = normalizedRGB(
                     effect.vector(
@@ -1751,88 +2128,52 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                         fallback: [1, 0, 0],
                         at: metalTime,
                         settings: settings))
-                let blendMode =
-                    effect.hasValue(["blendmode"])
+                let blendMode = effect.hasValue(["blendmode"])
                     ? effect.double(["blendmode"], fallback: 30, at: metalTime, settings: settings)
                     : shaderBlendMode(for: effect, fallback: 30)
                 parameters.p0 = SIMD4<Float>(
                     Float(color.x),
                     Float(color.y),
                     Float(color.z),
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["opacity", "amount", "strength", "alpha", "blendalpha"],
-                                fallback: 1,
-                                at: metalTime,
-                                settings: settings),
-                            0,
-                            1)))
+                    Float(clamp(
+                        effect.double(
+                            ["opacity", "amount", "strength", "alpha", "blendalpha"],
+                            fallback: 1,
+                            at: metalTime,
+                            settings: settings),
+                        0,
+                        1)))
                 parameters.p1.x = Float(blendMode.rounded())
                 parameters.flags = SIMD4<Float>(
                     hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0,
-                    effect.bool(["invertmask", "maskinvert", "inversemask"], fallback: false)
-                        ? 1 : 0,
+                    effect.bool(["invertmask", "maskinvert", "inversemask"], fallback: false) ? 1 : 0,
                     0,
                     0)
             case .vhs:
                 parameters.p0 = SIMD4<Float>(
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["noisealpha", "noise", "grain"], fallback: 0.08, at: metalTime,
-                                settings: settings), 0, 0.3)),
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["saturation"], fallback: 0.85, at: metalTime, settings: settings),
-                            0, 2.5)),
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["contrast"], fallback: 1.08, at: metalTime, settings: settings),
-                            0.2, 3)),
+                    Float(clamp(effect.double(["noisealpha", "noise", "grain"], fallback: 0.08, at: metalTime, settings: settings), 0, 0.3)),
+                    Float(clamp(effect.double(["saturation"], fallback: 0.85, at: metalTime, settings: settings), 0, 2.5)),
+                    Float(clamp(effect.double(["contrast"], fallback: 1.08, at: metalTime, settings: settings), 0.2, 3)),
                     0)
             case .filmGrain:
                 parameters.p0 = SIMD4<Float>(
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["amount", "strength", "intensity", "noisealpha", "grain"],
-                                fallback: 0.12, at: metalTime, settings: settings)
-                                * settings.overlayStrength, 0, 0.6)),
-                    Float(
-                        max(
-                            0.25,
-                            effect.double(
-                                ["scale", "size"], fallback: 1, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["amount", "strength", "intensity", "noisealpha", "grain"], fallback: 0.12, at: metalTime, settings: settings) * settings.overlayStrength, 0, 0.6)),
+                    Float(max(0.25, effect.double(["scale", "size"], fallback: 1, at: metalTime, settings: settings))),
                     0,
                     0)
             case .shine:
                 parameters.p0 = SIMD4<Float>(
-                    Float(
-                        max(
-                            1,
-                            effect.double(
-                                ["radius", "size", "blurradius"], fallback: 8, at: metalTime,
-                                settings: settings))),
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["strength", "intensity", "amount"], fallback: 0.4, at: metalTime,
-                                settings: settings) * settings.overlayStrength, 0, 2)),
+                    Float(max(1, effect.double(["radius", "size", "blurradius"], fallback: 8, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["strength", "intensity", "amount"], fallback: 0.4, at: metalTime, settings: settings) * settings.overlayStrength, 0, 2)),
                     0,
                     0)
             case .iris:
                 let offset = irisOffset(effect: effect, time: metalTime, outputSize: outputSize)
                 parameters.p0 = SIMD4<Float>(offset.x, offset.y, 0, 0)
-                parameters.flags.x =
-                    hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0
+                parameters.flags.x = hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0
             case .refraction:
-                let scale = effect.vector(
-                    ["scale"], fallback: [1, 1], at: metalTime, settings: settings)
-                let strength = effect.double(
-                    ["strength"], fallback: 0.08, at: metalTime, settings: settings)
+                let scale = effect.vector(["scale"], fallback: [1, 1], at: metalTime, settings: settings)
+                let strength = effect.double(["strength"], fallback: 0.08, at: metalTime, settings: settings)
                 let signed = strength >= 0 ? 1.0 : -1.0
                 let magnitude = pow(abs(strength), 2) * 0.9 * signed
                 parameters.p0 = SIMD4<Float>(
@@ -1840,32 +2181,52 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     Float(magnitude),
                     Float(max(0.01, scale.value(at: 0, fallback: 1))),
                     Float(max(0.01, scale.value(at: 1, fallback: scale.value(at: 0, fallback: 1)))))
-                parameters.flags.x = effect.primaryMaskImage == nil ? 0 : 1
+                parameters.flags.x = hasEffectTexture(effect, at: 2) || effect.primaryMaskImage != nil ? 1 : 0
+            case .scroll:
+                let scale = effect.vector(["repeat", "scale"], fallback: [1, 1], at: metalTime, settings: settings)
+                let speedVector = effect.vector(
+                    ["speed", "speeduv", "velocity"], fallback: [0, 0], at: metalTime,
+                    settings: settings)
+                let speedX =
+                    effect.hasValue(["speedx", "scrollx"])
+                    ? effect.double(["speedx", "scrollx"], fallback: 0, at: metalTime, settings: settings)
+                    : speedVector.value(at: 0, fallback: 0)
+                let speedY =
+                    effect.hasValue(["speedy", "scrolly"])
+                    ? effect.double(["speedy", "scrolly"], fallback: 0, at: metalTime, settings: settings)
+                    : speedVector.value(at: 1, fallback: 0)
+                parameters.p0 = SIMD4<Float>(
+                    Float(max(0.001, abs(scale.value(at: 0, fallback: 1)))),
+                    Float(max(0.001, abs(scale.value(at: 1, fallback: 1)))),
+                    Float(speedX),
+                    Float(speedY))
             case .blend:
                 let alpha = clamp(
-                    effect.double(
-                        ["alphamultiply", "alpha", "opacity"], fallback: 1, at: metalTime,
-                        settings: settings)
-                        * effect.double(
-                            ["multiply"], fallback: 1, at: metalTime, settings: settings),
+                    effect.double(["alphamultiply", "alpha", "opacity"], fallback: 1, at: metalTime, settings: settings)
+                    * effect.double(["multiply"], fallback: 1, at: metalTime, settings: settings),
                     0,
                     1)
+                let transformUV = effect.bool(["transformuv"], fallback: false)
+                let transformRepeat = effect.double(["transformrepeat"], fallback: 0, at: metalTime, settings: settings)
+                let blendOffset = effect.vector(["blendoffset"], fallback: [0, 0], at: metalTime, settings: settings)
                 parameters.p0 = SIMD4<Float>(
                     Float(alpha),
-                    Float(
-                        effect.double(["blendmode"], fallback: 0, at: metalTime, settings: settings)
-                            .rounded()),
+                    Float(effect.double(["blendmode"], fallback: 0, at: metalTime, settings: settings).rounded()),
                     0,
                     0)
-                parameters.flags.x = effect.primaryMaskImage == nil ? 0 : 1
+                parameters.p1 = SIMD4<Float>(
+                    Float(blendOffset.value(at: 0, fallback: 0)),
+                    Float(blendOffset.value(at: 1, fallback: 0)),
+                    Float(effect.double(["blendangle"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(max(0.001, effect.double(["blendscale"], fallback: 1, at: metalTime, settings: settings))))
+                parameters.flags = SIMD4<Float>(
+                    hasEffectTexture(effect, at: 7) || effect.primaryMaskImage != nil ? 1 : 0,
+                    transformUV ? 1 : 0,
+                    Float(transformRepeat.rounded()),
+                    0)
             case .chromatic:
-                let direction = effect.vector(
-                    ["direction", "offset"], fallback: [1, 0], at: metalTime, settings: settings)
-                let amount = max(
-                    0,
-                    effect.double(
-                        ["amount", "strength", "scale"], fallback: 2, at: metalTime,
-                        settings: settings))
+                let direction = effect.vector(["direction", "offset"], fallback: [1, 0], at: metalTime, settings: settings)
+                let amount = max(0, effect.double(["amount", "strength", "scale"], fallback: 2, at: metalTime, settings: settings))
                 parameters.p0 = SIMD4<Float>(
                     Float(direction.value(at: 0, fallback: 1) * amount),
                     Float(direction.value(at: 1, fallback: 0) * amount),
@@ -1873,53 +2234,190 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     0)
             case .contrast:
                 parameters.p0 = SIMD4<Float>(
-                    Float(
-                        max(
-                            0,
-                            effect.double(
-                                ["amount", "strength", "contrast"], fallback: 1, at: metalTime,
-                                settings: settings))),
-                    Float(
-                        max(
-                            1,
-                            effect.double(
-                                ["radius", "blur", "scale"],
-                                fallback: min(outputSize.width, outputSize.height) * 0.08,
-                                at: metalTime, settings: settings))),
+                    Float(max(0, effect.double(["amount", "strength", "contrast"], fallback: 1, at: metalTime, settings: settings))),
+                    Float(max(1, effect.double(["radius", "blur", "scale"], fallback: min(outputSize.width, outputSize.height) * 0.08, at: metalTime, settings: settings))),
                     0,
                     0)
             case .godRays:
-                let center = effect.vector(
-                    ["center", "position", "sourceposition"], fallback: [0.5, 0.5], at: metalTime,
-                    settings: settings)
+                let center = effect.vector(["center", "position", "sourceposition"], fallback: [0.5, 0.5], at: metalTime, settings: settings)
                 parameters.p0 = SIMD4<Float>(
                     Float(clamp(center.value(at: 0, fallback: 0.5), 0, 1)),
                     Float(clamp(center.value(at: 1, fallback: 0.5), 0, 1)),
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["decay"], fallback: 0.92, at: metalTime, settings: settings), 0.5,
-                            0.99)),
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["strength", "intensity", "exposure"], fallback: 0.45,
-                                at: metalTime, settings: settings) * settings.overlayStrength, 0, 2)
-                    ))
+                    Float(clamp(effect.double(["decay"], fallback: 0.92, at: metalTime, settings: settings), 0.5, 0.99)),
+                    Float(clamp(effect.double(["strength", "intensity", "exposure"], fallback: 0.45, at: metalTime, settings: settings) * settings.overlayStrength, 0, 2)))
                 parameters.p1 = SIMD4<Float>(
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["raylength", "length"], fallback: settings.rayBlur, at: metalTime,
-                                settings: settings), 0.05, 2)),
-                    Float(
-                        clamp(
-                            effect.double(
-                                ["raythreshold", "threshold"], fallback: 0.45, at: metalTime,
-                                settings: settings), 0, 1)),
+                    Float(clamp(effect.double(["raylength", "length"], fallback: settings.rayBlur, at: metalTime, settings: settings), 0.05, 2)),
+                    Float(clamp(effect.double(["raythreshold", "threshold"], fallback: 0.45, at: metalTime, settings: settings), 0, 1)),
                     0,
                     0)
                 parameters.flags.x = effect.primaryMaskImage == nil ? 0 : 1
+            case .lightShafts:
+                let scale = effect.vector(["rayscale", "scale"], fallback: [0.5, 0.1], at: metalTime, settings: settings)
+                let feather = effect.vector(["rayfeather", "feather"], fallback: [0.05, 0.2], at: metalTime, settings: settings)
+                let colorStart = normalizedRGB(effect.vector(["colorastart", "colorstart", "color"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                let colorEnd = normalizedRGB(effect.vector(["colorend", "colorbend"], fallback: [0.5, 0.8, 1], at: metalTime, settings: settings))
+                parameters.p0 = SIMD4<Float>(
+                    Float(effect.double(["raymode"], fallback: 0, at: metalTime, settings: settings).rounded()),
+                    Float(effect.double(["rayspeed", "speed"], fallback: 0.2, at: metalTime, settings: settings)),
+                    Float(clamp(effect.double(["raysmoothness", "smoothness"], fallback: 0.75, at: metalTime, settings: settings), 0.1, 1)),
+                    Float(clamp(effect.double(["colorwintensity", "intensity"], fallback: 1, at: metalTime, settings: settings) * settings.overlayStrength, 0, 10)))
+                parameters.p1 = SIMD4<Float>(
+                    Float(max(0.001, scale.value(at: 0, fallback: 0.5))),
+                    Float(max(0.001, scale.value(at: 1, fallback: 0.1))),
+                    Float(clamp(feather.value(at: 0, fallback: 0.05), 0, 0.5)),
+                    Float(clamp(feather.value(at: 1, fallback: 0.2), 0, 0.5)))
+                parameters.p2 = SIMD4<Float>(
+                    Float(clamp(effect.double(["rayradius", "radius"], fallback: 0.2, at: metalTime, settings: settings), 0, 1)),
+                    Float(clamp(effect.double(["noisescale"], fallback: 1, at: metalTime, settings: settings), 0, 5)),
+                    Float(clamp(effect.double(["noiseamount"], fallback: 0.33, at: metalTime, settings: settings), 0, 1)),
+                    Float(clamp(effect.double(["colorwexponent", "exponent"], fallback: 1, at: metalTime, settings: settings), 0.2, 2)))
+                parameters.p3 = SIMD4<Float>(
+                    Float(colorStart.x),
+                    Float(colorStart.y),
+                    Float(colorStart.z),
+                    Float(effect.double(["blendmode"], fallback: 31, at: metalTime, settings: settings).rounded()))
+                parameters.flags = SIMD4<Float>(
+                    Float(colorEnd.x),
+                    Float(colorEnd.y),
+                    Float(colorEnd.z),
+                    hasEffectTexture(effect, at: 3) || effect.primaryMaskImage != nil ? 1 : 0)
+            case .rotate2D:
+                let center = effect.vector(["center", "spincenter"], fallback: [0.5, 0.5], at: metalTime, settings: settings)
+                parameters.p0 = SIMD4<Float>(
+                    Float(center.value(at: 0, fallback: 0.5)),
+                    Float(center.value(at: 1, fallback: 0.5)),
+                    Float(effect.double(["size"], fallback: 0.5, at: metalTime, settings: settings)),
+                    Float(effect.double(["amount"], fallback: 1, at: metalTime, settings: settings)))
+                parameters.p1 = SIMD4<Float>(
+                    Float(effect.double(["speed"], fallback: 1, at: metalTime, settings: settings)),
+                    Float(max(0.0001, effect.double(["aspect"], fallback: 1, at: metalTime, settings: settings))),
+                    Float(max(0.0001, effect.double(["ratio"], fallback: 1, at: metalTime, settings: settings))),
+                    Float(effect.double(["angle", "axis"], fallback: 0, at: metalTime, settings: settings)))
+                parameters.p2 = SIMD4<Float>(
+                    Float(effect.double(["noisevalue", "noise"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(effect.double(["noisespeed"], fallback: 0.15, at: metalTime, settings: settings)),
+                    Float(effect.double(["noiseamount"], fallback: 0.5, at: metalTime, settings: settings)),
+                    0)
+                parameters.flags = SIMD4<Float>(
+                    effect.bool(["elliptical"], fallback: false) ? 1 : 0,
+                    effect.bool(["noise"], fallback: false) ? 1 : 0,
+                    effect.bool(["repeat"], fallback: true) ? 1 : 0,
+                    hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0)
+            case .clouds:
+                let speeds = effect.vector(["speed", "cloudspeeds"], fallback: [0.01, -0.02], at: metalTime, settings: settings)
+                let scales = effect.vector(["scale", "cloudscales"], fallback: [1.3, 1.3, 0.5, 0.5], at: metalTime, settings: settings)
+                let colorStart = normalizedRGB(effect.vector(["colorstart", "color1"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                let colorEnd = normalizedRGB(effect.vector(["colorend", "color2"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                parameters.p0 = SIMD4<Float>(
+                    Float(clamp(effect.double(["alpha", "cloudsalpha"], fallback: 1, at: metalTime, settings: settings), 0, 1)),
+                    Float(clamp(effect.double(["threshold", "cloudthreshold"], fallback: 0, at: metalTime, settings: settings), 0, 1)),
+                    Float(clamp(effect.double(["feather", "cloudfeather"], fallback: 0.5, at: metalTime, settings: settings), 0.001, 1)),
+                    Float(max(0, effect.double(["smoothness", "cloudlod"], fallback: 0, at: metalTime, settings: settings))))
+                parameters.p1 = SIMD4<Float>(
+                    Float(speeds.value(at: 0, fallback: 0.01)),
+                    Float(speeds.value(at: 1, fallback: -0.02)),
+                    Float(scales.value(at: 0, fallback: 1.3)),
+                    Float(scales.value(at: 1, fallback: 1.3)))
+                parameters.p2 = SIMD4<Float>(
+                    Float(scales.value(at: 2, fallback: 0.5)),
+                    Float(scales.value(at: 3, fallback: 0.5)),
+                    Float(effect.double(["blendmode"], fallback: 0, at: metalTime, settings: settings).rounded()),
+                    hasEffectTexture(effect, at: 2) || effect.primaryMaskImage != nil ? 1 : 0)
+                parameters.p3 = SIMD4<Float>(
+                    Float(colorStart.x),
+                    Float(colorStart.y),
+                    Float(colorStart.z),
+                    Float(effect.double(["shading"], fallback: 0, at: metalTime, settings: settings).rounded()))
+                parameters.flags = SIMD4<Float>(
+                    Float(colorEnd.x),
+                    Float(colorEnd.y),
+                    Float(colorEnd.z),
+                    effect.bool(["writealpha"], fallback: false) ? 1 : 0)
+            case .skew:
+                parameters.p0 = SIMD4<Float>(
+                    Float(effect.double(["top"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(effect.double(["bottom"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(effect.double(["left"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(effect.double(["right"], fallback: 0, at: metalTime, settings: settings)))
+                parameters.flags = SIMD4<Float>(
+                    effect.bool(["repeat"], fallback: false) ? 1 : 0,
+                    effect.bool(["vertexoffset"], fallback: false) ? 1 : 0,
+                    0,
+                    0)
+            case .genericImage:
+                break
+            case .caustics:
+                let colorA = normalizedRGB(effect.vector(["colora", "color"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                let colorB = normalizedRGB(effect.vector(["colorb"], fallback: [0.25, 0.7, 1], at: metalTime, settings: settings))
+                parameters.p0 = SIMD4<Float>(
+                    Float(clamp(effect.double(["brightness", "intensity"], fallback: 1, at: metalTime, settings: settings), 0, 5)),
+                    Float(clamp(effect.double(["glow"], fallback: 0.5, at: metalTime, settings: settings), 0, 5)),
+                    Float(max(0.01, effect.double(["scale"], fallback: 1, at: metalTime, settings: settings))),
+                    Float(effect.double(["speed"], fallback: 0.2, at: metalTime, settings: settings)))
+                parameters.p1 = SIMD4<Float>(
+                    Float(effect.double(["phase"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(clamp(effect.double(["distortion"], fallback: 0.2, at: metalTime, settings: settings), 0, 2)),
+                    Float(clamp(effect.double(["chromatic"], fallback: 0.2, at: metalTime, settings: settings), 0, 2)),
+                    Float(effect.double(["blendmode"], fallback: 31, at: metalTime, settings: settings).rounded()))
+                parameters.p2 = SIMD4<Float>(Float(colorA.x), Float(colorA.y), Float(colorA.z), hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0)
+                parameters.flags = SIMD4<Float>(Float(colorB.x), Float(colorB.y), Float(colorB.z), 0)
+            case .shimmer:
+                let color = normalizedRGB(effect.vector(["color", "tint"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                parameters.p0 = SIMD4<Float>(
+                    Float(effect.double(["direction"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(max(0.01, effect.double(["scale"], fallback: 1, at: metalTime, settings: settings))),
+                    Float(effect.double(["speed"], fallback: 0.2, at: metalTime, settings: settings)),
+                    Float(max(0.01, effect.double(["delay"], fallback: 1, at: metalTime, settings: settings))))
+                parameters.p1 = SIMD4<Float>(
+                    Float(max(0.001, effect.double(["width"], fallback: 0.4, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["amount", "alpha"], fallback: 1, at: metalTime, settings: settings), 0, 2)),
+                    Float(effect.double(["offset"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(effect.double(["timescale"], fallback: 1, at: metalTime, settings: settings)))
+                parameters.p2 = SIMD4<Float>(Float(color.x), Float(color.y), Float(color.z), Float(effect.double(["blendmode"], fallback: 31, at: metalTime, settings: settings).rounded()))
+                parameters.flags = SIMD4<Float>(
+                    hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0,
+                    hasEffectTexture(effect, at: 2) ? 1 : 0,
+                    Float(effect.double(["mode"], fallback: 0, at: metalTime, settings: settings).rounded()),
+                    0)
+            case .audioBar:
+                let colorA = normalizedRGB(effect.vector(["color", "color1"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                let colorB = normalizedRGB(effect.vector(["color2"], fallback: [0.6, 0.8, 1], at: metalTime, settings: settings))
+                parameters.p0 = SIMD4<Float>(
+                    Float(max(0, effect.double(["gap", "spacing"], fallback: 8, at: metalTime, settings: settings))),
+                    Float(max(0, effect.double(["bars"], fallback: 64, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["length", "height"], fallback: 0.5, at: metalTime, settings: settings), 0, 1)),
+                    Float(clamp(effect.double(["origin"], fallback: 0, at: metalTime, settings: settings), 0, 1)))
+                parameters.p1 = SIMD4<Float>(
+                    Float(clamp(effect.double(["cap"], fallback: 1, at: metalTime, settings: settings), 0, 1)),
+                    Float(clamp(effect.double(["alpha", "opacity"], fallback: 1, at: metalTime, settings: settings), 0, 1)),
+                    Float(clamp(effect.double(["samples"], fallback: 64, at: metalTime, settings: settings), 8, 128)),
+                    Float(effect.double(["barstyle"], fallback: 0, at: metalTime, settings: settings).rounded()))
+                parameters.p2 = SIMD4<Float>(Float(colorA.x), Float(colorA.y), Float(colorA.z), 0)
+                parameters.p3 = SIMD4<Float>(
+                    effect.bool(["writealpha"], fallback: false) ? 1 : 0,
+                    Float(effect.double(["blendmode"], fallback: 31, at: metalTime, settings: settings).rounded()),
+                    0,
+                    0)
+                parameters.flags = SIMD4<Float>(Float(colorB.x), Float(colorB.y), Float(colorB.z), 0)
+            case .fluidSimulation:
+                let p0 = effect.vector(["point0", "source0"], fallback: [0.35, 0.5], at: metalTime, settings: settings)
+                let p1 = effect.vector(["point1", "source1"], fallback: [0.65, 0.5], at: metalTime, settings: settings)
+                parameters.p0 = SIMD4<Float>(
+                    Float(clamp(effect.double(["opacity", "amount"], fallback: 0.5, at: metalTime, settings: settings), 0, 1)),
+                    Float(clamp(effect.double(["brightness", "intensity"], fallback: 0.5, at: metalTime, settings: settings), 0, 3)),
+                    Float(effect.double(["hue"], fallback: 0.55, at: metalTime, settings: settings)),
+                    Float(max(0.001, effect.double(["feather"], fallback: 1, at: metalTime, settings: settings))))
+                parameters.p1 = SIMD4<Float>(
+                    Float(clamp(p0.value(at: 0, fallback: 0.35), 0, 1)),
+                    Float(clamp(p0.value(at: 1, fallback: 0.5), 0, 1)),
+                    Float(clamp(p1.value(at: 0, fallback: 0.65), 0, 1)),
+                    Float(clamp(p1.value(at: 1, fallback: 0.5), 0, 1)))
+                parameters.p2 = SIMD4<Float>(
+                    Float(max(0.001, effect.double(["radius0"], fallback: 0.12, at: metalTime, settings: settings))),
+                    Float(max(0.001, effect.double(["radius1"], fallback: 0.12, at: metalTime, settings: settings))),
+                    Float(effect.double(["direction0"], fallback: 0, at: metalTime, settings: settings)),
+                    Float(effect.double(["direction1"], fallback: .pi, at: metalTime, settings: settings)))
+                parameters.p3.z = Float(max(0.01, effect.double(["curl", "scale"], fallback: 1, at: metalTime, settings: settings)))
             case .baseMask:
                 break
             }
@@ -1932,10 +2430,8 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             outputSize: CGSize
         ) -> SIMD2<Float> {
             let speed = effect.double(["speed"], fallback: 1, at: time, settings: settings)
-            let rough = max(
-                0.01, effect.double(["rough"], fallback: 0.2, at: time, settings: settings))
-            let noiseAmount = effect.double(
-                ["noiseamount"], fallback: 0.5, at: time, settings: settings)
+            let rough = max(0.01, effect.double(["rough"], fallback: 0.2, at: time, settings: settings))
+            let noiseAmount = effect.double(["noiseamount"], fallback: 0.5, at: time, settings: settings)
             let phase = effect.double(["phase"], fallback: 0, at: time, settings: settings)
             let scalePt = effect.vector(["scale"], fallback: [1, 1], at: time, settings: settings)
             let t = time * speed + phase
@@ -2023,7 +2519,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         ) -> SceneMetalShakeRenderer.Parameters? {
             let metalTime = time * settings.directMetalAnimationRate
             let shakeEffects = effects.filter { effect in
-                effect.visible
+                effect.isVisible(settings: settings)
                     && (effect.kind == .shake || effect.source.lowercased().contains("shake"))
             }
             guard !shakeEffects.isEmpty else { return nil }
@@ -2060,8 +2556,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             updateMaskTexture(primaryEffect.textureImage(at: 3) ?? primaryEffect.primaryMaskImage)
 
             return SceneMetalShakeRenderer.Parameters(
-                outputSize: SIMD2<Float>(
-                    Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
+                outputSize: SIMD2<Float>(Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
                 time: Float(metalTime),
                 speed: Float(speed),
                 amp: Float(amp),
@@ -2083,9 +2578,8 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         ) -> SceneMetalWaterRenderer.Parameters? {
             let metalTime = time * settings.directMetalAnimationRate
             let waterEffects = effects.filter { effect in
-                effect.visible
-                    && (effect.kind == .water || effect.kind == .waterFlow
-                        || effect.source.lowercased().contains("water"))
+                effect.isVisible(settings: settings) && (effect.kind == .water || effect.kind == .waterFlow
+                    || effect.source.lowercased().contains("water"))
             }
             guard let primaryEffect = waterEffects.first else { return nil }
 
@@ -2109,8 +2603,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             updateTimeOffsetTexture(primaryEffect.textureImage(at: 2))
 
             return SceneMetalWaterRenderer.Parameters(
-                outputSize: SIMD2<Float>(
-                    Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
+                outputSize: SIMD2<Float>(Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
                 time: Float(metalTime),
                 speed: Float(speed),
                 strength: Float(clamp(strength, 0.01, 2.0)),
@@ -2125,21 +2618,17 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         ) -> SceneMetalVHSRenderer.Parameters? {
             let metalTime = time * settings.directMetalAnimationRate
             let vhsEffects = effects.filter { effect in
-                effect.visible
+                effect.isVisible(settings: settings)
                     && (effect.kind == .vhs || effect.source.lowercased().contains("vhs"))
             }
             guard let primary = vhsEffects.first else { return nil }
 
-            let noiseAlpha = primary.double(
-                ["noisealpha", "noise", "grain"], fallback: 0.08, at: metalTime, settings: settings)
-            let saturation = primary.double(
-                ["saturation"], fallback: 0.85, at: metalTime, settings: settings)
-            let contrast = primary.double(
-                ["contrast"], fallback: 1.08, at: metalTime, settings: settings)
+            let noiseAlpha = primary.double(["noisealpha", "noise", "grain"], fallback: 0.08, at: metalTime, settings: settings)
+            let saturation = primary.double(["saturation"], fallback: 0.85, at: metalTime, settings: settings)
+            let contrast = primary.double(["contrast"], fallback: 1.08, at: metalTime, settings: settings)
 
             return SceneMetalVHSRenderer.Parameters(
-                outputSize: SIMD2<Float>(
-                    Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
+                outputSize: SIMD2<Float>(Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
                 time: Float(metalTime),
                 noiseAlpha: Float(clamp(noiseAlpha, 0, 0.3)),
                 saturation: Float(clamp(saturation, 0, 2.5)),
@@ -2153,19 +2642,16 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         ) -> SceneMetalIrisRenderer.Parameters? {
             let metalTime = time * settings.directMetalAnimationRate
             let irisEffects = effects.filter { effect in
-                effect.visible
+                effect.isVisible(settings: settings)
                     && (effect.kind == .iris || effect.source.lowercased().contains("iris"))
             }
             guard let primary = irisEffects.first else { return nil }
 
             let speed = primary.double(["speed"], fallback: 1.0, at: metalTime, settings: settings)
-            let rough = max(
-                0.01, primary.double(["rough"], fallback: 0.2, at: metalTime, settings: settings))
-            let noiseAmount = primary.double(
-                ["noiseamount"], fallback: 0.5, at: metalTime, settings: settings)
+            let rough = max(0.01, primary.double(["rough"], fallback: 0.2, at: metalTime, settings: settings))
+            let noiseAmount = primary.double(["noiseamount"], fallback: 0.5, at: metalTime, settings: settings)
             let phase = primary.double(["phase"], fallback: 0.0, at: metalTime, settings: settings)
-            let scalePt = primary.vector(
-                ["scale"], fallback: [1, 1], at: metalTime, settings: settings)
+            let scalePt = primary.vector(["scale"], fallback: [1, 1], at: metalTime, settings: settings)
             let scaleX = scalePt.value(at: 0, fallback: 1.0)
             let scaleY = scalePt.value(at: 1, fallback: scaleX)
 
@@ -2201,8 +2687,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             updateMaskTexture(primary.textureImage(at: 1) ?? primary.primaryMaskImage)
 
             return SceneMetalIrisRenderer.Parameters(
-                outputSize: SIMD2<Float>(
-                    Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
+                outputSize: SIMD2<Float>(Float(max(1, outputSize.width)), Float(max(1, outputSize.height))),
                 offsetPixels: SIMD2<Float>(offsetX, offsetY),
                 useMask: maskTexture == nil ? 0 : 1)
         }
@@ -2442,6 +2927,7 @@ enum SceneMaskedImageRenderer {
         case fluidSimulation
         case shine
         case chromaticAberration
+        case scroll
         case legacyHeuristic
     }
 
@@ -2473,7 +2959,7 @@ enum SceneMaskedImageRenderer {
         let processingExtent = CGRect(origin: .zero, size: processingSize)
         var current = resized(sourceImage, to: processingExtent)
 
-        for effect in effects where effect.visible {
+        for effect in effects where effect.isVisible(settings: settings) {
             if effect.hasAuthoritativeShaderPasses {
                 current = timedEffect(effect: effect, settings: settings) {
                     applyAuthoritativeShaderPasses(
@@ -2781,6 +3267,8 @@ enum SceneMaskedImageRenderer {
         case .chromaticAberration:
             return applyChromaticAberrationRuntimePass(
                 to: image, effect: effect, runtimePass: runtimePass, time: time, settings: settings)
+        case .scroll:
+            return applyWaterFlow(to: image, effect: effect, time: time, settings: settings)
         case .legacyHeuristic:
             return applyLegacyHeuristicShaderPass(
                 to: image,
@@ -2848,6 +3336,8 @@ enum SceneMaskedImageRenderer {
                 resolved = .shine
             case .chromaticAberration:
                 resolved = .chromaticAberration
+            case .scroll:
+                resolved = .legacyHeuristic
             case .unsupported, .missingStage:
                 resolved = .legacyHeuristic
             }
@@ -4403,8 +4893,7 @@ enum SceneMaskedImageRenderer {
         let useMask = runtimeComboEnabled(
             runtimePass: runtimePass,
             name: "mask",
-            fallback: runtimePass.textureContentsByIndex[maskSlot] != nil
-                || effect.textureImage(at: maskSlot) != nil)
+            fallback: runtimePass.textureContentsByIndex[maskSlot] != nil || effect.textureImage(at: maskSlot) != nil)
         let mask =
             (useMask
                 ? runtimeTextureImage(
@@ -6083,7 +6572,7 @@ enum SceneMaskedImageRenderer {
             effect.textureImage(at: 1).flatMap { ciImage(from: $0) }
             .map { resized($0, to: extent) }
             ?? CIImage(color: CIColor(red: 0.498, green: 0.498, blue: 0.0, alpha: 1.0))
-            .cropped(to: extent)
+                .cropped(to: extent)
         let timeOffsetImage =
             effect.textureImage(at: 2).flatMap { ciImage(from: $0) }
             .map { resized($0, to: extent) }
@@ -6105,17 +6594,14 @@ enum SceneMaskedImageRenderer {
             settings: settings)
         let useTimeOffset = effect.textureImage(at: 2) == nil ? Float(0) : Float(1)
         let useMask =
-            effect.textureImage(at: 3) != nil || effect.primaryMaskImage != nil
-            ? Float(1) : Float(0)
+            effect.textureImage(at: 3) != nil || effect.primaryMaskImage != nil ? Float(1) : Float(0)
 
         guard
             let shaken = shakeRuntimeKernel.apply(
                 extent: extent,
                 roiCallback: { _, rect in
                     let expansion = CGFloat(
-                        max(
-                            1, extent.width * CGFloat(amp * amp), extent.height * CGFloat(amp * amp)
-                        )
+                        max(1, extent.width * CGFloat(amp * amp), extent.height * CGFloat(amp * amp))
                             * 2)
                     return rect.insetBy(dx: -expansion, dy: -expansion)
                 },
@@ -6151,11 +6637,9 @@ enum SceneMaskedImageRenderer {
         settings: SceneRenderDebugSettings
     ) -> CIImage {
         let extent = image.extent
-        let speed = effect.double(
-            ["speed", "frequency"], fallback: 3, at: time, settings: settings)
+        let speed = effect.double(["speed", "frequency"], fallback: 3, at: time, settings: settings)
         let phase = effect.double(["phase"], fallback: 0, at: time, settings: settings)
-        let amount = effect.double(
-            ["amount", "strength"], fallback: 1, at: time, settings: settings)
+        let amount = effect.double(["amount", "strength"], fallback: 1, at: time, settings: settings)
         let power = max(0.01, effect.double(["power"], fallback: 1, at: time, settings: settings))
         let noiseAmount = effect.double(["noiseamount"], fallback: 0, at: time, settings: settings)
         let noiseSpeed = effect.double(["noisespeed"], fallback: 0.5, at: time, settings: settings)
@@ -6172,43 +6656,26 @@ enum SceneMaskedImageRenderer {
 
         var current = image
         if effect.bool(["pulsecolor"], fallback: effect.hasValue(["tintlow", "tinthigh"])) {
-            let tintLow = effect.vector(
-                ["tintlow", "colorlow"], fallback: [1, 1, 1], at: time, settings: settings)
-            let tintHigh = effect.vector(
-                ["tinthigh", "colorhigh"], fallback: [1, 1, 1], at: time, settings: settings)
+            let tintLow = effect.vector(["tintlow", "colorlow"], fallback: [1, 1, 1], at: time, settings: settings)
+            let tintHigh = effect.vector(["tinthigh", "colorhigh"], fallback: [1, 1, 1], at: time, settings: settings)
             let tintImage = CIImage(
                 color: CIColor(
-                    red: CGFloat(
-                        clamp(
-                            mix(
-                                tintLow.value(at: 0, fallback: 1),
-                                tintHigh.value(at: 0, fallback: 1), pulse), 0, 1)),
-                    green: CGFloat(
-                        clamp(
-                            mix(
-                                tintLow.value(at: 1, fallback: 1),
-                                tintHigh.value(at: 1, fallback: 1), pulse), 0, 1)),
-                    blue: CGFloat(
-                        clamp(
-                            mix(
-                                tintLow.value(at: 2, fallback: 1),
-                                tintHigh.value(at: 2, fallback: 1), pulse), 0, 1)),
+                    red: CGFloat(clamp(mix(tintLow.value(at: 0, fallback: 1), tintHigh.value(at: 0, fallback: 1), pulse), 0, 1)),
+                    green: CGFloat(clamp(mix(tintLow.value(at: 1, fallback: 1), tintHigh.value(at: 1, fallback: 1), pulse), 0, 1)),
+                    blue: CGFloat(clamp(mix(tintLow.value(at: 2, fallback: 1), tintHigh.value(at: 2, fallback: 1), pulse), 0, 1)),
                     alpha: CGFloat(pulse))
             )
             .cropped(to: extent)
             current =
                 blendApplyKernel.apply(
                     extent: extent,
-                    arguments: [
-                        current, tintImage, maskImage, Float(6), Float(1), Float(1), Float(0),
-                    ]
+                    arguments: [current, tintImage, maskImage, Float(6), Float(1), Float(1), Float(0)]
                 )?.cropped(to: extent) ?? current
         }
 
         if effect.bool(["pulsealpha"], fallback: false) {
             let alphaPulsed = multiplyAlpha(current, alpha: pulse).cropped(to: extent)
-            current =
-                blendWithMask(input: alphaPulsed, background: current, mask: maskImage)?
+            current = blendWithMask(input: alphaPulsed, background: current, mask: maskImage)?
                 .cropped(to: extent) ?? alphaPulsed
         }
 
@@ -6747,8 +7214,7 @@ enum SceneMaskedImageRenderer {
                 ["radius", "sigma", "blur", "strength", "amount"], fallback: 6, at: time,
                 settings: settings))
         let opacity = clamp(
-            effect.double(
-                ["opacity", "alpha", "multiply"], fallback: 1, at: time, settings: settings),
+            effect.double(["opacity", "alpha", "multiply"], fallback: 1, at: time, settings: settings),
             0,
             1)
 
@@ -6778,8 +7244,7 @@ enum SceneMaskedImageRenderer {
         guard opacity < 0.999 else { return blurred }
         let opacityMask = CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: opacity))
             .cropped(to: extent)
-        return blendWithMask(input: blurred, background: image, mask: opacityMask)?.cropped(
-            to: extent)
+        return blendWithMask(input: blurred, background: image, mask: opacityMask)?.cropped(to: extent)
             ?? blurred
     }
 
@@ -6798,9 +7263,7 @@ enum SceneMaskedImageRenderer {
         let g = clamp(colorVec.value(at: 1, fallback: 0) / divisor, 0, 1)
         let b = clamp(colorVec.value(at: 2, fallback: 0) / divisor, 0, 1)
         let opacity = clamp(
-            effect.double(
-                ["opacity", "amount", "strength", "alpha"], fallback: 1, at: time,
-                settings: settings),
+            effect.double(["opacity", "amount", "strength", "alpha"], fallback: 1, at: time, settings: settings),
             0,
             1)
 
@@ -6871,8 +7334,7 @@ enum SceneMaskedImageRenderer {
             0.6)
         guard amount > 0.001 else { return image }
 
-        let scale = max(
-            0.25, effect.double(["scale", "size"], fallback: 1, at: time, settings: settings))
+        let scale = max(0.25, effect.double(["scale", "size"], fallback: 1, at: time, settings: settings))
         let noise = proceduralNoise(
             extent: extent,
             translation: CGPoint(x: time * 41 * scale, y: time * 29 * scale))
@@ -6946,13 +7408,9 @@ enum SceneMaskedImageRenderer {
             || effect.source.lowercased().contains("psyhue")
             || effect.source.lowercased().contains("color_grading")
         {
-            let saturation = effect.double(
-                ["saturation", "lumasaturation"], fallback: 1, at: time, settings: settings)
-            let brightness =
-                effect.double(
-                    ["brightness", "exposure"], fallback: 1, at: time, settings: settings) - 1
-            let contrast = effect.double(
-                ["contrast", "whiteadjustment"], fallback: 1, at: time, settings: settings)
+            let saturation = effect.double(["saturation", "lumasaturation"], fallback: 1, at: time, settings: settings)
+            let brightness = effect.double(["brightness", "exposure"], fallback: 1, at: time, settings: settings) - 1
+            let contrast = effect.double(["contrast", "whiteadjustment"], fallback: 1, at: time, settings: settings)
             let hue = effect.double(["hue", "hueshift"], fallback: 0, at: time, settings: settings)
             let adjusted =
                 filterOutput(
@@ -6972,12 +7430,10 @@ enum SceneMaskedImageRenderer {
                 ])?.cropped(to: extent) ?? adjusted
         }
 
-        let direction = effect.vector(
-            ["direction", "offset"], fallback: [1, 0], at: time, settings: settings)
+        let direction = effect.vector(["direction", "offset"], fallback: [1, 0], at: time, settings: settings)
         let amount = max(
             0,
-            effect.double(
-                ["amount", "strength", "scale"], fallback: 2, at: time, settings: settings))
+            effect.double(["amount", "strength", "scale"], fallback: 2, at: time, settings: settings))
         guard amount > 0.1 else { return image }
 
         let dx = CGFloat(direction.value(at: 0, fallback: 1)) * amount
@@ -6987,13 +7443,12 @@ enum SceneMaskedImageRenderer {
         let green = channel(image, red: 0, green: 1, blue: 0)
         let blue = channel(image, red: 0, green: 0, blue: 1)
             .transformed(by: CGAffineTransform(translationX: -dx, y: -dy))
-        let rg =
-            filterOutput(
-                named: "CIAdditionCompositing",
-                parameters: [
-                    kCIInputImageKey: red,
-                    kCIInputBackgroundImageKey: green,
-                ])?.cropped(to: extent) ?? green
+        let rg = filterOutput(
+            named: "CIAdditionCompositing",
+            parameters: [
+                kCIInputImageKey: red,
+                kCIInputBackgroundImageKey: green,
+            ])?.cropped(to: extent) ?? green
         return filterOutput(
             named: "CIAdditionCompositing",
             parameters: [

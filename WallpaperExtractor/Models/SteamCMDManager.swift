@@ -550,6 +550,126 @@ class SteamCMDManager: ObservableObject {
         return steamcmd
     }
 
+    // Download an app (e.g., Wallpaper Engine) using steamcmd into a chosen install directory.
+    // Supports forcing platform type (useful to fetch Windows files on macOS).
+    func downloadApp(appID: String, forcePlatform: String = "windows", installDir: URL? = nil) async throws -> URL {
+        guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
+
+        // Destination dir for the app installation
+        let base = installDir ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library")
+            .appendingPathComponent("Application Support")
+            .appendingPathComponent("WallpaperExtractor")
+            .appendingPathComponent("steam_apps")
+            .appendingPathComponent(appID)
+
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        downloadProgress = "Downloading app \(appID)..."
+
+        try prepareSteamCMD()
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+
+        // Use steamcmd's force platform setting to request Windows build.
+        // Build command: cd to steam directory, run steamcmd with force platform and force_install_dir
+        let escapedInstall = base.path.replacingOccurrences(of: "'", with: "'\\''")
+        var cmd = "cd '\(steamDirectoryURL.path)' && ./\(steamCMDURL.lastPathComponent) "
+        cmd += "+@sSteamCmdForcePlatformType \(forcePlatform) "
+        cmd += "+force_install_dir '\(escapedInstall)' "
+        // Use existing login state if possible; otherwise anonymous
+        if isLoggedIn {
+            cmd += "+login \(username) "
+        } else {
+            cmd += "+login anonymous "
+        }
+        cmd += "+app_update \(appID) validate +quit"
+
+        process.arguments = ["-c", cmd]
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+
+        try process.run()
+
+        let outHandle = pipe.fileHandleForReading
+        // Read output asynchronously to update progress
+        outHandle.readabilityHandler = { handle in
+            let data = handle.availableData
+            if let s = String(data: data, encoding: .utf8), !s.isEmpty {
+                Task { @MainActor in
+                    self.downloadProgress = s.components(separatedBy: "\n").last ?? self.downloadProgress
+                }
+                print("[SteamCMD app_update] \(s)", terminator: "")
+            }
+        }
+
+        process.waitUntilExit()
+        outHandle.readabilityHandler = nil
+
+        if process.terminationStatus != 0 {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let output = String(data: data, encoding: .utf8) ?? ""
+            if output.contains("operation not permitted") {
+                throw SteamCMDError.permissionDenied(
+                    "Execution blocked. Try removing quarantine on steamcmd or moving it to ~/Steam")
+            }
+            throw SteamCMDError.downloadFailed("App download failed: \(output)")
+        }
+
+        downloadProgress = "App download complete"
+        return base
+    }
+
+    // Search for valid Wallpaper Engine asset roots under a directory.
+    func findAssetRoots(in directory: URL) -> [URL] {
+        var found: [URL] = []
+        let fm = FileManager.default
+        if let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            for case let url as URL in enumerator {
+                if url.lastPathComponent.lowercased() == "assets" {
+                    // verify presence of shaders/common.h
+                    let shaderHeader = url.appendingPathComponent("shaders/common.h")
+                    if fm.fileExists(atPath: shaderHeader.path) {
+                        found.append(url)
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    // Copy discovered asset roots to a destination directory. Returns list of copied destinations.
+    func extractAssetRoots(_ roots: [URL], to destination: URL) throws -> [URL] {
+        var results: [URL] = []
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        for root in roots {
+            var dest = destination.appendingPathComponent(root.deletingLastPathComponent().lastPathComponent)
+            // If collision, append numeric suffix
+            var index = 1
+            while fm.fileExists(atPath: dest.path) {
+                dest = destination.appendingPathComponent("\(root.deletingLastPathComponent().lastPathComponent)-\(index)")
+                index += 1
+            }
+            try fm.copyItem(at: root, to: dest)
+            results.append(dest)
+        }
+        return results
+    }
+
+    // Convenience: download an app and extract asset roots into the chosen destination.
+    func downloadAppAndExtractAssets(appID: String, destination: URL) async throws -> [URL] {
+        let installDir = try await downloadApp(appID: appID)
+        let roots = findAssetRoots(in: installDir)
+        if roots.isEmpty {
+            throw SteamCMDError.downloadFailed("No asset folders found in installed app")
+        }
+        return try extractAssetRoots(roots, to: destination)
+    }
+
     // Scan local Steam caches and userdata for workshop item IDs the user has visited
     // or subscribed to. This is heuristic-based (htmlcache + userdata content) and
     // may return visited items as well; it's intended to provide a list for

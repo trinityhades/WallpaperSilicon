@@ -32,6 +32,36 @@ enum SceneTextureSelectionMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum SceneWallpaperScaleMode: String, CaseIterable, Identifiable {
+    case fit
+    case fill
+    case stretch
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fit:
+            return "Fit"
+        case .fill:
+            return "Fill"
+        case .stretch:
+            return "Stretch"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .fit:
+            return "Scale to fit while preserving aspect ratio."
+        case .fill:
+            return "Fill the screen; content may be cropped."
+        case .stretch:
+            return "Stretch to fill; aspect ratio may be ignored."
+        }
+    }
+}
+
 struct SceneRenderDebugSettings {
     let showBaseContent: Bool
     let showEffectOverlays: Bool

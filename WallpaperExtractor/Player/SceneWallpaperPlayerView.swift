@@ -613,6 +613,8 @@ struct SceneShaderUniformBindings {
             return .double(0.08)
         case "g_texelsize":
             return .array([.double(1.0 / 1920.0), .double(1.0 / 1080.0)])
+        case "g_texturereductionscale":
+            return .double(1)
         case "g_threshold":
             return .double(0.5)
         case "g_intensity":
@@ -722,6 +724,9 @@ struct SceneShaderUniformBindings {
             }
             if compactKey == "gscrollx" || compactKey == "gscrolly" {
                 return .double(0)
+            }
+            if compactKey == "gtexturereductionscale" {
+                return .double(1)
             }
             if compactKey == "uusernewposition" {
                 return .array([.double(0), .double(0)])
@@ -836,6 +841,7 @@ struct SceneShaderMSLTranslation {
         case fluidSimulation
         case shine
         case chromaticAberration
+        case scroll
         case unsupported
         case missingStage
     }
@@ -1017,6 +1023,9 @@ enum SceneShaderMSLTranslator {
 
         if lowerName.contains("blend") {
             return .blend
+        }
+        if lowerName.contains("scroll") {
+            return .scroll
         }
         if lowerName.contains("cloud") {
             return .blend
@@ -2121,6 +2130,26 @@ struct SceneTextureResolutionMetadata {
     }
 }
 
+struct SceneVisibilityBinding {
+    let userName: String
+    let fallback: Bool
+
+    init?(value: SceneJSONValue?) {
+        guard let value,
+            let userName = value.userPropertyName,
+            !userName.isEmpty
+        else {
+            return nil
+        }
+        self.userName = userName
+        fallback = value.boolValue ?? true
+    }
+
+    func isVisible(settings: SceneRenderDebugSettings?) -> Bool {
+        settings?.scriptRuntime?.propertyValue(named: userName)?.boolValue ?? fallback
+    }
+}
+
 struct SceneRenderLayer: Identifiable {
     enum Content {
         case image(NSImage)
@@ -2133,6 +2162,7 @@ struct SceneRenderLayer: Identifiable {
     let debugDisplayName: String
     let debugAssetPath: String?
     let debugMaskPaths: [String]
+    let visibilityBinding: SceneVisibilityBinding?
     let content: Content
     let defaultTransform: SceneObjectTransform
     let transformSource: SceneTransformSource?
@@ -2158,16 +2188,26 @@ struct SceneRenderLayer: Identifiable {
         return false
     }
 
-    func rasterizedEffects(showEffectOverlays: Bool) -> [SceneEffectInstance] {
+    func isVisible(settings: SceneRenderDebugSettings?) -> Bool {
+        visibilityBinding?.isVisible(settings: settings) ?? true
+    }
+
+    func rasterizedEffects(
+        showEffectOverlays: Bool,
+        settings: SceneRenderDebugSettings? = nil
+    ) -> [SceneEffectInstance] {
         switch content {
         case .image, .puppet:
             return effects.filter { effect in
+                guard effect.isVisible(settings: settings) else { return false }
                 if effect.hasAuthoritativeShaderPasses {
                     return true
                 }
                 switch effect.kind {
-                case .shake, .pulse, .water, .foliage, .blur, .tint, .vhs, .filmGrain, .shine,
-                    .iris, .refraction, .blend, .chromatic, .contrast, .xray:
+                case .shake, .pulse, .scroll, .water, .foliage, .blur, .tint, .vhs, .filmGrain,
+                    .shine,
+                    .iris, .refraction, .blend, .skew, .caustics, .shimmer, .audioBar,
+                    .fluidSimulation, .chromatic, .contrast, .xray:
                     return true
                 case .godRays, .lightShafts:
                     return showEffectOverlays
@@ -2176,21 +2216,30 @@ struct SceneRenderLayer: Identifiable {
                 }
             }
         case .video:
-            return effects.filter { $0.kind == .xray || $0.hasAuthoritativeShaderPasses }
+            return effects.filter {
+                $0.isVisible(settings: settings) && ($0.kind == .xray || $0.hasAuthoritativeShaderPasses)
+            }
         case .text:
             return []
         }
     }
 
-    func overlayEffects(showEffectOverlays: Bool) -> [SceneEffectInstance] {
+    func overlayEffects(
+        showEffectOverlays: Bool,
+        settings: SceneRenderDebugSettings? = nil
+    ) -> [SceneEffectInstance] {
         guard showEffectOverlays else { return [] }
         switch content {
         case .image, .puppet:
-            return effects.filter { !$0.isRasterizedOnImageLayer }
+            return effects.filter {
+                $0.isVisible(settings: settings) && !$0.isRasterizedOnImageLayer
+            }
         case .video:
-            return effects.filter { $0.kind != .xray }
+            return effects.filter {
+                $0.isVisible(settings: settings) && $0.kind != .xray
+            }
         case .text:
-            return effects
+            return effects.filter { $0.isVisible(settings: settings) }
         }
     }
 
@@ -2357,8 +2406,7 @@ private final class SceneDecodedAssetCache {
     private var contentByKey: [SceneAssetContentCacheKey: SceneRenderLayer.Content] = [:]
     private var contentMisses: Set<SceneAssetContentCacheKey> = []
     private var contentKeyOrder: [SceneAssetContentCacheKey] = []
-    private var textureResolutionByKey:
-        [SceneAssetContentCacheKey: SceneTextureResolutionMetadata] = [:]
+    private var textureResolutionByKey: [SceneAssetContentCacheKey: SceneTextureResolutionMetadata] = [:]
     private var textureResolutionMisses: Set<SceneAssetContentCacheKey> = []
     private var decodabilityByKey: [SceneAssetContentCacheKey: Bool] = [:]
 
@@ -2664,6 +2712,7 @@ struct SceneParticleSnapshot {
     var velocity: CGVector
     let color: Color
     let opacity: Double
+    let spriteFrameIndex: Int
 }
 
 struct SceneParticleSystem: Identifiable {
@@ -2690,7 +2739,12 @@ struct SceneParticleSystem: Identifiable {
     let oscillationScaleRange: ClosedRange<Double>
     let oscillationFrequencyRange: ClosedRange<Double>
     let seed: Double
-    let sprite: NSImage?
+    let spriteFrames: [NSImage]
+
+    func sprite(for frameIndex: Int) -> NSImage? {
+        guard !spriteFrames.isEmpty else { return nil }
+        return spriteFrames[abs(frameIndex) % spriteFrames.count]
+    }
 
     func snapshot(index: Int, time: TimeInterval, canvasSize: CGSize) -> SceneParticleSnapshot {
         let indexSeed = seed + Double(index) * 17.719
@@ -2762,7 +2816,8 @@ struct SceneParticleSystem: Identifiable {
             size: size,
             velocity: velocity,
             color: color,
-            opacity: easedAlpha)
+            opacity: easedAlpha,
+            spriteFrameIndex: Int(unitRandom(indexSeed + 11.9) * Double(max(spriteFrames.count, 1))))
     }
 
     private func particleHeight(for particleSize: Double) -> Double {
@@ -2874,11 +2929,11 @@ struct ParticleColor {
 }
 
 private struct ParticleMaterialInfo {
-    let sprite: NSImage?
+    let spriteFrames: [NSImage]
     let opacityMultiplier: Double
 
-    init(sprite: NSImage? = nil, opacityMultiplier: Double = 1) {
-        self.sprite = sprite
+    init(spriteFrames: [NSImage] = [], opacityMultiplier: Double = 1) {
+        self.spriteFrames = spriteFrames
         self.opacityMultiplier = opacityMultiplier
     }
 }
@@ -2890,7 +2945,7 @@ extension SceneRenderLayer {
         var state = SceneLayerRuntimeState()
         let colorStrength = settings.colorAdjustmentStrength
 
-        for effect in effects where effect.visible {
+        for effect in effects where effect.isVisible(settings: settings) {
             switch effect.kind {
             case .shake:
                 // Shake is handled in pixel space by the shader runtime pass.
@@ -2923,19 +2978,9 @@ extension SceneRenderLayer {
                         .color
                 }
             case .scroll:
-                let speed = effect.vector(
-                    ["speed", "speeduv", "velocity"], fallback: [32, 0], at: time,
-                    settings: settings)
-                state.offset.width += CGFloat(
-                    wrappedOffset(
-                        speed: speed.value(at: 0, fallback: 0),
-                        time: time,
-                        length: Double(max(fallbackSize.width, 1))))
-                state.offset.height += CGFloat(
-                    wrappedOffset(
-                        speed: speed.value(at: 1, fallback: 0),
-                        time: time,
-                        length: Double(max(fallbackSize.height, 1))))
+                // Scroll is a pixel-space shader effect. Applying it as a layer offset as well
+                // doubles the movement and can desync masks.
+                break
             case .water, .foliage:
                 if effect.primaryMaskImage == nil {
                     let speed = effect.double(
@@ -3015,6 +3060,10 @@ extension SceneRenderLayer {
                     1, effect.double(["saturation"], fallback: 1.08, at: time, settings: settings),
                     colorStrength)
             case .spin:
+                let source = effect.source.lowercased()
+                if source.contains("rotate3d") || source.contains("rotate2d") {
+                    break
+                }
                 let speed = effect.double(
                     ["speed", "rate"], fallback: 0.35, at: time, settings: settings)
                 state.rotation += time * speed
@@ -3034,6 +3083,9 @@ extension SceneRenderLayer {
                 state.brightness +=
                     effect.double(["brightness"], fallback: 0, at: time, settings: settings)
                     * colorStrength
+            case .skew, .caustics, .shimmer, .audioBar, .fluidSimulation:
+                // These are handled in pixel space by the shader/Metal effect paths.
+                break
             case .xray:
                 continue
             case .generic:
@@ -3162,8 +3214,7 @@ private final class SceneWallpaperModel: ObservableObject {
                 copyCachedFailures(from: cached.document.diagnostics, into: diagnostics)
                 scriptRuntime.configure(controls: cached.scriptControls)
                 try runStage("Audio", diagnostics: diagnostics) {
-                    prepareAudio(
-                        from: cached.scene.objects, store: cached.store, diagnostics: diagnostics)
+                    prepareAudio(from: cached.scene.objects, store: cached.store, diagnostics: diagnostics)
                 }
                 state = .loaded(cached.document.restarted(diagnostics: diagnostics))
                 if !muted {
@@ -3351,6 +3402,7 @@ private final class SceneWallpaperModel: ObservableObject {
                 objectsByID[id] = object
             }
         }
+        let offscreenRenderTargetObjectIDs = Set(referencedXRayRenderTargetObjectIDs(in: scene))
         let xrayRenderTargetContents = await makeXRayRenderTargetContents(
             scene: scene,
             store: store,
@@ -3358,7 +3410,7 @@ private final class SceneWallpaperModel: ObservableObject {
             diagnostics: diagnostics)
 
         for (index, object) in scene.objects.enumerated() {
-            guard object.visible != false else { continue }
+            guard object.visible != false || object.visibilityBinding != nil else { continue }
             if object.particle != nil {
                 particleCount += 1
                 do {
@@ -3385,6 +3437,9 @@ private final class SceneWallpaperModel: ObservableObject {
             }
             if let effects = object.effects { effectCount += effects.count }
             if let sound = object.sound, !sound.isEmpty { soundCount += 1 }
+            if let objectID = object.id, offscreenRenderTargetObjectIDs.contains(objectID) {
+                continue
+            }
             let transformSource = makeTransformSource(
                 for: object,
                 fallbackCanvasSize: canvasSize,
@@ -3531,6 +3586,7 @@ private final class SceneWallpaperModel: ObservableObject {
                     debugDisplayName: "Preset gradient",
                     debugAssetPath: gradPath,
                     debugMaskPaths: [],
+                    visibilityBinding: nil,
                     content: .image(gradImg),
                     defaultTransform: transform,
                     transformSource: nil,
@@ -3578,6 +3634,7 @@ private final class SceneWallpaperModel: ObservableObject {
                     debugDisplayName: "Preset banner",
                     debugAssetPath: bannerPath,
                     debugMaskPaths: [],
+                    visibilityBinding: nil,
                     content: .image(bannerImg),
                     defaultTransform: transform,
                     transformSource: nil,
@@ -3647,6 +3704,61 @@ private final class SceneWallpaperModel: ObservableObject {
         let ownerName = object.debugName(index: index)
         let isBinaryModel = modelPath.lowercased().hasSuffix(".mdl")
         let isUtilityLayer = isBuiltinUtilityLayerPath(modelPath)
+        func utilityLayerFallback() async -> SceneRenderLayer {
+            let lowerModelPath = modelPath.lowercased()
+            let placeholder: NSImage
+            if utilityLayerAlias(from: lowerModelPath) == "solidlayer" {
+                placeholder = solidColorImage(size: fallbackCanvasSize, color: object.textColor)
+            } else {
+                placeholder = transparentImage(size: fallbackCanvasSize)
+            }
+            let passthroughTransform = SceneObjectTransform(
+                origin: CGPoint(
+                    x: fallbackCanvasSize.width / 2, y: fallbackCanvasSize.height / 2),
+                displayOrigin: CGPoint(
+                    x: fallbackCanvasSize.width / 2, y: fallbackCanvasSize.height / 2),
+                scale: CGSize(width: 1, height: 1),
+                rotation: 0,
+                depth: 0)
+            return SceneRenderLayer(
+                id: "\(object.id ?? index)-\(modelPath)",
+                debugDisplayName: ownerName,
+                debugAssetPath: modelPath,
+                debugMaskPaths: [],
+                visibilityBinding: object.visibilityBinding,
+                content: .image(placeholder),
+                defaultTransform: passthroughTransform,
+                transformSource: nil,
+                fallbackSize: fallbackCanvasSize,
+                sizeSource: object.sizeValue,
+                opacityMultiplier: clamp(object.instanceoverride?.alpha ?? 1, 0, 1),
+                opacitySource: object.instanceoverride?.alpha == nil ? object.alphaValue : nil,
+                baseMaskImage: nil,
+                baseTint: object.imageTintColor,
+                baseBrightness: object.imageBrightness,
+                blendMode: object.resolvedBlendMode(fallback: .normal),
+                copyBackground: false,
+                cropOffset: .zero,
+                puppetPath: nil,
+                parallaxDepth: CGSize(
+                    width: parseVector(object.parallaxDepth, fallback: [1, 1]).value(
+                        at: 0, fallback: 1),
+                    height: parseVector(object.parallaxDepth, fallback: [1, 1]).value(
+                        at: 1, fallback: 1)),
+                perspectiveProjection: object.perspective == true
+                    ? ScenePerspectiveProjection(
+                        canvasSize: fallbackCanvasSize,
+                        focalLength: perspectiveFocalLength)
+                    : nil,
+                effects: await effectInstances(
+                    from: object.effects,
+                    store: store,
+                    renderTargetContentsByID: xrayRenderTargetContents,
+                    diagnostics: diagnostics,
+                    ownerName: ownerName),
+                animationLayers: object.animationlayers ?? [],
+                zIndex: Double(index))
+        }
         let materialPath: String?
         do {
             materialPath = try resolveMaterialPath(for: modelPath, store: store)
@@ -3659,61 +3771,7 @@ private final class SceneWallpaperModel: ObservableObject {
         }
         guard let materialPath else {
             if isUtilityLayer {
-                let lowerModelPath = modelPath.lowercased()
-                let placeholder: NSImage
-                if utilityLayerAlias(from: lowerModelPath) == "solidlayer" {
-                    placeholder = solidColorImage(size: fallbackCanvasSize, color: object.textColor)
-                } else {
-                    placeholder = transparentImage(size: fallbackCanvasSize)
-                }
-                let passthroughTransform = SceneObjectTransform(
-                    origin: CGPoint(
-                        x: fallbackCanvasSize.width / 2, y: fallbackCanvasSize.height / 2),
-                    displayOrigin: CGPoint(
-                        x: fallbackCanvasSize.width / 2, y: fallbackCanvasSize.height / 2),
-                    scale: CGSize(width: 1, height: 1),
-                    rotation: 0,
-                    depth: 0)
-                return SceneRenderLayer(
-                    id: "\(object.id ?? index)-\(modelPath)",
-                    debugDisplayName: ownerName,
-                    debugAssetPath: modelPath,
-                    debugMaskPaths: [],
-                    content: .image(placeholder),
-                    defaultTransform: passthroughTransform,
-                    transformSource: nil,
-                    fallbackSize: fallbackCanvasSize,
-                    sizeSource: nil,
-                    opacityMultiplier: clamp(object.instanceoverride?.alpha ?? 1, 0, 1),
-                    opacitySource: object.instanceoverride?.alpha == nil ? object.alphaValue : nil,
-                    baseMaskImage: nil,
-                    baseTint: object.imageTintColor,
-                    baseBrightness: object.imageBrightness,
-                    blendMode: object.resolvedBlendMode(fallback: .normal),
-                    // Utility compose layers are meant to sample existing framebuffer content.
-                    // In our fallback path we cannot access that buffer directly, so keep this
-                    // layer transparent and only apply its effects to avoid an opaque gray fill.
-                    copyBackground: false,
-                    cropOffset: .zero,
-                    puppetPath: nil,
-                    parallaxDepth: CGSize(
-                        width: parseVector(object.parallaxDepth, fallback: [1, 1]).value(
-                            at: 0, fallback: 1),
-                        height: parseVector(object.parallaxDepth, fallback: [1, 1]).value(
-                            at: 1, fallback: 1)),
-                    perspectiveProjection: object.perspective == true
-                        ? ScenePerspectiveProjection(
-                            canvasSize: fallbackCanvasSize,
-                            focalLength: perspectiveFocalLength)
-                        : nil,
-                    effects: await effectInstances(
-                        from: object.effects,
-                        store: store,
-                        renderTargetContentsByID: xrayRenderTargetContents,
-                        diagnostics: diagnostics,
-                        ownerName: ownerName),
-                    animationLayers: object.animationlayers ?? [],
-                    zIndex: Double(index))
+                return await utilityLayerFallback()
             }
             diagnostics.warning(
                 "Material",
@@ -3729,6 +3787,9 @@ private final class SceneWallpaperModel: ObservableObject {
                 store: store,
                 mode: textureSelectionMode)
         else {
+            if isUtilityLayer {
+                return await utilityLayerFallback()
+            }
             diagnostics.warning(
                 "Texture",
                 "No usable texture found for \(ownerName) material \(materialPath)"
@@ -3806,6 +3867,7 @@ private final class SceneWallpaperModel: ObservableObject {
             debugDisplayName: ownerName,
             debugAssetPath: selectedTexture.path,
             debugMaskPaths: materialMaskPaths,
+            visibilityBinding: object.visibilityBinding,
             content: resolvedContent,
             defaultTransform: transformSource.resolvedTransform(at: 0),
             transformSource: transformSource,
@@ -3897,6 +3959,7 @@ private final class SceneWallpaperModel: ObservableObject {
             debugDisplayName: object.debugName(index: index),
             debugAssetPath: nil,
             debugMaskPaths: [],
+            visibilityBinding: object.visibilityBinding,
             content: .text(content),
             defaultTransform: initialTransform,
             transformSource: transformSource,
@@ -3931,6 +3994,7 @@ private final class SceneWallpaperModel: ObservableObject {
             debugDisplayName: "Preview fallback",
             debugAssetPath: previewURL.lastPathComponent,
             debugMaskPaths: [],
+            visibilityBinding: nil,
             content: .image(image),
             defaultTransform: SceneObjectTransform(
                 origin: CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2),
@@ -4013,8 +4077,7 @@ private final class SceneWallpaperModel: ObservableObject {
         var objectIDs = Set<Int>()
 
         for object in scene.objects {
-            for effect in object.effects ?? []
-            where effect.visible != false && SceneEffectKind(file: effect.file) == .xray {
+            for effect in object.effects ?? [] where effect.visible != false {
                 for pass in effect.passes ?? [] {
                     for textureName in pass.textures.compactMap({ $0 }) {
                         guard let objectID = renderTargetObjectID(from: textureName) else {
@@ -4366,7 +4429,9 @@ private final class SceneWallpaperModel: ObservableObject {
     ) async -> [SceneEffectInstance] {
         var instances: [SceneEffectInstance] = []
 
-        for effect in (effects ?? []).filter({ $0.visible != false }) {
+        for effect in (effects ?? []).filter({
+            $0.visible != false || SceneVisibilityBinding(value: $0.visibleValue) != nil
+        }) {
             var values = effect.values
             var masks: [NSImage] = []
             var maskPaths: [String] = []
@@ -4390,6 +4455,19 @@ private final class SceneWallpaperModel: ObservableObject {
                 shaderPasses.append(contentsOf: runtimePasses)
                 shaderMetadataSources.append(
                     contentsOf: runtimePasses.map { $0.sourceBundle.metadata })
+                for runtimePass in runtimePasses {
+                    for (index, content) in runtimePass.textureContentsByIndex
+                    where texturesByIndex[index] == nil {
+                        texturesByIndex[index] = content
+                        if let texturePath = runtimePass.resolvedTexturePaths[index],
+                            let metadata = sceneTextureResolutionMetadata(
+                                texturePath: texturePath,
+                                store: store)
+                        {
+                            textureResolutionsByIndex[index] = metadata
+                        }
+                    }
+                }
 
                 if shaderPasses.isEmpty {
                     let declaredShaders = (material.passes ?? []).compactMap { $0.shader }
@@ -4499,6 +4577,7 @@ private final class SceneWallpaperModel: ObservableObject {
                     kind: SceneEffectKind(file: effect.file),
                     source: effect.file ?? "",
                     visible: effect.visible != false,
+                    visibilityBinding: SceneVisibilityBinding(value: effect.visibleValue),
                     values: values,
                     masks: masks,
                     maskPaths: maskPaths,
@@ -4620,6 +4699,15 @@ private final class SceneWallpaperModel: ObservableObject {
                 shaderName: shaderName,
                 sourcesByStage: preprocessResult.sourcesByStage)
 
+            await fillDefaultSamplerTextures(
+                reflection: preprocessResult.reflection,
+                metadata: sourceBundle.metadata,
+                materialPath: materialPath,
+                store: store,
+                rawTextureReferences: &rawTextureReferences,
+                resolvedTexturePaths: &resolvedTexturePaths,
+                textureContentsByIndex: &textureContentsByIndex)
+
             let uniformLayout = SceneShaderUniformLayout.build(
                 reflection: preprocessResult.reflection)
             let uniformBindings = SceneShaderUniformBindings.build(
@@ -4653,6 +4741,46 @@ private final class SceneWallpaperModel: ObservableObject {
         }
 
         return passes
+    }
+
+    private func fillDefaultSamplerTextures(
+        reflection: SceneShaderReflection,
+        metadata: SceneShaderMetadata,
+        materialPath: String,
+        store: SceneAssetStore,
+        rawTextureReferences: inout [Int: String],
+        resolvedTexturePaths: inout [Int: String],
+        textureContentsByIndex: inout [Int: SceneEffectTextureContent]
+    ) async {
+        for (samplerPosition, sampler) in reflection.samplers
+            .sorted(by: { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending })
+            .enumerated()
+        {
+            let slot = shaderTextureSlot(for: sampler.name, fallback: samplerPosition)
+            guard rawTextureReferences[slot] == nil,
+                let defaultReference = metadata.value(for: [sampler.name])?.flexibleString,
+                !defaultReference.isEmpty,
+                let texturePath = store.resolveTexturePath(
+                    textureName: defaultReference,
+                    materialPath: materialPath),
+                let textureContent = try? await sceneEffectTextureContent(
+                    texturePath: texturePath,
+                    store: store)
+            else {
+                continue
+            }
+
+            rawTextureReferences[slot] = defaultReference
+            resolvedTexturePaths[slot] = texturePath
+            textureContentsByIndex[slot] = textureContent
+        }
+    }
+
+    private func shaderTextureSlot(for uniformName: String, fallback: Int) -> Int {
+        let lower = uniformName.lowercased()
+        guard lower.hasPrefix("g_texture") else { return fallback }
+        let suffix = lower.replacingOccurrences(of: "g_texture", with: "")
+        return Int(suffix) ?? fallback
     }
 
     private func mergedShaderTextureReferences(
@@ -4921,7 +5049,7 @@ private final class SceneWallpaperModel: ObservableObject {
             oscillationScaleRange: oscillationScaleRange,
             oscillationFrequencyRange: oscillationFrequencyRange,
             seed: Double("\(object.id ?? index)-\(particlePath)".stableHash % 10_000),
-            sprite: materialInfo.sprite)
+            spriteFrames: materialInfo.spriteFrames)
     }
 
     private func particleMaterialInfo(
@@ -4966,12 +5094,14 @@ private final class SceneWallpaperModel: ObservableObject {
                 continue
             }
             return ParticleMaterialInfo(
-                sprite: image,
+                spriteFrames: particleSpriteFrames(
+                    from: image,
+                    animationMode: particle.animationmode),
                 opacityMultiplier: clamp(overbright, 0.35, 1.4))
         }
 
         return ParticleMaterialInfo(
-            sprite: nil,
+            spriteFrames: [],
             opacityMultiplier: clamp(overbright, 0.35, 1.4))
     }
 
@@ -5006,6 +5136,200 @@ private final class SceneWallpaperModel: ObservableObject {
         default:
             return []
         }
+    }
+
+    private func particleSpriteFrames(from image: NSImage, animationMode: String?) -> [NSImage] {
+        let mode = animationMode?.lowercased() ?? ""
+        guard mode.contains("randomframe") || mode.contains("sequence") else {
+            return [image]
+        }
+
+        let frames = alphaComponentSpriteFrames(from: image)
+        return frames.isEmpty ? [image] : frames
+    }
+
+    private func alphaComponentSpriteFrames(from image: NSImage) -> [NSImage] {
+        guard
+            let tiff = image.tiffRepresentation,
+            let bitmap = NSBitmapImageRep(data: tiff)
+        else {
+            return []
+        }
+
+        let width = bitmap.pixelsWide
+        let height = bitmap.pixelsHigh
+        guard width > 0, height > 0, width * height <= 8_000_000 else { return [] }
+
+        let hasAlpha = bitmap.hasAlpha
+        var opaqueAlphaSamples = 0
+        var totalAlphaSamples = 0
+        let alphaSampleStepX = max(1, width / 48)
+        let alphaSampleStepY = max(1, height / 48)
+        var sampleY = 0
+        while sampleY < height {
+            var sampleX = 0
+            while sampleX < width {
+                if let color = bitmap.colorAt(x: sampleX, y: sampleY) {
+                    totalAlphaSamples += 1
+                    if color.alphaComponent > 0.96 {
+                        opaqueAlphaSamples += 1
+                    }
+                }
+                sampleX += alphaSampleStepX
+            }
+            sampleY += alphaSampleStepY
+        }
+        let alphaLooksOpaque =
+            !hasAlpha || (totalAlphaSamples > 0
+                && Double(opaqueAlphaSamples) / Double(totalAlphaSamples) > 0.92)
+        var active = [Bool](repeating: false, count: width * height)
+        for y in 0..<height {
+            for x in 0..<width {
+                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
+                let alpha = Double(color.alphaComponent)
+                let luminance =
+                    Double(color.redComponent) * 0.299
+                    + Double(color.greenComponent) * 0.587
+                    + Double(color.blueComponent) * 0.114
+                active[y * width + x] = alphaLooksOpaque ? luminance > 0.025 : alpha > 0.04
+            }
+        }
+
+        var visited = [Bool](repeating: false, count: active.count)
+        var components: [(rect: CGRect, area: Int)] = []
+        var queue = [Int]()
+
+        for index in active.indices where active[index] && !visited[index] {
+            visited[index] = true
+            queue.removeAll(keepingCapacity: true)
+            queue.append(index)
+            var cursor = 0
+            var area = 0
+            var minX = width
+            var maxX = 0
+            var minY = height
+            var maxY = 0
+
+            while cursor < queue.count {
+                let current = queue[cursor]
+                cursor += 1
+                let x = current % width
+                let y = current / width
+                area += 1
+                minX = min(minX, x)
+                maxX = max(maxX, x)
+                minY = min(minY, y)
+                maxY = max(maxY, y)
+
+                let neighbors = [
+                    x > 0 ? current - 1 : nil,
+                    x + 1 < width ? current + 1 : nil,
+                    y > 0 ? current - width : nil,
+                    y + 1 < height ? current + width : nil,
+                ]
+                for neighbor in neighbors {
+                    guard let neighbor, active[neighbor], !visited[neighbor] else { continue }
+                    visited[neighbor] = true
+                    queue.append(neighbor)
+                }
+            }
+
+            let rectWidth = maxX - minX + 1
+            let rectHeight = maxY - minY + 1
+            guard area >= 48, rectWidth >= 6, rectHeight >= 6 else { continue }
+            let padding = 3
+            let cropMinX = max(0, minX - padding)
+            let cropMinY = max(0, minY - padding)
+            let cropMaxX = min(width - 1, maxX + padding)
+            let cropMaxY = min(height - 1, maxY + padding)
+            components.append((
+                rect: CGRect(
+                    x: CGFloat(cropMinX),
+                    y: CGFloat(cropMinY),
+                    width: CGFloat(cropMaxX - cropMinX + 1),
+                    height: CGFloat(cropMaxY - cropMinY + 1)),
+                area: area))
+        }
+
+        guard components.count > 1 else { return [] }
+        let largestArea = components.map(\.area).max() ?? 0
+        let largestRectArea = components.map { $0.rect.width * $0.rect.height }.max() ?? 0
+        let minimumFrameSide = CGFloat(max(10, min(width, height) / 90))
+        let filtered = components
+            .filter { component in
+                let rectArea = component.rect.width * component.rect.height
+                return component.area >= max(80, largestArea / 140)
+                    && rectArea >= max(120, largestRectArea / 180)
+                    && max(component.rect.width, component.rect.height) >= minimumFrameSide
+            }
+            .sorted { lhs, rhs in
+                if abs(lhs.rect.minY - rhs.rect.minY) > 8 {
+                    return lhs.rect.minY < rhs.rect.minY
+                }
+                return lhs.rect.minX < rhs.rect.minX
+            }
+            .prefix(64)
+
+        var proposedRect = CGRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) else {
+            return []
+        }
+
+        return filtered.compactMap { component in
+            let rect = component.rect.integral
+            if alphaLooksOpaque {
+                return luminanceAlphaCrop(from: bitmap, rect: rect)
+            }
+            guard let cropped = cgImage.cropping(to: rect) else { return nil }
+            return NSImage(
+                cgImage: cropped,
+                size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
+        }
+    }
+
+    private func luminanceAlphaCrop(from bitmap: NSBitmapImageRep, rect: CGRect) -> NSImage? {
+        let cropX = max(0, Int(rect.minX))
+        let cropY = max(0, Int(rect.minY))
+        let cropWidth = min(bitmap.pixelsWide - cropX, max(1, Int(rect.width)))
+        let cropHeight = min(bitmap.pixelsHigh - cropY, max(1, Int(rect.height)))
+        guard cropWidth > 0, cropHeight > 0,
+            let output = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: cropWidth,
+                pixelsHigh: cropHeight,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0)
+        else {
+            return nil
+        }
+
+        for y in 0..<cropHeight {
+            for x in 0..<cropWidth {
+                guard let color = bitmap.colorAt(x: cropX + x, y: cropY + y) else { continue }
+                let luminance =
+                    Double(color.redComponent) * 0.299
+                    + Double(color.greenComponent) * 0.587
+                    + Double(color.blueComponent) * 0.114
+                let alpha = clamp((luminance - 0.015) / 0.12, 0, 1)
+                output.setColor(
+                    NSColor(
+                        calibratedRed: color.redComponent,
+                        green: color.greenComponent,
+                        blue: color.blueComponent,
+                        alpha: CGFloat(alpha)),
+                    atX: x,
+                    y: y)
+            }
+        }
+
+        let image = NSImage(size: CGSize(width: cropWidth, height: cropHeight))
+        image.addRepresentation(output)
+        return image
     }
 
     private func isLikelyPlaceholderParticleSprite(_ image: NSImage) -> Bool {
@@ -5411,8 +5735,8 @@ private struct ScenePlayerStageError: LocalizedError {
 }
 
 private final class SceneAssetStore {
-    private static let builtinTransparentPNGBase64 = ""
-    //"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAABDWlDQ1BJQ0MgUHJvZmlsZQAAKJFjYGCSSCwoyGESYGDIzSspCnJ3UoiIjFJgf8XAyiDKwM0gxKCYmFxc4BgQ4MMABDAaFXy7xsAIoi/rgszClMcLuFJSi5OB9B8gTkkuKCphYGBMALKVy0sKQOwWIFskKRvMngFiFwEdCGSvAbHTIewDYDUQ9hWwmpAgZyD7BZDNlwRh/wCx08FsJg4QG2ov2A2OQHenKgB9T6LjCYGS1IoSEO2cX1BZlJmeUaIAsckzL1lPR8HIwMiMgQEU3hDVnwPB4cgodgYhhgAIscq9wJgIYmBg2YkQCwP6b40+A4MsM0JMTYmBQaiegWFjQXJpURnUGEbGswwMhPgAXi5LkaEeu2EAAABsZVhJZk1NACoAAAAIAAQBGgAFAAAAAQAAAD4BGwAFAAAAAQAAAEYBKAADAAAAAQACAACHaQAEAAAAAQAAAE4AAAAAAAAAkAAAAAEAAACQAAAAAQACoAIABAAAAAEAAAACoAMABAAAAAEAAAACAAAAAIcyVawAAAAJcEhZcwAAFiUAABYlAUlSJPAAAAALSURBVAgdY2BABwAAEgABgBTKzAAAAABJRU5ErkJggg=="
+    private static let builtinTransparentPNGBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAABDWlDQ1BJQ0MgUHJvZmlsZQAAKJFjYGCSSCwoyGESYGDIzSspCnJ3UoiIjFJgf8XAyiDKwM0gxKCYmFxc4BgQ4MMABDAaFXy7xsAIoi/rgszClMcLuFJSi5OB9B8gTkkuKCphYGBMALKVy0sKQOwWIFskKRvMngFiFwEdCGSvAbHTIewDYDUQ9hWwmpAgZyD7BZDNlwRh/wCx08FsJg4QG2ov2A2OQHenKgB9T6LjCYGS1IoSEO2cX1BZlJmeUaIAsckzL1lPR8HIwMiMgQEU3hDVnwPB4cgodgYhhgAIscq9wJgIYmBg2YkQCwP6b40+A4MsM0JMTYmBQaiegWFjQXJpURnUGEbGswwMhPgAXi5LkaEeu2EAAABsZVhJZk1NACoAAAAIAAQBGgAFAAAAAQAAAD4BGwAFAAAAAQAAAEYBKAADAAAAAQACAACHaQAEAAAAAQAAAE4AAAAAAAAAkAAAAAEAAACQAAAAAQACoAIABAAAAAEAAAACoAMABAAAAAEAAAACAAAAAIcyVawAAAAJcEhZcwAAFiUAABYlAUlSJPAAAAALSURBVAgdY2BABwAAEgABgBTKzAAAAABJRU5ErkJggg=="
     private static let builtinTransparentPNGData = Data(base64Encoded: builtinTransparentPNGBase64)
     private static let builtinProjectLayerModel = """
         {
@@ -6525,6 +6849,7 @@ private struct WallpaperEngineSceneObject: Decodable {
     let name: String?
     let image: String?
     let model: String?
+    let visibleValue: SceneJSONValue?
     let visible: Bool?
     let originValue: SceneJSONValue?
     let origin: String?
@@ -6588,6 +6913,14 @@ private struct WallpaperEngineSceneObject: Decodable {
         return brightness - 1
     }
 
+    var visibilityBinding: SceneVisibilityBinding? {
+        SceneVisibilityBinding(value: visibleValue)
+    }
+
+    func isVisible(settings: SceneRenderDebugSettings?) -> Bool {
+        visibilityBinding?.isVisible(settings: settings) ?? (visible != false)
+    }
+
     func resolvedBlendMode(fallback: BlendMode) -> BlendMode {
         switch colorBlendMode {
         case 6:
@@ -6646,7 +6979,8 @@ private struct WallpaperEngineSceneObject: Decodable {
         name = try container.decodeFlexibleString(forKey: .name)
         image = try container.decodeFlexibleString(forKey: .image)
         model = try container.decodeFlexibleString(forKey: .model)
-        visible = try container.decodeFlexibleBool(forKey: .visible)
+        visibleValue = try container.decodeIfPresent(SceneJSONValue.self, forKey: .visible)
+        visible = visibleValue?.boolValue
         originValue = try container.decodeIfPresent(SceneJSONValue.self, forKey: .origin)
         origin = originValue?.flexibleString
         sizeValue = try container.decodeIfPresent(SceneJSONValue.self, forKey: .size)
@@ -6827,6 +7161,7 @@ private struct SceneInstanceOverride: Decodable {
 
 private struct SceneEffect: Decodable {
     let file: String?
+    let visibleValue: SceneJSONValue?
     let visible: Bool?
     let passes: [SceneEffectPass]?
     let values: [String: SceneJSONValue]
@@ -6840,7 +7175,8 @@ private struct SceneEffect: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         file = try container.decodeFlexibleString(forKey: .file)
-        visible = try container.decodeFlexibleBool(forKey: .visible)
+        visibleValue = try container.decodeIfPresent(SceneJSONValue.self, forKey: .visible)
+        visible = visibleValue?.boolValue
         passes = try container.decodeIfPresent([SceneEffectPass].self, forKey: .passes)
 
         let dynamic = try decoder.container(keyedBy: DynamicCodingKey.self)
@@ -6885,6 +7221,29 @@ private func sceneScriptControls(from scene: WallpaperEngineScene) -> [SceneScri
         groupsByID[scriptValue.id] = scriptValue.controlGroup(title: title, target: target)
     }
 
+    func addVisible(_ value: SceneJSONValue?, title: String, target: String) {
+        guard let value,
+            let userName = value.userPropertyName,
+            !userName.isEmpty
+        else {
+            return
+        }
+        let groupID = "visible-\(userName.lowercased())"
+        guard groupsByID[groupID] == nil else { return }
+        groupsByID[groupID] = SceneScriptControlGroup(
+            id: groupID,
+            title: title,
+            target: target,
+            kind: "Visibility",
+            properties: [
+                SceneScriptProperty(
+                    name: userName,
+                    label: userName.readableScenePropertyName,
+                    kind: .checkbox,
+                    defaultValue: .bool(value.boolValue ?? true))
+            ])
+    }
+
     if let general = scene.general {
         add(general.bloomstrength, title: "Bloom strength", target: "Scene")
         add(general.bloomthreshold, title: "Bloom threshold", target: "Scene")
@@ -6903,10 +7262,12 @@ private func sceneScriptControls(from scene: WallpaperEngineScene) -> [SceneScri
         add(object.scaleValue, title: "Scale", target: target)
         add(object.anglesValue, title: "Angles", target: target)
         add(object.alphaValue, title: "Opacity", target: target)
+        addVisible(object.visibleValue, title: "Visible", target: target)
         add(object.text?.source, title: "Text", target: target)
 
         for (effectIndex, effect) in (object.effects ?? []).enumerated() {
             let effectTarget = "\(target) effect \(effectIndex + 1)"
+            addVisible(effect.visibleValue, title: "Visible", target: effectTarget)
             for (key, value) in effect.values {
                 add(value, title: key.readableScenePropertyName, target: effectTarget)
             }
@@ -6952,6 +7313,7 @@ struct SceneEffectInstance {
     let kind: SceneEffectKind
     let source: String
     let visible: Bool
+    let visibilityBinding: SceneVisibilityBinding?
     let values: [String: SceneJSONValue]
     let masks: [NSImage]
     let maskPaths: [String]
@@ -6966,8 +7328,9 @@ struct SceneEffectInstance {
             return true
         }
         switch kind {
-        case .shake, .pulse, .water, .foliage, .blur, .tint, .vhs, .filmGrain, .shine,
-            .godRays, .lightShafts, .iris, .refraction, .blend, .chromatic, .contrast, .xray:
+        case .shake, .pulse, .scroll, .water, .foliage, .blur, .tint, .vhs, .filmGrain, .shine,
+            .godRays, .lightShafts, .iris, .refraction, .blend, .skew, .caustics, .shimmer,
+            .audioBar, .fluidSimulation, .chromatic, .contrast, .xray:
             return true
         default:
             return false
@@ -6986,6 +7349,10 @@ struct SceneEffectInstance {
 
     var hasAuthoritativeShaderPasses: Bool {
         !shaderPasses.isEmpty
+    }
+
+    func isVisible(settings: SceneRenderDebugSettings?) -> Bool {
+        visibilityBinding?.isVisible(settings: settings) ?? visible
     }
 
     func textureImage(at index: Int) -> NSImage? {
@@ -7119,6 +7486,11 @@ enum SceneEffectKind {
     case blend
     case nitro
     case spin
+    case skew
+    case caustics
+    case shimmer
+    case audioBar
+    case fluidSimulation
     case chromatic
     case contrast
     case xray
@@ -7134,6 +7506,8 @@ enum SceneEffectKind {
             self = .blend
         } else if lower.contains("scroll") {
             self = .scroll
+        } else if lower.contains("caustics") {
+            self = .caustics
         } else if lower.contains("waterflow") {
             self = .waterFlow
         } else if lower.contains("water") || lower.contains("ripple") || lower.contains("waves") {
@@ -7176,6 +7550,14 @@ enum SceneEffectKind {
             self = .nitro
         } else if lower.contains("spin") || lower.contains("rotate") {
             self = .spin
+        } else if lower.contains("skew") {
+            self = .skew
+        } else if lower.contains("shimmer") {
+            self = .shimmer
+        } else if lower.contains("audio_bar") || lower.contains("audiobar") {
+            self = .audioBar
+        } else if lower.contains("fluidsimulation") || lower.contains("fluid_simulation") {
+            self = .fluidSimulation
         } else if lower.contains("chromatic") {
             self = .chromatic
         } else if lower.contains("contrast") || lower.contains("localcontrast") {
@@ -7294,6 +7676,7 @@ private struct MaterialPass: Decodable {
 
 private struct ParticleFile: Decodable {
     let material: String?
+    let animationmode: String?
     let maxcount: Int?
     let starttime: Double?
     let emitters: [ParticleComponent]
@@ -7304,6 +7687,7 @@ private struct ParticleFile: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case material
+        case animationmode
         case maxcount
         case starttime
         case emitter
@@ -7316,6 +7700,7 @@ private struct ParticleFile: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         material = try container.decodeFlexibleString(forKey: .material)
+        animationmode = try container.decodeFlexibleString(forKey: .animationmode)
         maxcount = try container.decodeFlexibleDouble(forKey: .maxcount).map { Int($0) }
         starttime = try container.decodeFlexibleDouble(forKey: .starttime)
         emitters = try container.decodeComponentArray(forKey: .emitter)
@@ -7657,6 +8042,11 @@ enum SceneJSONValue: Decodable {
             return values
         }
         return nil
+    }
+
+    fileprivate var userPropertyName: String? {
+        guard case .object(let values) = self else { return nil }
+        return values["user"]?.flexibleString
     }
 
     var arrayValue: [SceneJSONValue]? {

@@ -8,8 +8,9 @@ final class WallpaperDesktopPlayer: ObservableObject {
     static let shared = WallpaperDesktopPlayer()
 
     @Published private(set) var isActive = false
+    @Published private(set) var activeProject: WallpaperProject?
+    let sceneScriptRuntime = SceneScriptRuntime()
 
-    private var activeProject: WallpaperProject?
     private var controllers: [NSWindowController] = []
     private var observers: [NSObjectProtocol] = []
 
@@ -57,7 +58,8 @@ final class WallpaperDesktopPlayer: ObservableObject {
             let contentView = WallpaperProjectPlayerView(
                 project: project,
                 showChrome: false,
-                forceMuted: true
+                forceMuted: false,
+                scriptRuntime: sceneScriptRuntime
             )
             let hostingView = NSHostingView(rootView: contentView)
             let window = NSWindow(

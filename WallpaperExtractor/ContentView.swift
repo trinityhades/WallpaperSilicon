@@ -658,6 +658,9 @@ struct WorkshopDownloadView: View {
     @State private var password: String = ""
     @State private var steamGuardCode: String = ""
     @State private var isProcessing: Bool = false
+    @State private var isDownloadingApp: Bool = false
+    @State private var appDownloadError: String?
+    @State private var confirmOwnsWallpaperEngine: Bool = false
     @State private var rememberMe: Bool = true
     @State private var foundPKGFiles: [URL] = []
     @State private var showingPKGPicker: Bool = false
@@ -887,7 +890,51 @@ struct WorkshopDownloadView: View {
 
                         Spacer()
 
-                        Button("Download & Extract") {
+                            Button("Download Wallpaper Engine & Extract Assets") {
+                                // Ask for destination directory, then run download+extract
+                                let panel = NSOpenPanel()
+                                panel.canChooseDirectories = true
+                                panel.canChooseFiles = false
+                                panel.allowsMultipleSelection = false
+                                panel.prompt = "Choose Destination"
+                                panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+                                    .appendingPathComponent("Wallpaper-Engine-Assets")
+
+                                panel.begin { response in
+                                    guard response == .OK, let dest = panel.url else { return }
+                                    guard confirmOwnsWallpaperEngine else {
+                                        appDownloadError = "Please confirm you own Wallpaper Engine before downloading."
+                                        return
+                                    }
+                                    isDownloadingApp = true
+                                    appDownloadError = nil
+                                    Task {
+                                        do {
+                                            let copied = try await steamManager.downloadAppAndExtractAssets(
+                                                appID: steamManager.workshopAppID, destination: dest)
+                                            // Post a notification so the UI can refresh discovered assets
+                                            NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
+                                            // Open destination folder
+                                            NSWorkspace.shared.activateFileViewerSelecting(copied)
+                                        } catch {
+                                            appDownloadError = error.localizedDescription
+                                        }
+                                        await MainActor.run { isDownloadingApp = false }
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isDownloadingApp)
+
+                            Spacer()
+
+                            Toggle("I own a licensed copy of Wallpaper Engine", isOn: $confirmOwnsWallpaperEngine)
+                                .toggleStyle(.checkbox)
+                                .help("You must own Wallpaper Engine to download the app files.")
+
+                            Spacer()
+
+                            Button("Download & Extract") {
                             Task {
                                 isProcessing = true
                                 do {

@@ -10,12 +10,19 @@ struct WallpaperProjectPlayerView: View {
     let project: WallpaperProject
     let showChrome: Bool
     let forceMuted: Bool?
+    let scriptRuntime: SceneScriptRuntime?
     @AppStorage("wallpaperPlayerMuted") private var muted = false
 
-    init(project: WallpaperProject, showChrome: Bool = true, forceMuted: Bool? = nil) {
+    init(
+        project: WallpaperProject,
+        showChrome: Bool = true,
+        forceMuted: Bool? = nil,
+        scriptRuntime: SceneScriptRuntime? = nil
+    ) {
         self.project = project
         self.showChrome = showChrome
         self.forceMuted = forceMuted
+        self.scriptRuntime = scriptRuntime
     }
 
     var body: some View {

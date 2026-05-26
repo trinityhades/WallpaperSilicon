@@ -120,10 +120,10 @@ struct SceneShaderMetadata {
         annotation: [String: SceneJSONValue],
         uniformName: String?
     ) -> SceneShaderPropertySpec? {
-        let name = annotation["material"]?.flexibleString
+        let name = uniformName
+            ?? annotation["material"]?.flexibleString
             ?? annotation["combo"]?.flexibleString
             ?? annotation["name"]?.flexibleString
-            ?? uniformName
         guard let name, !name.isEmpty else { return nil }
 
         let defaultValue = annotation["default"] ?? annotation["value"]
