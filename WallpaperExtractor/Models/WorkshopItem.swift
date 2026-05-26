@@ -29,7 +29,8 @@ extension SteamCMDManager {
         var results: [WorkshopItem] = []
         let fm = FileManager.default
 
-        // Build candidate base paths: user-selected asset root, Steam workshop cache, and our effective app install base
+        // Build candidate base paths: user-selected workshop folder, Steam workshop cache,
+        // and our effective app install base.
         var basePaths: [URL] = []
         if let selected = self.selectedAssetRoot {
             basePaths.append(selected)

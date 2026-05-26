@@ -36,7 +36,7 @@ class SteamCMDManager: ObservableObject {
         }
     }
 
-    // If the user explicitly selects an assets folder in the UI, store it here.
+    // Legacy name: this is the user-selected workshop content folder override.
     @Published var selectedAssetRoot: URL? {
         didSet {
             if let url = selectedAssetRoot {
@@ -44,6 +44,13 @@ class SteamCMDManager: ObservableObject {
             } else {
                 UserDefaults.standard.removeObject(forKey: Self.assetRootDefaultsKey)
             }
+            objectWillChange.send()
+        }
+    }
+
+    @Published var defaultWallpaperAssetRoot: URL? {
+        didSet {
+            DefaultWallpaperAssetSettings.selectedRoot = defaultWallpaperAssetRoot
             objectWillChange.send()
         }
     }
@@ -104,6 +111,7 @@ class SteamCMDManager: ObservableObject {
             let url = URL(fileURLWithPath: savedAsset)
             if FileManager.default.fileExists(atPath: url.path) { selectedAssetRoot = url }
         }
+        defaultWallpaperAssetRoot = DefaultWallpaperAssetSettings.selectedRoot
 
         checkLoginStatus()
     }
@@ -532,8 +540,13 @@ class SteamCMDManager: ObservableObject {
     }
 
     func setSelectedAssetRoot(_ url: URL?) {
-        print("[SteamCMDManager] Setting selected asset root -> \(url?.path ?? "nil")")
+        print("[SteamCMDManager] Setting selected workshop folder -> \(url?.path ?? "nil")")
         selectedAssetRoot = url
+    }
+
+    func setDefaultWallpaperAssetRoot(_ url: URL?) {
+        print("[SteamCMDManager] Setting default Wallpaper Engine asset root -> \(url?.path ?? "nil")")
+        defaultWallpaperAssetRoot = url
     }
 
     // Return the effective assets folder for a given app if present (selected override first).

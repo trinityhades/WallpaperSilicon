@@ -2053,6 +2053,7 @@ struct SceneParticleSystemView: View {
         if let sprite = system.sprite(for: particle.spriteFrameIndex) {
             var localContext = context
             localContext.opacity = particle.opacity
+            localContext.addFilter(.colorMultiply(particle.color))
             if system.additiveBlending {
                 localContext.blendMode = .plusLighter
             }
@@ -2109,6 +2110,7 @@ struct SceneParticleSystemView: View {
 
         var localContext = context
         localContext.opacity = particle.opacity
+        localContext.addFilter(.colorMultiply(particle.color))
         if system.additiveBlending {
             localContext.blendMode = .plusLighter
         }
@@ -2127,6 +2129,7 @@ struct SceneParticleSystemView: View {
         if let sprite = system.sprite(for: particle.spriteFrameIndex) {
             var localContext = context
             localContext.opacity = particle.opacity
+            localContext.addFilter(.colorMultiply(particle.color))
             let rect = CGRect(
                 x: particle.position.x * scale - particle.size.width * scale / 2,
                 y: particle.position.y * scale - particle.size.height * scale / 2,
@@ -2161,6 +2164,22 @@ struct SceneParticleSystemView: View {
     }
 
     private func drawFog(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
+        if let sprite = system.sprite(for: particle.spriteFrameIndex) {
+            let width = max(16, particle.size.width * scale)
+            let height = max(10, particle.size.height * scale * 0.62)
+            let rect = CGRect(
+                x: particle.position.x * scale - width / 2,
+                y: particle.position.y * scale - height / 2,
+                width: width,
+                height: height)
+            var localContext = context
+            localContext.opacity = particle.opacity
+            localContext.addFilter(.colorMultiply(particle.color))
+            localContext.addFilter(.blur(radius: max(1, width * 0.025)))
+            localContext.draw(Image(nsImage: sprite), in: rect)
+            return
+        }
+
         let width = max(8, particle.size.width * scale * 0.7)
         let height = max(4, particle.size.height * scale * 0.35)
         let rect = CGRect(

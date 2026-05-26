@@ -68,7 +68,7 @@ struct WorkshopManagerView: View {
     }
 
     private var workshopBaseURL: URL {
-        // If the user selected an explicit asset root, prefer that. Otherwise fall back to Steam's workshop cache.
+        // If the user selected an explicit workshop folder, prefer that. Otherwise fall back to Steam's workshop cache.
         if let selected = steamManager.selectedAssetRoot {
             return selected
         }
@@ -133,7 +133,7 @@ struct WorkshopManagerView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Text("Assets Folder:")
+                    Text("Workshop Folder:")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     if let selected = steamManager.selectedAssetRoot {
@@ -164,6 +164,42 @@ struct WorkshopManagerView: View {
                     if steamManager.selectedAssetRoot != nil {
                         Button("Reveal") {
                             if let sel = steamManager.selectedAssetRoot {
+                                NSWorkspace.shared.activateFileViewerSelecting([sel])
+                            }
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("Default Assets:")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if let selected = steamManager.defaultWallpaperAssetRoot {
+                        Text(selected.path)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("Auto-detecting bundled or nearby Wallpaper Engine assets")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("Select Folder") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = false
+                        panel.allowsMultipleSelection = false
+                        if panel.runModal() == .OK, let url = panel.url {
+                            steamManager.setDefaultWallpaperAssetRoot(url)
+                        }
+                    }
+                    Button("Clear") {
+                        steamManager.setDefaultWallpaperAssetRoot(nil)
+                    }
+                    if steamManager.defaultWallpaperAssetRoot != nil {
+                        Button("Reveal") {
+                            if let sel = steamManager.defaultWallpaperAssetRoot {
                                 NSWorkspace.shared.activateFileViewerSelecting([sel])
                             }
                         }
