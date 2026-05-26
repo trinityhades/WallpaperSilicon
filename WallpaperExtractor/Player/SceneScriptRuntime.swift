@@ -414,6 +414,7 @@ extension SceneEffectKind {
 enum SceneScriptPropertyKind: Equatable {
     case slider(min: Double, max: Double, integer: Bool)
     case checkbox
+    case color
     case text
 }
 

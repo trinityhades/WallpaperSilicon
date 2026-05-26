@@ -692,7 +692,8 @@ private final class SceneMetalEffectStackRenderer {
             float phase = params.flags.x > 0.5 ? auxTexture2.sample(linearSampler, uv).r * 6.28318530718 : 0.0;
             float2 flowColors = pow(clamp(auxTexture.sample(linearSampler, uv).rg, 0.0, 1.0), float2(0.45454545));
             float2 flowMask = float2(flowColors.x - 0.498, 0.498 - flowColors.y) * 2.0;
-            float t = speed * params.time + phase;
+            float localTime = params.p3.x > 0.5 ? params.p3.y : params.time;
+            float t = speed * localTime + phase;
             float shaped = sin(fract(t / 6.28318530718) * 6.28318530718);
             shaped = shaped * 0.498 + 0.5;
             float base = step(0.0, cos(t));
@@ -768,8 +769,20 @@ private final class SceneMetalEffectStackRenderer {
                 1.0);
             result = sourceTexture.sample(linearSampler, sampleUV);
         } else if (effectType == 5) {
-            result = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.x);
-            result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, params.p0.y);
+            float4 blurred = gaussian(sourceTexture, linearSampler, uv, texel, params.p0.x);
+            if (params.flags.y > 0.5) {
+                float2 offsetUV = params.p1.xy / outputSize;
+                float4 offsetBlur = gaussian(sourceTexture, linearSampler, clamp(uv - offsetUV, 0.0, 1.0), texel, params.p0.x);
+                float mask = params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0;
+                float shadowVisibility = 1.0 - smoothstep(0.02, 0.85, original.a);
+                float alpha = clamp(params.p0.y * mask * offsetBlur.a * shadowVisibility, 0.0, 1.0);
+                float3 compositeColor = params.p2.rgb;
+                result.rgb = mix(original.rgb, compositeColor, alpha);
+                result.a = max(original.a, alpha);
+            } else {
+                result = blurred;
+                result = maskedMix(original, result, maskTexture, linearSampler, uv, params.flags.x, params.p0.y);
+            }
         } else if (effectType == 6) {
             float mask = params.flags.x > 0.5 ? opacityMaskSample(maskTexture, linearSampler, uv) : 1.0;
             if (params.flags.y > 0.5) {
@@ -1657,9 +1670,15 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 if source.contains("rotate2d") {
                     return .rotate2D
                 }
+                if source.contains("effects/t2") || source.contains("/t2/effect.json") {
+                    return .rotate2D
+                }
                 return nil
             case .generic:
                 let source = effect.source.lowercased()
+                if source.contains("effects/t2") || source.contains("/t2/effect.json") {
+                    return .rotate2D
+                }
                 if source.contains("clouds") || source.contains("cloudmotion") {
                     return .clouds
                 }
@@ -2046,6 +2065,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
             switch effectType {
             case .shake:
+                let source = effect.source.lowercased()
                 let friction = effect.vector(["friction"], fallback: [1, 1], at: metalTime, settings: settings)
                 let bounds = effect.vector(["bounds"], fallback: [0, 1], at: metalTime, settings: settings)
                 parameters.p0 = SIMD4<Float>(
@@ -2063,6 +2083,13 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     hasEffectTexture(effect, at: 3) || effect.primaryMaskImage != nil ? 1 : 0,
                     0,
                     0)
+                if source.contains("rotate3d") {
+                    parameters.p3 = SIMD4<Float>(
+                        1,
+                        Float(effect.double(["noise", "noisetime", "noisevalue"], fallback: 0, at: metalTime, settings: settings)),
+                        0,
+                        0)
+                }
             case .water:
                 parameters.p0 = SIMD4<Float>(
                     Float(effect.double(["speed", "flowspeed"], fallback: 1, at: metalTime, settings: settings)),
@@ -2115,12 +2142,32 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     0,
                     0)
             case .blur:
+                let isCompositeBlur = effect.hasValue(["compositealpha"])
+                    || effect.hasValue(["compositecolor"])
+                    || effect.hasValue(["compositeoffset"])
+                let blurScale = effect.vector(["scale"], fallback: [1, 1], at: metalTime, settings: settings)
+                let radiusFallback = isCompositeBlur
+                    ? max(1, max(abs(blurScale.value(at: 0, fallback: 1)), abs(blurScale.value(at: 1, fallback: 1))) * 2)
+                    : 6
+                let compositeOffset = effect.vector(["compositeoffset"], fallback: [0, 0], at: metalTime, settings: settings)
+                let compositeColor = normalizedRGB(effect.vector(["compositecolor"], fallback: [1, 1, 1], at: metalTime, settings: settings))
                 parameters.p0 = SIMD4<Float>(
-                    Float(max(0.25, effect.double(["radius", "sigma", "blur", "strength", "amount"], fallback: 6, at: metalTime, settings: settings))),
-                    Float(clamp(effect.double(["opacity", "alpha", "multiply"], fallback: 1, at: metalTime, settings: settings), 0, 1)),
+                    Float(max(0.25, effect.double(["radius", "sigma", "blur", "strength", "amount"], fallback: radiusFallback, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["compositealpha", "opacity", "alpha", "multiply"], fallback: isCompositeBlur ? 0.5 : 1, at: metalTime, settings: settings), 0, 1)),
                     0,
                     0)
+                parameters.p1 = SIMD4<Float>(
+                    Float(compositeOffset.value(at: 0, fallback: 0)),
+                    Float(-compositeOffset.value(at: 1, fallback: 0)),
+                    0,
+                    0)
+                parameters.p2 = SIMD4<Float>(
+                    Float(compositeColor.x),
+                    Float(compositeColor.y),
+                    Float(compositeColor.z),
+                    0)
                 parameters.flags.x = hasEffectTexture(effect, at: 1) || effect.primaryMaskImage != nil ? 1 : 0
+                parameters.flags.y = isCompositeBlur ? 1 : 0
             case .tint:
                 let color = normalizedRGB(
                     effect.vector(

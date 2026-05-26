@@ -36,7 +36,7 @@ struct WorkshopManagerView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Image(systemName: "rectangle.grid.2x2.fill")
                     .font(.system(size: 28))
@@ -60,7 +60,7 @@ struct WorkshopManagerView: View {
             panelContent()
         }
         .padding()
-        .frame(width: 800, height: 520)
+        .frame(width: 900, height: .infinity)
         .onAppear { loadItems() }
         .onReceive(NotificationCenter.default.publisher(for: .workshopItemsChanged)) { _ in
             loadItems()
@@ -68,7 +68,12 @@ struct WorkshopManagerView: View {
     }
 
     private var workshopBaseURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        // If the user selected an explicit asset root, prefer that. Otherwise fall back to Steam's workshop cache.
+        if let selected = steamManager.selectedAssetRoot {
+            return selected
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return home
             .appendingPathComponent("Library")
             .appendingPathComponent("Application Support")
             .appendingPathComponent("Steam")
@@ -97,6 +102,75 @@ struct WorkshopManagerView: View {
     @ViewBuilder
     private func localPanel() -> some View {
         VStack(alignment: .leading, spacing: 8) {
+            // Install base / assets selection
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("Install Base:")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text(steamManager.effectiveAppInstallBase.path)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button("Choose…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = false
+                        panel.allowsMultipleSelection = false
+                        if panel.runModal() == .OK, let url = panel.url {
+                            steamManager.setAppInstallBase(url)
+                            loadItems()
+                        }
+                    }
+                    Button("Reset") {
+                        steamManager.resetAppInstallBase()
+                        loadItems()
+                    }
+                    Button("Reveal") {
+                        NSWorkspace.shared.activateFileViewerSelecting([steamManager.effectiveAppInstallBase])
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("Assets Folder:")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if let selected = steamManager.selectedAssetRoot {
+                        Text(selected.path)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("Using Steam workshop path")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("Select Folder") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = false
+                        panel.allowsMultipleSelection = false
+                        if panel.runModal() == .OK, let url = panel.url {
+                            steamManager.setSelectedAssetRoot(url)
+                            loadItems()
+                        }
+                    }
+                    Button("Clear") {
+                        steamManager.setSelectedAssetRoot(nil)
+                        loadItems()
+                    }
+                    if steamManager.selectedAssetRoot != nil {
+                        Button("Reveal") {
+                            if let sel = steamManager.selectedAssetRoot {
+                                NSWorkspace.shared.activateFileViewerSelecting([sel])
+                            }
+                        }
+                    }
+                }
+            }
+
             HStack(spacing: 12) {
                 TextField("Search title or tag", text: $search)
                     .textFieldStyle(.roundedBorder)
@@ -113,9 +187,7 @@ struct WorkshopManagerView: View {
                 VStack(spacing: 8) {
                     Text("No workshop items found")
                         .foregroundColor(.secondary)
-                    Text(
-                        "Expected in: ~/Library/Application Support/Steam/steamapps/workshop/content/431960"
-                    )
+                    Text("Expected in: \(workshopBaseURL.path)")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 }

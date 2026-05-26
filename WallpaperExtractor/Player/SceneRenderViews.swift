@@ -317,8 +317,34 @@ struct SceneEffectTimingSection: View {
                 }
             }
         } label: {
-            Label("Effect timing", systemImage: "timer")
+            HStack(spacing: 8) {
+                Label("Effect timing", systemImage: "timer")
+                Spacer()
+                Button {
+                    copyTiming()
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.plain)
+                .help("Copy effect timing to clipboard")
+            }
         }
+    }
+
+    private func copyTiming() {
+        var lines: [String] = []
+        if profiler.topEntries.isEmpty {
+            lines.append("Effect timing: collecting samples...")
+        } else {
+            lines.append("Effect timing:")
+            for entry in profiler.topEntries {
+                lines.append(String(format: "%@: %.2f ms (%.0f%%)", entry.id, entry.averageMilliseconds, entry.share * 100))
+            }
+        }
+        let payload = lines.joined(separator: "\n")
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(payload, forType: .string)
     }
 }
 
@@ -365,8 +391,40 @@ struct SceneFrameTimingSection: View {
                 }
             }
         } label: {
-            Label("Frame timing", systemImage: "speedometer")
+            HStack(spacing: 8) {
+                Label("Frame timing", systemImage: "speedometer")
+                Spacer()
+                Button {
+                    copyTiming()
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.plain)
+                .help("Copy frame timing to clipboard")
+            }
         }
+    }
+
+    private func copyTiming() {
+        var lines: [String] = []
+        if profiler.cadenceFrameMilliseconds > 0 {
+            lines.append(String(format: "Cadence %.2f ms (%.1f fps)", profiler.cadenceFrameMilliseconds, profiler.cadenceFPS))
+        } else {
+            lines.append("Frame timing: collecting samples...")
+        }
+        if profiler.frameAverageMilliseconds > 0 {
+            lines.append(String(format: "CPU frame %.2f ms", profiler.frameAverageMilliseconds))
+        }
+        if !profiler.stageEntries.isEmpty {
+            lines.append("Stages:")
+            for entry in profiler.stageEntries {
+                lines.append(String(format: "%@: %.2f ms (%.0f%%)", entry.id, entry.averageMilliseconds, entry.share * 100))
+            }
+        }
+        let payload = lines.joined(separator: "\n")
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(payload, forType: .string)
     }
 }
 
@@ -428,6 +486,8 @@ struct SceneScriptPropertyControl: View {
                 format: integer ? "%.0f" : "%.2f")
         case .checkbox:
             Toggle(property.label, isOn: boolBinding)
+        case .color:
+            ColorPicker(property.label, selection: colorBinding, supportsOpacity: false)
         case .text:
             TextField(property.label, text: textBinding)
                 .textFieldStyle(.roundedBorder)
@@ -469,12 +529,44 @@ struct SceneScriptPropertyControl: View {
             })
     }
 
+    private var colorBinding: Binding<Color> {
+        Binding(
+            get: {
+                color(
+                    from: runtime.values[groupID]?[property.name]?.textValue
+                        ?? property.defaultValue.textValue)
+            },
+            set: { newValue in
+                setValue(.text(colorString(from: newValue)))
+            })
+    }
+
     private func setValue(_ value: SceneScriptPropertyValue) {
         var values = runtime.values
         var groupValues = values[groupID] ?? [:]
         groupValues[property.name] = value
         values[groupID] = groupValues
         runtime.values = values
+    }
+
+    private func color(from value: String) -> Color {
+        let components = value
+            .split { $0 == " " || $0 == "\t" || $0 == "," }
+            .compactMap { Double($0) }
+        guard components.count >= 3 else { return .white }
+        return Color(
+            red: clamp(components[0], 0, 1),
+            green: clamp(components[1], 0, 1),
+            blue: clamp(components[2], 0, 1))
+    }
+
+    private func colorString(from color: Color) -> String {
+        let nsColor = NSColor(color).usingColorSpace(.deviceRGB) ?? .white
+        return String(
+            format: "%.6f %.6f %.6f",
+            Double(nsColor.redComponent),
+            Double(nsColor.greenComponent),
+            Double(nsColor.blueComponent))
     }
 }
 
@@ -514,17 +606,21 @@ struct SceneCanvasView: View {
         let fitScale = min(
             proxy.size.width / max(document.canvasSize.width, 1),
             proxy.size.height / max(document.canvasSize.height, 1))
+        let coverScale = max(
+            proxy.size.width / max(document.canvasSize.width, 1),
+            proxy.size.height / max(document.canvasSize.height, 1))
+        let viewportScale = document.sceneSettings.cameraPreviewEnabled ? coverScale : fitScale
         let scaledSize = CGSize(
-            width: document.canvasSize.width * fitScale,
-            height: document.canvasSize.height * fitScale)
+            width: document.canvasSize.width * viewportScale,
+            height: document.canvasSize.height * viewportScale)
         let shouldTrackHover = debugSettings.showHoverInspector
         let visibleLayers = timedStage("layers.resolve") {
-            visibleLayerStates(at: elapsed, scale: fitScale)
+            visibleLayerStates(at: elapsed, scale: viewportScale)
         }
         let hoverInfos: [SceneLayerHoverInfo] =
             shouldTrackHover
             ? timedStage("hover.hitTest") {
-                hoveredLayers(at: hoverLocation, scale: fitScale, layers: visibleLayers)
+                hoveredLayers(at: hoverLocation, scale: viewportScale, layers: visibleLayers)
             }
             : []
         let labLayer = selectedLabLayer(
@@ -547,7 +643,7 @@ struct SceneCanvasView: View {
                         state: layer,
                         canvasSize: document.canvasSize,
                         sceneBackgroundColor: document.backgroundColor,
-                        scale: fitScale,
+                        scale: viewportScale,
                         time: elapsed,
                         muted: muted,
                         sceneSettings: document.sceneSettings,
@@ -558,7 +654,7 @@ struct SceneCanvasView: View {
                         SceneParticleSystemView(
                             system: system,
                             canvasSize: document.canvasSize,
-                            scale: fitScale,
+                            scale: viewportScale,
                             time: elapsed,
                             frameTimingProfiler: debugSettings.frameTimingProfiler,
                             particleStride: debugSettings.adaptiveParticleStride)
@@ -586,8 +682,8 @@ struct SceneCanvasView: View {
         .rotationEffect(.radians(cameraRoll), anchor: .center)
         .scaleEffect(sceneScale, anchor: .center)
         .offset(
-            x: cameraOffset.width * fitScale * 0.02,
-            y: cameraOffset.height * fitScale * 0.02
+            x: cameraOffset.width * viewportScale * 0.02,
+            y: cameraOffset.height * viewportScale * 0.02
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .topTrailing) {
@@ -603,7 +699,7 @@ struct SceneCanvasView: View {
                     state: labLayer,
                     canvasSize: document.canvasSize,
                     sceneBackgroundColor: document.backgroundColor,
-                    scale: fitScale,
+                    scale: viewportScale,
                     time: elapsed,
                     muted: muted,
                     sceneSettings: document.sceneSettings,
@@ -1933,7 +2029,11 @@ struct SceneParticleSystemView: View {
                 case .fog, .smoke:
                     drawFog(context: &context, particle: particle)
                 default:
-                    drawParticle(context: &context, particle: particle)
+                    if system.renderMode == .trail {
+                        drawTrailParticle(context: &context, particle: particle)
+                    } else {
+                        drawParticle(context: &context, particle: particle)
+                    }
                 }
                 index += stride
             }
@@ -1953,10 +2053,72 @@ struct SceneParticleSystemView: View {
         if let sprite = system.sprite(for: particle.spriteFrameIndex) {
             var localContext = context
             localContext.opacity = particle.opacity
+            if system.additiveBlending {
+                localContext.blendMode = .plusLighter
+            }
             localContext.draw(Image(nsImage: sprite), in: rect)
         } else {
             context.fill(
                 Path(ellipseIn: rect),
+                with: .color(particle.color.opacity(particle.opacity)))
+        }
+    }
+
+    private func drawTrailParticle(context: inout GraphicsContext, particle: SceneParticleSnapshot) {
+        let center = CGPoint(x: particle.position.x * scale, y: particle.position.y * scale)
+        let velocityMagnitude = max(1, hypot(particle.velocity.dx, particle.velocity.dy))
+        let lengthBoost = clamp(velocityMagnitude * scale * 0.018, 1.4, 5.5)
+        let width = max(1.4, particle.size.width * scale * 0.22)
+        let height = max(width * 3.5, particle.size.height * scale * lengthBoost)
+        if system.additiveBlending {
+            let invMagnitude = 1 / max(0.001, velocityMagnitude)
+            let direction = CGPoint(
+                x: particle.velocity.dx * invMagnitude,
+                y: particle.velocity.dy * invMagnitude)
+            let head = CGPoint(
+                x: center.x + direction.x * height * 0.12,
+                y: center.y + direction.y * height * 0.12)
+            let tail = CGPoint(
+                x: center.x - direction.x * height,
+                y: center.y - direction.y * height)
+            var streak = Path()
+            streak.move(to: tail)
+            streak.addLine(to: head)
+
+            var glowContext = context
+            glowContext.blendMode = .plusLighter
+            glowContext.opacity = particle.opacity * 0.55
+            glowContext.addFilter(.blur(radius: max(1.5, width * 0.7)))
+            glowContext.stroke(
+                streak,
+                with: .color(particle.color.opacity(0.85)),
+                lineWidth: max(width * 2.8, 3))
+
+            var coreContext = context
+            coreContext.blendMode = .plusLighter
+            coreContext.opacity = particle.opacity
+            coreContext.stroke(
+                streak,
+                with: .color(.white.opacity(0.9)),
+                lineWidth: max(width * 0.65, 1.1))
+            return
+        }
+
+        let angle = Angle(radians: atan2(particle.velocity.dx, -particle.velocity.dy))
+        let rect = CGRect(x: -width / 2, y: -height / 2, width: width, height: height)
+
+        var localContext = context
+        localContext.opacity = particle.opacity
+        if system.additiveBlending {
+            localContext.blendMode = .plusLighter
+        }
+        localContext.translateBy(x: center.x, y: center.y)
+        localContext.rotate(by: angle)
+        if let sprite = system.sprite(for: particle.spriteFrameIndex) {
+            localContext.draw(Image(nsImage: sprite), in: rect)
+        } else {
+            localContext.fill(
+                Path(roundedRect: rect, cornerRadius: width * 0.5),
                 with: .color(particle.color.opacity(particle.opacity)))
         }
     }

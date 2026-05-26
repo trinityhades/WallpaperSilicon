@@ -21,6 +21,46 @@ class SteamCMDManager: ObservableObject {
     }
 
     private static let defaultsKey = "steamcmd.path"
+    private static let installBaseDefaultsKey = "steamcmd.installBase"
+    private static let assetRootDefaultsKey = "steamcmd.selectedAssetRoot"
+
+    // Optional configured base directory for app installs (root that contains per-app folders).
+    @Published var configuredAppInstallBase: URL? {
+        didSet {
+            if let url = configuredAppInstallBase {
+                UserDefaults.standard.set(url.path, forKey: Self.installBaseDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.installBaseDefaultsKey)
+            }
+            objectWillChange.send()
+        }
+    }
+
+    // If the user explicitly selects an assets folder in the UI, store it here.
+    @Published var selectedAssetRoot: URL? {
+        didSet {
+            if let url = selectedAssetRoot {
+                UserDefaults.standard.set(url.path, forKey: Self.assetRootDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.assetRootDefaultsKey)
+            }
+            objectWillChange.send()
+        }
+    }
+
+    // Computed default base path for app installations.
+    private var defaultAppInstallRootBase: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library")
+            .appendingPathComponent("Application Support")
+            .appendingPathComponent("WallpaperExtractor")
+            .appendingPathComponent("steam_apps")
+    }
+
+    // Effective base used for app installs (configured or default)
+    var effectiveAppInstallBase: URL {
+        configuredAppInstallBase ?? defaultAppInstallRootBase
+    }
 
     private var defaultSteamCMDURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -55,6 +95,16 @@ class SteamCMDManager: ObservableObject {
             let url = URL(fileURLWithPath: saved)
             if FileManager.default.fileExists(atPath: url.path) { configuredSteamCMDPath = url }
         }
+        if let savedBase = UserDefaults.standard.string(forKey: Self.installBaseDefaultsKey) {
+            let url = URL(fileURLWithPath: savedBase)
+            if FileManager.default.fileExists(atPath: url.path) { configuredAppInstallBase = url }
+        }
+
+        if let savedAsset = UserDefaults.standard.string(forKey: Self.assetRootDefaultsKey) {
+            let url = URL(fileURLWithPath: savedAsset)
+            if FileManager.default.fileExists(atPath: url.path) { selectedAssetRoot = url }
+        }
+
         checkLoginStatus()
     }
 
@@ -468,6 +518,32 @@ class SteamCMDManager: ObservableObject {
         configuredSteamCMDPath = nil
     }
 
+    // MARK: - App install base / Assets selection
+
+    func setAppInstallBase(_ url: URL) {
+        print("[SteamCMDManager] Setting app install base -> \(url.path)")
+        configuredAppInstallBase = url
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    }
+
+    func resetAppInstallBase() {
+        print("[SteamCMDManager] Resetting app install base to default")
+        configuredAppInstallBase = nil
+    }
+
+    func setSelectedAssetRoot(_ url: URL?) {
+        print("[SteamCMDManager] Setting selected asset root -> \(url?.path ?? "nil")")
+        selectedAssetRoot = url
+    }
+
+    // Return the effective assets folder for a given app if present (selected override first).
+    func effectiveAssetsFolder(forAppID appID: String) -> URL? {
+        if let selected = selectedAssetRoot { return selected }
+        let installedApp = effectiveAppInstallBase.appendingPathComponent(appID)
+        let roots = findAssetRoots(in: installedApp)
+        return roots.first
+    }
+
     private func prepareSteamCMD() throws {
         guard let url = effectiveSteamCMDURL ?? configuredSteamCMDPath else { return }
         let path = url.path
@@ -555,13 +631,8 @@ class SteamCMDManager: ObservableObject {
     func downloadApp(appID: String, forcePlatform: String = "windows", installDir: URL? = nil) async throws -> URL {
         guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
 
-        // Destination dir for the app installation
-        let base = installDir ?? FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library")
-            .appendingPathComponent("Application Support")
-            .appendingPathComponent("WallpaperExtractor")
-            .appendingPathComponent("steam_apps")
-            .appendingPathComponent(appID)
+        // Destination dir for the app installation (use configured base or the default)
+        let base = installDir ?? effectiveAppInstallBase.appendingPathComponent(appID)
 
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
 
@@ -609,9 +680,21 @@ class SteamCMDManager: ObservableObject {
         process.waitUntilExit()
         outHandle.readabilityHandler = nil
 
+        // Read any remaining output and check for explicit SteamCMD error states
+        let remainingData = pipe.fileHandleForReading.readDataToEndOfFile()
+        let remainingOutput = String(data: remainingData, encoding: .utf8) ?? ""
+
+            // If SteamCMD printed an "Error! App 'NNNN' state is 0x..." line, treat as failure
+            if remainingOutput.range(of: #"Error! App '?\d+'? state is 0x"#, options: .regularExpression) != nil {
+            if remainingOutput.contains("operation not permitted") {
+                throw SteamCMDError.permissionDenied(
+                    "Execution blocked. Try removing quarantine on steamcmd or moving it to ~/Steam")
+            }
+            throw SteamCMDError.downloadFailed("App download failed: \(remainingOutput)")
+        }
+
         if process.terminationStatus != 0 {
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
+            let output = remainingOutput
             if output.contains("operation not permitted") {
                 throw SteamCMDError.permissionDenied(
                     "Execution blocked. Try removing quarantine on steamcmd or moving it to ~/Steam")
@@ -620,6 +703,7 @@ class SteamCMDManager: ObservableObject {
         }
 
         downloadProgress = "App download complete"
+        lastDownloadedPath = base
         return base
     }
 
