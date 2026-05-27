@@ -2075,6 +2075,23 @@ struct SceneParticleSystemView: View {
         let lengthBoost = clamp(velocityMagnitude * scale * 0.018, 1.4, 5.5)
         let width = max(1.4, particle.size.width * scale * 0.22)
         let height = max(width * 3.5, particle.size.height * scale * lengthBoost)
+        let angle = Angle(radians: atan2(particle.velocity.dx, -particle.velocity.dy))
+        let rect = CGRect(x: -width / 2, y: -height / 2, width: width, height: height)
+
+        if let sprite = system.sprite(for: particle.spriteFrameIndex) {
+            var localContext = context
+            localContext.opacity = particle.opacity
+            localContext.addFilter(.colorMultiply(particle.color))
+            if system.additiveBlending {
+                localContext.blendMode = .plusLighter
+                localContext.addFilter(.blur(radius: max(0.6, width * 0.18)))
+            }
+            localContext.translateBy(x: center.x, y: center.y)
+            localContext.rotate(by: angle)
+            localContext.draw(Image(nsImage: sprite), in: rect)
+            return
+        }
+
         if system.additiveBlending {
             let invMagnitude = 1 / max(0.001, velocityMagnitude)
             let direction = CGPoint(
@@ -2108,9 +2125,6 @@ struct SceneParticleSystemView: View {
                 lineWidth: max(width * 0.65, 1.1))
             return
         }
-
-        let angle = Angle(radians: atan2(particle.velocity.dx, -particle.velocity.dy))
-        let rect = CGRect(x: -width / 2, y: -height / 2, width: width, height: height)
 
         var localContext = context
         localContext.opacity = particle.opacity

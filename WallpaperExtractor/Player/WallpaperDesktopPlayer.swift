@@ -7,6 +7,9 @@ import SwiftUI
 final class WallpaperDesktopPlayer: ObservableObject {
     static let shared = WallpaperDesktopPlayer()
 
+    private static let lastProjectDefaultsKey = "WallpaperExtractor.lastDesktopProject"
+    private static let lastProjectCacheFolder = "WallpaperExtractor/LastWallpaperCache"
+
     @Published private(set) var isActive = false
     @Published private(set) var activeProject: WallpaperProject?
     let sceneScriptRuntime = SceneScriptRuntime()
@@ -72,6 +75,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
             window.contentView = hostingView
             window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
             window.ignoresMouseEvents = false
+            window.acceptsMouseMovedEvents = true
             window.isMovable = false
             window.isMovableByWindowBackground = false
             window.hidesOnDeactivate = false
@@ -89,12 +93,170 @@ final class WallpaperDesktopPlayer: ObservableObject {
         }
 
         isActive = !controllers.isEmpty
+
+        persistLastProject(project)
     }
 
     func stop() {
         activeProject = nil
         closeAllWindows()
         isActive = false
+    }
+
+    /// Persist the last-started desktop wallpaper so the app can restore it on next launch.
+    private func persistLastProject(_ project: WallpaperProject) {
+        struct Saved: Codable {
+            let rootPath: String
+            let packagePath: String?
+            let projectFile: String?
+            var cachedFolderPath: String?
+        }
+
+        // Initial save (cachedFolderPath will be filled later if we create a persistent cache)
+        var saved = Saved(
+            rootPath: project.rootURL.path,
+            packagePath: project.packageURL?.path,
+            projectFile: project.projectFile,
+            cachedFolderPath: nil
+        )
+        if let data = try? JSONEncoder().encode(saved) {
+            UserDefaults.standard.set(data, forKey: Self.lastProjectDefaultsKey)
+        }
+
+        // If this project references a package, ensure a persistent extracted cache exists
+        guard let packageURL = project.packageURL else { return }
+
+        Task.detached { [weak self] in
+            guard let self else { return }
+            do {
+                let cacheFolder = try await self.ensurePersistentCache(for: project, packageURL: packageURL)
+                saved.cachedFolderPath = cacheFolder.path
+                if let data = try? JSONEncoder().encode(saved) {
+                    UserDefaults.standard.set(data, forKey: Self.lastProjectDefaultsKey)
+                }
+            } catch {
+                // Extraction/caching failed; leave saved metadata as-is
+                print("[WallpaperDesktopPlayer] persistent cache creation failed: \(error)")
+            }
+        }
+    }
+
+    /// Attempt to restore the last-saved desktop wallpaper. No-op on failure.
+    func restoreLastActiveProject() async {
+        struct Saved: Codable {
+            let rootPath: String
+            let packagePath: String?
+            let projectFile: String?
+            let cachedFolderPath: String?
+        }
+
+        guard let data = UserDefaults.standard.data(forKey: Self.lastProjectDefaultsKey),
+              let saved = try? JSONDecoder().decode(Saved.self, from: data)
+        else { return }
+
+        // Prefer a persistent cache folder if one exists (extracted copy from last run)
+        if let cached = saved.cachedFolderPath,
+           FileManager.default.fileExists(atPath: cached)
+        {
+            let cachedURL = URL(fileURLWithPath: cached)
+            do {
+                let project = try WallpaperProjectLoader.loadProject(at: cachedURL)
+                start(project: project)
+                return
+            } catch {
+                // fallthrough to other restore strategies
+            }
+        }
+
+        // Next, try loading by package if present and exists, otherwise try the saved root folder.
+        if let packagePath = saved.packagePath, FileManager.default.fileExists(atPath: packagePath) {
+            let pkgURL = URL(fileURLWithPath: packagePath)
+            do {
+                let project = try WallpaperProjectLoader.loadProject(forPackage: pkgURL)
+                start(project: project)
+                return
+            } catch {
+                // fallthrough to attempt folder-based restore
+            }
+        }
+
+        if FileManager.default.fileExists(atPath: saved.rootPath) {
+            let folderURL = URL(fileURLWithPath: saved.rootPath)
+            do {
+                let project = try WallpaperProjectLoader.loadProject(at: folderURL)
+                start(project: project)
+                return
+            } catch {
+                return
+            }
+        }
+    }
+
+    // MARK: - Persistent cache helpers
+
+    private func applicationSupportRoot() throws -> URL {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        else { throw NSError(domain: "WallpaperDesktopPlayer", code: 1, userInfo: nil) }
+        let root = appSupport.appendingPathComponent(Self.lastProjectCacheFolder, isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    private func cacheFolder(for project: WallpaperProject) throws -> URL {
+        let signatureBase: String
+        if let packageURL = project.packageURL, let attrs = try? FileManager.default.attributesOfItem(atPath: packageURL.path) {
+            let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            signatureBase = "pkg:" + packageURL.path + ":\(size):\(Int(modified * 1000))"
+        } else if let projectJSON = project.projectJSONURL, FileManager.default.fileExists(atPath: projectJSON.path) {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: projectJSON.path) {
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                signatureBase = "folder:" + project.rootURL.path + ":\(size):\(Int(modified * 1000))"
+            } else {
+                signatureBase = "folder:" + project.rootURL.path
+            }
+        } else {
+            signatureBase = project.rootURL.path
+        }
+
+        let encoded = Data(signatureBase.utf8).base64EncodedString()
+        let safe = encoded
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "=", with: "")
+
+        let root = try applicationSupportRoot()
+        return root.appendingPathComponent(safe, isDirectory: true)
+    }
+
+    /// Ensure a persistent extracted cache exists for the given package project and return its folder.
+    private func ensurePersistentCache(for project: WallpaperProject, packageURL: URL) async throws -> URL {
+        let fm = FileManager.default
+        let dest = try cacheFolder(for: project)
+        if fm.fileExists(atPath: dest.path) {
+            return dest
+        }
+
+        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+
+        // Use a dedicated PackageExtractor instance to export all assets to the persistent cache.
+        let extractor = PackageExtractor()
+        try await extractor.extractPackage(from: packageURL)
+        try extractor.exportAll(to: dest)
+
+        // If the project.json is available alongside the package, copy it into the cache root.
+        let parent = packageURL.deletingLastPathComponent()
+        let projectJSON = parent.appendingPathComponent("project.json")
+        if FileManager.default.fileExists(atPath: projectJSON.path) {
+            let target = dest.appendingPathComponent("project.json")
+            if !FileManager.default.fileExists(atPath: target.path) {
+                try FileManager.default.copyItem(at: projectJSON, to: target)
+            }
+        }
+
+        return dest
     }
 
     private func rebuildForActiveProject() {

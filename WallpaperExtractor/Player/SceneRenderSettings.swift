@@ -35,6 +35,7 @@ enum SceneTextureSelectionMode: String, CaseIterable, Identifiable {
 enum SceneWallpaperScaleMode: String, CaseIterable, Identifiable {
     case fit
     case fill
+    case cover
     case stretch
 
     var id: String { rawValue }
@@ -45,6 +46,8 @@ enum SceneWallpaperScaleMode: String, CaseIterable, Identifiable {
             return "Fit"
         case .fill:
             return "Fill"
+        case .cover:
+            return "Cover"
         case .stretch:
             return "Stretch"
         }
@@ -56,6 +59,8 @@ enum SceneWallpaperScaleMode: String, CaseIterable, Identifiable {
             return "Scale to fit while preserving aspect ratio."
         case .fill:
             return "Fill the screen; content may be cropped."
+        case .cover:
+            return "Cover the screen while preserving aspect ratio; content may be cropped."
         case .stretch:
             return "Stretch to fill; aspect ratio may be ignored."
         }

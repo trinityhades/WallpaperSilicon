@@ -2563,16 +2563,25 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         }
 
         private func normalizedPointerPosition() -> SIMD2<Float> {
-            guard let view else { return .zero }
-            let screenPoint = NSEvent.mouseLocation
-            let windowPoint = view.window?.convertPoint(fromScreen: screenPoint) ?? screenPoint
-            let localPoint = view.convert(windowPoint, from: nil)
-            guard view.bounds.width > 0, view.bounds.height > 0 else { return .zero }
-            let x = ((localPoint.x - view.bounds.minX) / view.bounds.width) * 2 - 1
-            let y = ((localPoint.y - view.bounds.minY) / view.bounds.height) * 2 - 1
-            return SIMD2<Float>(
-                Float(clamp(Double(x), -1, 1)),
-                Float(clamp(Double(y), -1, 1)))
+            let pointer = SceneMouseTracker.shared.normalizedPointerPosition(
+                referenceFrame: pointerReferenceFrame())
+            return SIMD2<Float>(Float(pointer.x), Float(pointer.y))
+        }
+
+        private func pointerReferenceFrame() -> CGRect? {
+            guard let view, view.bounds.width > 1, view.bounds.height > 1 else {
+                return nil
+            }
+            if let window = view.window {
+                let windowRect = view.convert(view.bounds, to: nil)
+                return window.convertToScreen(windowRect)
+            }
+            guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(view.bounds) })
+                ?? NSScreen.main
+            else {
+                return nil
+            }
+            return screen.frame
         }
 
         private func nativeMetalParameters(
@@ -9054,26 +9063,12 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         else {
             return nil
         }
-        return window.convertToScreen(contentView.bounds)
+        let frame = window.convertToScreen(contentView.bounds)
+        return frame.contains(NSEvent.mouseLocation) ? frame : nil
     }
 
     private static func normalizedPointerPosition(referenceFrame: CGRect? = nil) -> CGPoint {
-        let location = NSEvent.mouseLocation
-        let frame: CGRect
-        if let referenceFrame,
-            referenceFrame.width > 1,
-            referenceFrame.height > 1
-        {
-            frame = referenceFrame
-        } else {
-            let screen = NSScreen.screens.first { $0.frame.contains(location) } ?? NSScreen.main
-            frame = screen?.frame ?? CGRect(x: 0, y: 0, width: 1, height: 1)
-        }
-        let normalizedX = ((location.x - frame.minX) / max(frame.width, 1)) * 2 - 1
-        let normalizedY = ((location.y - frame.minY) / max(frame.height, 1)) * 2 - 1
-        return CGPoint(
-            x: min(1, max(-1, normalizedX)),
-            y: min(1, max(-1, normalizedY)))
+        SceneMouseTracker.shared.normalizedPointerPosition(referenceFrame: referenceFrame)
     }
 }
 */

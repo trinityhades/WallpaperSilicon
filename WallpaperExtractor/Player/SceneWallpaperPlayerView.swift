@@ -1515,9 +1515,10 @@ struct SceneWallpaperPlayerView: View {
     let project: WallpaperProject
     let muted: Bool
     let showDebugUI: Bool
+    let providedScriptRuntime: SceneScriptRuntime?
 
     @StateObject private var model = SceneWallpaperModel()
-    @StateObject private var scriptRuntime = SceneScriptRuntime()
+    @StateObject private var ownedScriptRuntime = SceneScriptRuntime()
     @StateObject private var effectTimingProfiler = SceneEffectTimingProfiler()
     @StateObject private var frameTimingProfiler = SceneFrameTimingProfiler()
     @State private var showingDebugPanel = false
@@ -1543,10 +1544,11 @@ struct SceneWallpaperPlayerView: View {
         SceneTextureSelectionMode.automatic.rawValue
     @State private var audioSettings = SceneAudioSettings()
 
-    init(project: WallpaperProject, muted: Bool, showDebugUI: Bool = true) {
+    init(project: WallpaperProject, muted: Bool, showDebugUI: Bool = true, scriptRuntime: SceneScriptRuntime? = nil) {
         self.project = project
         self.muted = muted
         self.showDebugUI = showDebugUI
+        self.providedScriptRuntime = scriptRuntime
     }
 
     var body: some View {
@@ -1590,7 +1592,7 @@ struct SceneWallpaperPlayerView: View {
                     labLayerTargets: labLayerTargets,
                     audioSettings: $audioSettings,
                     audioTracks: model.audioTracks,
-                    scriptRuntime: scriptRuntime,
+                    scriptRuntime: providedScriptRuntime ?? ownedScriptRuntime,
                     effectTimingProfiler: effectTimingProfiler,
                     frameTimingProfiler: frameTimingProfiler,
                     reset: resetDebugSettings
@@ -1606,7 +1608,7 @@ struct SceneWallpaperPlayerView: View {
             await model.load(
                 project: project,
                 textureSelectionMode: textureSelectionMode,
-                scriptRuntime: scriptRuntime,
+                scriptRuntime: providedScriptRuntime ?? ownedScriptRuntime,
                 audioSettings: persistedAudioSettings)
             model.setMuted(muted)
         }
@@ -1674,7 +1676,7 @@ struct SceneWallpaperPlayerView: View {
 
     private var debugSettings: SceneRenderDebugSettings {
         let debugPanelExpanded = showDebugUI && showingDebugPanel
-        return SceneRenderDebugSettings(
+            return SceneRenderDebugSettings(
             showBaseContent: showBaseContent,
             showEffectOverlays: showEffectOverlays,
             showParticles: showParticles,
@@ -1691,7 +1693,7 @@ struct SceneWallpaperPlayerView: View {
             playbackSpeed: max(0, playbackSpeed),
             enableDirectMetalShake: enableDirectMetalShake,
             directMetalAnimationRate: clamp(directMetalAnimationRate, 0.1, 2.0),
-            scriptRuntime: scriptRuntime,
+            scriptRuntime: providedScriptRuntime ?? ownedScriptRuntime,
             effectTimingProfiler: effectTimingProfiler,
             frameTimingProfiler: frameTimingProfiler)
     }
@@ -1760,7 +1762,7 @@ struct SceneWallpaperPlayerView: View {
         enableDirectMetalShake = true
         directMetalAnimationRate = 0.45
         textureSelectionModeRaw = SceneTextureSelectionMode.automatic.rawValue
-        scriptRuntime.resetControlValues()
+        (providedScriptRuntime ?? ownedScriptRuntime).resetControlValues()
         effectTimingProfiler.reset()
         frameTimingProfiler.reset()
     }
@@ -2763,6 +2765,8 @@ struct SceneParticleSystem: Identifiable {
     let renderMode: SceneParticleRenderMode
     let additiveBlending: Bool
     let trailLength: Double
+    let rotationRange: ClosedRange<Double>
+    let angularVelocityRange: ClosedRange<Double>
 
     func sprite(for frameIndex: Int) -> NSImage? {
         guard !spriteFrames.isEmpty else { return nil }
@@ -2833,6 +2837,14 @@ struct SceneParticleSystem: Identifiable {
             width: particleSize,
             height: particleHeight(for: particleSize))
         let easedAlpha = alpha * (style == .star ? 0.45 + 0.55 * sin(progress * .pi) : 1)
+        let rotation = lerp(
+            rotationRange.lowerBound,
+            rotationRange.upperBound,
+            unitRandom(indexSeed + 12.8))
+            + lerp(
+                angularVelocityRange.lowerBound,
+                angularVelocityRange.upperBound,
+                unitRandom(indexSeed + 13.9)) * age
 
         return SceneParticleSnapshot(
             position: wrappedPosition,
@@ -2840,7 +2852,7 @@ struct SceneParticleSystem: Identifiable {
             velocity: velocity,
             color: color,
             opacity: easedAlpha,
-            rotation: .radians(unitRandom(indexSeed + 12.8) * .pi * 2),
+            rotation: .radians(rotation),
             spriteFrameIndex: Int(unitRandom(indexSeed + 11.9) * Double(max(spriteFrames.count, 1)))
         )
     }
@@ -4976,6 +4988,8 @@ private final class SceneWallpaperModel: ObservableObject {
         var oscillationFrequencyRange = 0.0...0.0
         var parsedVelocity = false
         let renderer = particle.renderers.first
+        let rendererOrientation = renderer?.string(["orientation"])?.lowercased() ?? ""
+        let keepsUpright = rendererOrientation.contains("upright")
         let renderMode: SceneParticleRenderMode =
             renderer?.name.contains("trail") == true ? .trail : .sprite
         let trailLength = clamp(
@@ -5025,6 +5039,38 @@ private final class SceneWallpaperModel: ObservableObject {
                     fallback: defaults.velocityMax)
                 parsedVelocity = true
             }
+        }
+
+        var rotationRange = 0.0...0.0
+        if !keepsUpright,
+            let rotation = particle.initializers.firstComponent(containing: ["rotation"])
+        {
+            let lower = particleScalar(
+                from: rotation,
+                keys: ["rotationmin", "anglemin", "min", "minimum"],
+                fallback: 0)
+            let upper = particleScalar(
+                from: rotation,
+                keys: ["rotationmax", "anglemax", "max", "maximum"],
+                fallback: .pi * 2)
+            rotationRange = min(lower, upper)...max(lower, upper)
+        }
+
+        var angularVelocityRange = 0.0...0.0
+        if !keepsUpright,
+            let angularVelocity = particle.initializers.firstComponent(containing: ["angularvelocity"])
+        {
+            let lower = particleScalar(
+                from: angularVelocity,
+                keys: ["angularvelocitymin", "velocitymin", "min", "minimum"],
+                fallback: 0,
+                preferredVectorIndex: 2)
+            let upper = particleScalar(
+                from: angularVelocity,
+                keys: ["angularvelocitymax", "velocitymax", "max", "maximum"],
+                fallback: 0,
+                preferredVectorIndex: 2)
+            angularVelocityRange = min(lower, upper)...max(lower, upper)
         }
 
         if let color = particle.initializers.firstComponent(containing: ["color"]) {
@@ -5218,7 +5264,9 @@ private final class SceneWallpaperModel: ObservableObject {
             spriteAspectRatio: materialInfo.spriteAspectRatio,
             renderMode: renderMode,
             additiveBlending: materialInfo.additiveBlending,
-            trailLength: trailLength)
+            trailLength: trailLength,
+            rotationRange: rotationRange,
+            angularVelocityRange: angularVelocityRange)
     }
 
     private func particleMaterialInfo(
@@ -5315,6 +5363,21 @@ private final class SceneWallpaperModel: ObservableObject {
         return ParticleMaterialInfo(
             spriteFrames: [],
             opacityMultiplier: clamp(overbright, 0.35, 1.4))
+    }
+
+    private func particleScalar(
+        from component: ParticleComponent,
+        keys: [String],
+        fallback: Double,
+        preferredVectorIndex: Int = 0
+    ) -> Double {
+        if let value = component.optionalDouble(keys) {
+            return value
+        }
+        if let vector = component.optionalVector(keys) {
+            return vector.value(at: preferredVectorIndex, fallback: vector.value(at: 0, fallback: fallback))
+        }
+        return fallback
     }
 
     private func particleTextureCandidates(

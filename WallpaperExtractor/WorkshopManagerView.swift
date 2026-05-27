@@ -9,6 +9,7 @@ struct WorkshopManagerView: View {
     @State private var items: [WorkshopItem] = []
     @State private var search: String = ""
     @State private var sortMode: SortMode = .downloadNewest
+    @State private var typeFilter: TypeFilter = .all
     @State private var panelMode: PanelMode = .local
     @State private var browserSelectedURL: URL?
     @State private var browserSelectedWorkshopID: String?
@@ -32,6 +33,15 @@ struct WorkshopManagerView: View {
         case local = "Local"
         case subscriptions = "Subscriptions"
         case discover = "Discover"
+        var id: String { rawValue }
+    }
+
+    enum TypeFilter: String, CaseIterable, Identifiable {
+        case all = "All"
+        case web = "Web"
+        case scene = "Scene"
+        case video = "Video"
+        case project = "Project"
         var id: String { rawValue }
     }
 
@@ -210,6 +220,12 @@ struct WorkshopManagerView: View {
             HStack(spacing: 12) {
                 TextField("Search title or tag", text: $search)
                     .textFieldStyle(.roundedBorder)
+                Picker("Type", selection: $typeFilter) {
+                    ForEach(TypeFilter.allCases) { t in
+                        Text(t.rawValue).tag(t)
+                    }
+                }
+                .pickerStyle(.menu)
                 Picker("Sort", selection: $sortMode) {
                     ForEach(SortMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
@@ -469,6 +485,10 @@ struct WorkshopManagerView: View {
                     || tags.localizedCaseInsensitiveContains(search)
             }
         }
+        // Filter by selected type
+        if typeFilter != .all {
+            result = result.filter { $0.typeTag == typeFilter.rawValue }
+        }
         switch sortMode {
         case .downloadNewest:
             result.sort { ($0.downloadDate ?? .distantPast) > ($1.downloadDate ?? .distantPast) }
@@ -534,22 +554,27 @@ private struct WorkshopItemCard: View {
                 .lineLimit(2)
                 .truncationMode(.tail)
 
-            if let tags = item.metadata.tags, !tags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(tags, id: \.self) { tag in
-                            Text(tag)
-                                .font(.caption)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.15))
-                                .cornerRadius(6)
-                        }
+            let extraTags = item.metadata.tags ?? []
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Text(item.typeTag)
+                        .font(.caption)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.20))
+                        .cornerRadius(6)
+                    ForEach(extraTags, id: \.self) { tag in
+                        Text(tag)
+                            .font(.caption)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.15))
+                            .cornerRadius(6)
                     }
                 }
-                .frame(height: 24)
-                .allowsHitTesting(false)
             }
+            .frame(height: 24)
+            .allowsHitTesting(false)
 
             HStack {
                 Button("Play") {

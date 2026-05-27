@@ -18,6 +18,23 @@ struct WorkshopItem: Identifiable {
     let pkgFiles: [URL]
     let downloadDate: Date?
 
+    var typeTag: String {
+        let rawType = (metadata.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fileExtension = ((metadata.file ?? "") as NSString).pathExtension.lowercased()
+
+        if rawType == "web" || fileExtension == "html" || fileExtension == "htm" {
+            return "Web"
+        }
+        if rawType == "video" || WallpaperProjectLoader.videoExtensions.contains(fileExtension) {
+            return "Video"
+        }
+        if rawType == "scene" || fileExtension == "json" || fileExtension == "pkg" {
+            return "Scene"
+        }
+        // Treat images, presets and unknown types as generic "Project"
+        return "Project"
+    }
+
     var isAnimatedPreview: Bool {
         guard let url = previewURL else { return false }
         return url.pathExtension.lowercased() == "gif"

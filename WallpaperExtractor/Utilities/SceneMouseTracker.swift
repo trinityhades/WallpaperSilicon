@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import CoreGraphics
 
 final class SceneMouseTracker {
     static let shared = SceneMouseTracker()
@@ -12,6 +13,8 @@ final class SceneMouseTracker {
 
     private var localMonitor: Any?
     private var globalMonitor: Any?
+    private var eventTap: CFMachPort?
+    private var eventTapRunLoopSource: CFRunLoopSource?
     private var isRunning = false
 
     func start() {
@@ -38,6 +41,40 @@ final class SceneMouseTracker {
             }
         }
 
+        // Also try to create a CG event tap as a more reliable system-wide fallback
+        // (listen-only so we don't modify events).
+        if eventTap == nil {
+            let combinedMask: CGEventMask = [
+                CGEventMask(1 << CGEventType.mouseMoved.rawValue),
+                CGEventMask(1 << CGEventType.leftMouseDown.rawValue),
+                CGEventMask(1 << CGEventType.leftMouseUp.rawValue),
+                CGEventMask(1 << CGEventType.leftMouseDragged.rawValue),
+                CGEventMask(1 << CGEventType.rightMouseDown.rawValue),
+                CGEventMask(1 << CGEventType.rightMouseUp.rawValue),
+                CGEventMask(1 << CGEventType.rightMouseDragged.rawValue),
+                CGEventMask(1 << CGEventType.otherMouseDown.rawValue),
+                CGEventMask(1 << CGEventType.otherMouseUp.rawValue),
+                CGEventMask(1 << CGEventType.otherMouseDragged.rawValue),
+            ].reduce(0, { $0 | $1 })
+
+            if let tap = CGEvent.tapCreate(tap: .cgSessionEventTap,
+                                           place: .headInsertEventTap,
+                                           options: .listenOnly,
+                                           eventsOfInterest: combinedMask,
+                                           callback: { _, type, event, _ in
+                SceneMouseTracker.shared.handleCGEvent(type: type, event: event)
+                return Unmanaged.passUnretained(event)
+            }, userInfo: nil) {
+                eventTap = tap
+                if let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) {
+                    eventTapRunLoopSource = source
+                    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+                }
+            } else {
+                print("[SceneMouseTracker] Failed to create CG event tap (may require Input Monitoring permission)")
+            }
+        }
+
         handleCurrentMouseLocation()
     }
 
@@ -49,6 +86,14 @@ final class SceneMouseTracker {
         if let globalMonitor {
             NSEvent.removeMonitor(globalMonitor)
             self.globalMonitor = nil
+        }
+        if let eventTapRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), eventTapRunLoopSource, .commonModes)
+            self.eventTapRunLoopSource = nil
+        }
+        if let eventTap {
+            CFMachPortInvalidate(eventTap)
+            self.eventTap = nil
         }
         isRunning = false
     }
@@ -114,6 +159,35 @@ final class SceneMouseTracker {
         currentLocationStorage = location
         previousLocationStorage = location
         lock.unlock()
+    }
+
+    fileprivate func handleCGEvent(type: CGEventType, event: CGEvent) {
+        let location = event.location
+        if type == .mouseMoved || type == .leftMouseDragged
+            || type == .rightMouseDragged || type == .otherMouseDragged
+        {
+            lock.lock()
+            previousLocationStorage = currentLocationStorage
+            currentLocationStorage = location
+            lock.unlock()
+        } else if type == .leftMouseDown || type == .rightMouseDown
+            || type == .otherMouseDown
+        {
+            lock.lock()
+            previousLocationStorage = currentLocationStorage
+            currentLocationStorage = location
+            isMouseDownStorage = true
+            lock.unlock()
+        } else if type == .leftMouseUp || type == .rightMouseUp
+            || type == .otherMouseUp
+        {
+            lock.lock()
+            previousLocationStorage = currentLocationStorage
+            currentLocationStorage = location
+            isMouseDownStorage = false
+            lastClickTimestampStorage = Date().timeIntervalSinceReferenceDate
+            lock.unlock()
+        }
     }
 
     private func normalizedPosition(for location: CGPoint, referenceFrame: CGRect?) -> CGPoint {

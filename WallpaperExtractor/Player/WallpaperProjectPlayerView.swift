@@ -90,7 +90,8 @@ struct WallpaperProjectPlayerView: View {
                     SceneWallpaperPlayerView(
                         project: project,
                         muted: effectiveMuted,
-                        showDebugUI: showChrome
+                        showDebugUI: showChrome,
+                        scriptRuntime: scriptRuntime
                     )
                 case .preset:
                     PresetWallpaperPlayerView(project: project)
@@ -145,6 +146,46 @@ private struct WebWallpaperView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
+        let userController = WKUserContentController()
+        let injection = """
+        window.__receiveDesktopPointer = function(data) {
+            try {
+                var nx = (data.normalized && data.normalized.x) || 0;
+                var ny = (data.normalized && data.normalized.y) || 0;
+                var lx = (data.local && data.local.x) || 0;
+                var ly = (data.local && data.local.y) || 0;
+                var scale = window.devicePixelRatio || 1;
+                var cssX = lx / scale;
+                var cssY = ly / scale;
+                var target = document.elementFromPoint(cssX, cssY) || document;
+                // Custom event for scripts that opt-in
+                try { window.dispatchEvent(new CustomEvent('desktoppointer', { detail: data })); } catch(e) {}
+
+                // Synthesize PointerEvent and MouseEvent on the element at the point
+                try {
+                    var pointerInit = { pointerId: 1, bubbles: true, cancelable: true, clientX: cssX, clientY: cssY, pointerType: 'mouse', isPrimary: true };
+                    var movePointer = new PointerEvent('pointermove', pointerInit);
+                    target.dispatchEvent(movePointer);
+                    var moveMouse = new MouseEvent('mousemove', { clientX: cssX, clientY: cssY, bubbles: true, cancelable: true });
+                    target.dispatchEvent(moveMouse);
+                } catch(e) {}
+
+                window.__lastDesktopDown = window.__lastDesktopDown || false;
+                var down = !!data.down;
+                if (down && !window.__lastDesktopDown) {
+                    try { target.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, bubbles: true, clientX: cssX, clientY: cssY, pointerType: 'mouse', isPrimary: true })); } catch(e) {}
+                    try { target.dispatchEvent(new MouseEvent('mousedown', { clientX: cssX, clientY: cssY, bubbles: true })); } catch(e) {}
+                } else if (!down && window.__lastDesktopDown) {
+                    try { target.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, bubbles: true, clientX: cssX, clientY: cssY, pointerType: 'mouse', isPrimary: true })); } catch(e) {}
+                    try { target.dispatchEvent(new MouseEvent('mouseup', { clientX: cssX, clientY: cssY, bubbles: true })); } catch(e) {}
+                    try { target.dispatchEvent(new MouseEvent('click', { clientX: cssX, clientY: cssY, bubbles: true })); } catch(e) {}
+                }
+                window.__lastDesktopDown = down;
+            } catch(e) {}
+        };
+        """
+        userController.addUserScript(WKUserScript(source: injection, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        configuration.userContentController = userController
         configuration.allowsAirPlayForMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
 
@@ -165,6 +206,8 @@ private struct WebWallpaperView: NSViewRepresentable {
         private var server: LocalHTTPFileServer?
         private var baseURL: URL?
         var loadedURL: URL?
+        private weak var webViewRef: WKWebView?
+        private var pointerTimer: Timer?
 
         init(projectRootURL: URL) {
             self.projectRootURL = projectRootURL
@@ -172,6 +215,7 @@ private struct WebWallpaperView: NSViewRepresentable {
 
         deinit {
             server?.stop()
+            stopPointerForwarding()
         }
 
         func load(url: URL, into webView: WKWebView) {
@@ -187,10 +231,56 @@ private struct WebWallpaperView: NSViewRepresentable {
                 let relativePath = Self.relativePath(from: projectRootURL, to: url)
                 let targetURL = baseURL.appendingPathComponent(relativePath)
                 webView.load(URLRequest(url: targetURL))
+                // keep a weak reference and start forwarding pointer state once the page finishes
+                webViewRef = webView
                 loadedURL = url
             } catch {
                 print("[WallpaperProjectPlayerView] Failed to start local web server: \(error)")
             }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            startPointerForwarding(to: webView)
+        }
+
+        private func startPointerForwarding(to webView: WKWebView) {
+            stopPointerForwarding()
+            webViewRef = webView
+            pointerTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self, weak webView] _ in
+                guard let self = self, let webView = webView else { return }
+                guard let window = webView.window else { return }
+                let viewRectInWindow = webView.convert(webView.bounds, to: nil)
+                let screenRect = window.convertToScreen(viewRectInWindow)
+                let state = SceneMouseTracker.shared.pointerState(referenceFrame: screenRect)
+                guard state.count >= 4 else { return }
+                let normalizedX = state[0]
+                let normalizedY = state[1]
+                let down = state[2]
+                let clickPulse = state[3]
+                let localX = (normalizedX + 1) * 0.5 * Double(screenRect.width)
+                // Convert normalized Y (-1..1 where -1 = bottom, +1 = top) to CSS/web coordinates (0 = top)
+                let localY = (1 - normalizedY) * 0.5 * Double(screenRect.height)
+                let jsonObj: [String: Any] = [
+                    "normalized": ["x": normalizedX, "y": normalizedY],
+                    "local": ["x": localX, "y": localY],
+                    "down": down,
+                    "click": clickPulse
+                ]
+                if let data = try? JSONSerialization.data(withJSONObject: jsonObj, options: []),
+                   let jsonString = String(data: data, encoding: .utf8) {
+                    let js = "window.__receiveDesktopPointer && window.__receiveDesktopPointer(\(jsonString));"
+                    webView.evaluateJavaScript(js, completionHandler: nil)
+                }
+            }
+            if let timer = pointerTimer {
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        }
+
+        private func stopPointerForwarding() {
+            pointerTimer?.invalidate()
+            pointerTimer = nil
+            webViewRef = nil
         }
 
         private static func relativePath(from rootURL: URL, to fileURL: URL) -> String {
