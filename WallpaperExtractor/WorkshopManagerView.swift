@@ -7,6 +7,7 @@ struct WorkshopManagerView: View {
     @EnvironmentObject private var extractor: PackageExtractor
     @Environment(\.dismiss) private var dismiss
     @State private var items: [WorkshopItem] = []
+    var onClose: (() -> Void)? = nil
     @State private var search: String = ""
     @State private var sortMode: SortMode = .downloadNewest
     @State private var typeFilter: TypeFilter = .all
@@ -49,18 +50,14 @@ struct WorkshopManagerView: View {
                     .foregroundColor(.accentColor)
                 Text("Workshop Items")
                     .font(.title2).bold()
-                Spacer()
-                Button("Close") { dismiss() }
-            }
-
-            HStack {
-                Picker("View", selection: $panelMode) {
+                Picker("", selection: $panelMode) {
                     ForEach(PanelMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
                 Spacer()
+                Button("Close") { requestClose() }
             }
 
             panelContent()
@@ -97,6 +94,14 @@ struct WorkshopManagerView: View {
 
     private var discoverURL: URL {
         URL(string: "https://steamcommunity.com/app/\(steamManager.workshopAppID)/workshop/")!
+    }
+
+    private func requestClose() {
+        if let onClose = onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
     }
 
     @ViewBuilder
@@ -243,6 +248,18 @@ struct WorkshopManagerView: View {
                 .disabled(isUpdatingSubscriptions)
             }
 
+            // Show SteamCMD progress while updating subscriptions
+            if steamManager.isDownloading || isUpdatingSubscriptions {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(steamManager.downloadProgress)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding(.top, 4)
+            }
+
             if items.isEmpty {
                 VStack(spacing: 8) {
                     Text("No workshop items found")
@@ -265,7 +282,7 @@ struct WorkshopManagerView: View {
                         spacing: 16
                     ) {
                         ForEach(filtered) { item in
-                            WorkshopItemCard(item: item, steamManager: steamManager)
+                            WorkshopItemCard(item: item, steamManager: steamManager, onClose: onClose)
                         }
                     }
                     .padding(.vertical, 8)
@@ -333,6 +350,17 @@ struct WorkshopManagerView: View {
                 }
             }
             .padding(.top, 6)
+            // Show progress when syncing from the discover panel as well
+            if steamManager.isDownloading || browserDownloading {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(steamManager.downloadProgress)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding(.top, 4)
+            }
         }
     }
 
@@ -397,10 +425,20 @@ private struct WorkshopItemCard: View {
     @ObservedObject var steamManager: SteamCMDManager
     @EnvironmentObject private var extractor: PackageExtractor
     @Environment(\.dismiss) private var dismiss
+    /// Optional closure to call to request closing the parent manager when embedded
+    var onClose: (() -> Void)? = nil
     @State private var confirmingDelete: Bool = false
     @State private var opening: Bool = false
     @State private var errorMessage: String?
     @State private var showingError: Bool = false
+
+    private func requestCloseLocal() {
+        if let onClose = onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -476,7 +514,7 @@ private struct WorkshopItemCard: View {
                                 print("[WorkshopManager] Successfully extracted package")
                                 await MainActor.run {
                                     print("[WorkshopManager] Dismissing view")
-                                    dismiss()
+                                    requestCloseLocal()
                                 }
                             } catch {
                                 print(

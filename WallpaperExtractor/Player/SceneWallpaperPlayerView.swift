@@ -8723,12 +8723,27 @@ private func projectUserProperty(
     name: String,
     definition: [String: Any]
 ) -> SceneScriptProperty? {
-    let label =
-        (definition["text"] as? String).flatMap { text in
-            text.isEmpty ? nil : SceneScriptPropertyParser.displayLabel(for: text)
-        } ?? SceneScriptPropertyParser.displayLabel(for: name)
+    let textField = definition["text"] as? String
+    func looksLikeHTML(_ text: String?) -> Bool {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        guard trimmed.count > 4 else { return false }
+        return trimmed.contains("<") && trimmed.contains(">")
+    }
+
+    let textIsHTML = looksLikeHTML(textField)
+    let label = (textField.flatMap { text in
+        // if the provided 'text' is HTML it's usually the rich content, not a label
+        guard !text.isEmpty, !textIsHTML else { return nil }
+        return SceneScriptPropertyParser.displayLabel(for: text)
+    }) ?? SceneScriptPropertyParser.displayLabel(for: name)
+
     let type = (definition["type"] as? String)?.lowercased() ?? ""
-    let rawValue = definition["value"]
+    // Prefer explicit "value" but if missing and the text field contains HTML,
+    // treat the HTML as the property's default value so it can be previewed.
+    var rawValue = definition["value"]
+    if rawValue == nil, textIsHTML {
+        rawValue = textField
+    }
 
     switch type {
     case "bool", "checkbox":

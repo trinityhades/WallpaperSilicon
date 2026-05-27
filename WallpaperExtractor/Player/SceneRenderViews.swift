@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import WebKit
 import SwiftUI
 
 struct SceneStatusView: View {
@@ -349,6 +350,44 @@ struct SceneDebugSliderRow: View {
     }
 }
 
+struct HTMLPreviewView: NSViewRepresentable {
+    let html: String
+
+    func makeNSView(context: Context) -> WKWebView {
+        let prefs = WKPreferences()
+        prefs.javaScriptEnabled = false
+        let config = WKWebViewConfiguration()
+        config.preferences = prefs
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.allowsBackForwardNavigationGestures = false
+        return webView
+    }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        let body = """
+        <html><head><meta name='viewport' content='width=device-width,initial-scale=1'/><style>body{font-family:-apple-system; font-size:13px; color: #FFFFFF; background: transparent; margin:0; padding:6px;} img{max-width:100%; height:auto; display:block;} a{color:#58a6ff;}</style></head><body>
+        \(html)
+        </body></html>
+        """
+        webView.loadHTMLString(body, baseURL: nil)
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    class Coordinator: NSObject, WKNavigationDelegate {
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
+                NSWorkspace.shared.open(url)
+                decisionHandler(.cancel)
+            } else {
+                decisionHandler(.allow)
+            }
+        }
+    }
+}
+
 struct SceneScriptDebugSection: View {
     @ObservedObject var runtime: SceneScriptRuntime
 
@@ -566,8 +605,12 @@ struct SceneScriptPropertyControl: View {
     let groupID: String
     let property: SceneScriptProperty
     @ObservedObject var runtime: SceneScriptRuntime
+    @State private var isEditing: Bool = false
 
     var body: some View {
+        let currentText = runtime.values[groupID]?[property.name]?.textValue
+            ?? property.defaultValue.textValue
+
         switch property.kind {
         case .slider(let min, let max, let integer):
             SceneDebugSliderRow(
@@ -580,9 +623,37 @@ struct SceneScriptPropertyControl: View {
         case .color:
             ColorPicker(property.label, selection: colorBinding, supportsOpacity: false)
         case .text:
-            TextField(property.label, text: textBinding)
-                .textFieldStyle(.roundedBorder)
+            if isHTML(currentText) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HTMLPreviewView(html: currentText)
+                        .frame(height: 96)
+                        .cornerRadius(6)
+                        .background(Color.black.opacity(0.03))
+
+                    HStack(spacing: 8) {
+                        Spacer()
+                        Button(isEditing ? "Done" : "Edit Raw") {
+                            withAnimation { isEditing.toggle() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    if isEditing {
+                        TextField(property.label, text: textBinding)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+            } else {
+                TextField(property.label, text: textBinding)
+                    .textFieldStyle(.roundedBorder)
+            }
         }
+    }
+
+    private func isHTML(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 4 else { return false }
+        return trimmed.contains("<") && trimmed.contains(">")
     }
 
     private func numberBinding(integer: Bool) -> Binding<Double> {

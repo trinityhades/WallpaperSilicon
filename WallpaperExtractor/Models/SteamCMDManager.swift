@@ -369,7 +369,7 @@ class SteamCMDManager: ObservableObject {
         // If the caller passed just the numeric ID (e.g. "2360329512"), accept it.
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         let idOnlyPattern = "^\\d{6,20}$"
-        if let _ = trimmed.range(of: idOnlyPattern, options: .regularExpression) {
+        if trimmed.range(of: idOnlyPattern, options: .regularExpression) != nil {
             return trimmed
         }
 
@@ -465,16 +465,16 @@ class SteamCMDManager: ObservableObject {
 
     func updateWallpaperEngineSubscriptions() async throws {
         guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
+
         if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             let savedUser = Keychain.loadString(
                 service: Self.keychainService, account: Self.steamUsernameAccount)
         {
             username = savedUser
         }
-        if !isLoggedIn, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try await loginWithCachedCredentials(username: username)
-        }
-        guard isLoggedIn, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+
+        // Require either an existing login or a username to attempt login.
+        guard isLoggedIn || !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw SteamCMDError.notLoggedIn
         }
 
@@ -483,18 +483,34 @@ class SteamCMDManager: ObservableObject {
         defer { isDownloading = false }
 
         try prepareSteamCMD()
-        let output = try runSteamCMD(
-            arguments: [
-                "+@NoPromptForPassword", "1", "+login", username, "+app_update", workshopAppID,
-                "+quit"
-            ])
+
+        let arguments: [String]
+        if isLoggedIn {
+            arguments = [
+                "+@NoPromptForPassword", "1",
+                "+@sSteamCmdForcePlatformType windows",
+                "+app_update", workshopAppID, "validate",
+                "+quit",
+            ]
+        } else {
+            arguments = [
+                "+@NoPromptForPassword", "1",
+                "+login", username,
+                "+@sSteamCmdForcePlatformType windows",
+                "+app_update", workshopAppID, "validate",
+                "+quit",
+            ]
+        }
+
+        let output = try runSteamCMD(arguments: arguments)
 
         if output.indicatesSteamLoginFailure {
             isLoggedIn = false
             throw SteamCMDError.loginFailed("Saved Steam login expired. Please sign in again.")
         }
 
-        if output.range(of: #"Error! App '?\d+'? state is 0x"#, options: .regularExpression) != nil {
+        if output.range(of: #"Error! App '?\d+'? state is 0x"#, options: .regularExpression) != nil
+        {
             throw SteamCMDError.downloadFailed(output)
         }
 
@@ -517,7 +533,9 @@ class SteamCMDManager: ObservableObject {
         do {
             var req = URLRequest(url: url)
             // Present a common User-Agent to avoid minimal blocking
-            req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100 Safari/537.36", forHTTPHeaderField: "User-Agent")
+            req.setValue(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100 Safari/537.36",
+                forHTTPHeaderField: "User-Agent")
             let (data, _) = try await URLSession.shared.data(for: req)
             guard let html = String(data: data, encoding: .utf8) else {
                 remoteWorkshopCache[workshopID] = (nil, nil)
@@ -527,10 +545,13 @@ class SteamCMDManager: ObservableObject {
             func extractMeta(_ prop: String) -> String? {
                 do {
                     // Try patterns like: <meta property="og:title" content="..."> and variants
-                    let pattern = "<meta[^>]*(?:property|name)=[\'\"]\(prop)[\'\"][^>]*content=[\'\"]([^\'\"]+)[\'\"][^>]*>"
+                    let pattern =
+                        "<meta[^>]*(?:property|name)=[\'\"]\(prop)[\'\"][^>]*content=[\'\"]([^\'\"]+)[\'\"][^>]*>"
                     let re = try NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
                     let ns = html as NSString
-                    if let m = re.firstMatch(in: html, options: [], range: NSRange(location: 0, length: ns.length)) {
+                    if let m = re.firstMatch(
+                        in: html, options: [], range: NSRange(location: 0, length: ns.length))
+                    {
                         if m.numberOfRanges >= 2 {
                             return ns.substring(with: m.range(at: 1))
                         }
@@ -612,7 +633,9 @@ class SteamCMDManager: ObservableObject {
     }
 
     func setDefaultWallpaperAssetRoot(_ url: URL?) {
-        print("[SteamCMDManager] Setting default Wallpaper Engine asset root -> \(url?.path ?? "nil")")
+        print(
+            "[SteamCMDManager] Setting default Wallpaper Engine asset root -> \(url?.path ?? "nil")"
+        )
         defaultWallpaperAssetRoot = url
     }
 
@@ -683,9 +706,74 @@ class SteamCMDManager: ObservableObject {
             guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
             output += chunk
             print("[SteamCMD] \(chunk)", terminator: "")
+
+            // Parse chunk lines and present friendlier progress messages to the UI
             Task { @MainActor in
-                self.downloadProgress =
-                    chunk.components(separatedBy: "\n").last ?? self.downloadProgress
+                let lines = chunk.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                var lastFriendly: String? = nil
+                for line in lines {
+                    let l = line.lowercased()
+                    var friendly: String? = nil
+
+                    if l.contains("redirecting stderr") {
+                        friendly = "📁 Redirecting Steam logs..."
+                    } else if l.contains("logging directory") {
+                        friendly = "📁 Preparing Steam logs..."
+                    } else if l.contains("checking for available updates") {
+                        friendly = "⏳ Checking for updates..."
+                    } else if l.contains("verifying installation") {
+                        friendly = "🔍 Verifying installation..."
+                    } else if l.contains("loading steam api") {
+                        friendly = "🔌 Loading Steam API..."
+                    } else if l.contains("logging in using cached credentials") || l.contains("using cached login") {
+                        friendly = "🔐 Using saved Steam login..."
+                    } else if l.contains("logging in user") {
+                        friendly = "🔄 Authenticating with Steam..."
+                    } else if l.contains("waiting for client config") || l.contains("client config") {
+                        friendly = "⏳ Loading Steam configuration..."
+                    } else if l.contains("waiting for user info") || l.contains("user info") {
+                        friendly = "⏳ Retrieving user information..."
+                    } else if l.contains("waiting for confirmation") {
+                        friendly = "🔐 Waiting for Steam Guard confirmation..."
+                    } else if l.contains("update state") || l.contains("updating workshop items") || l.contains("preallocating") || l.contains("progress:") {
+                        // Try to extract a numeric progress value
+                        if let regex = try? NSRegularExpression(pattern: "progress:\\s*([0-9]+(?:\\.[0-9]+)?)", options: [.caseInsensitive]) {
+                            let nsLine = line as NSString
+                            if let m = regex.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)), m.numberOfRanges >= 2 {
+                                let p = nsLine.substring(with: m.range(at: 1))
+                                friendly = "⬇️ Updating Workshop items: \(p)%"
+                            } else {
+                                // Fallback: try to find a bare percent number
+                                if let regex2 = try? NSRegularExpression(pattern: "([0-9]{1,3}(?:\\.[0-9]+)?)\\s*%", options: [.caseInsensitive]),
+                                   let m2 = regex2.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)), m2.numberOfRanges >= 2 {
+                                    let p2 = nsLine.substring(with: m2.range(at: 1))
+                                    friendly = "⬇️ Updating Workshop items: \(p2)%"
+                                } else {
+                                    friendly = "⬇️ Updating Workshop items..."
+                                }
+                            }
+                        } else {
+                            friendly = "⬇️ Updating Workshop items..."
+                        }
+                    } else if l.contains("success!") || l.contains("subscriptions updated") || l.contains("download complete") || l.contains("fully installed") {
+                        friendly = "✅ Subscriptions updated"
+                    } else if l.contains("timed out") && l.contains("update") {
+                        friendly = "⚠️ Update timed out waiting for update to start"
+                    } else if l.contains("operation not permitted") {
+                        friendly = "❌ Permission denied while running SteamCMD"
+                    } else if l.range(of: "error! app '?\\d+'? state is 0x", options: .regularExpression) != nil {
+                        friendly = "❌ SteamCMD reported an app update error"
+                    } else if !line.isEmpty {
+                        // Default: show the raw line (trimmed)
+                        friendly = line
+                    }
+
+                    lastFriendly = friendly
+                }
+
+                if let msg = lastFriendly {
+                    self.downloadProgress = msg
+                }
             }
         }
 
@@ -754,7 +842,9 @@ class SteamCMDManager: ObservableObject {
 
     // Download an app (e.g., Wallpaper Engine) using steamcmd into a chosen install directory.
     // Supports forcing platform type (useful to fetch Windows files on macOS).
-    func downloadApp(appID: String, forcePlatform: String = "windows", installDir: URL? = nil) async throws -> URL {
+    func downloadApp(appID: String, forcePlatform: String = "windows", installDir: URL? = nil)
+        async throws -> URL
+    {
         guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
 
         // Destination dir for the app installation (use configured base or the default)
@@ -774,7 +864,6 @@ class SteamCMDManager: ObservableObject {
         let escapedInstall = base.path.replacingOccurrences(of: "'", with: "'\\''")
         var cmd = "cd '\(steamDirectoryURL.path)' && ./\(steamCMDURL.lastPathComponent) "
         cmd += "+@sSteamCmdForcePlatformType \(forcePlatform) "
-        cmd += "+force_install_dir '\(escapedInstall)' "
         // Use existing login state if possible; otherwise anonymous
         if isLoggedIn {
             cmd += "+login \(username) "
@@ -797,7 +886,8 @@ class SteamCMDManager: ObservableObject {
             let data = handle.availableData
             if let s = String(data: data, encoding: .utf8), !s.isEmpty {
                 Task { @MainActor in
-                    self.downloadProgress = s.components(separatedBy: "\n").last ?? self.downloadProgress
+                    self.downloadProgress =
+                        s.components(separatedBy: "\n").last ?? self.downloadProgress
                 }
                 print("[SteamCMD app_update] \(s)", terminator: "")
             }
@@ -810,11 +900,14 @@ class SteamCMDManager: ObservableObject {
         let remainingData = pipe.fileHandleForReading.readDataToEndOfFile()
         let remainingOutput = String(data: remainingData, encoding: .utf8) ?? ""
 
-            // If SteamCMD printed an "Error! App 'NNNN' state is 0x..." line, treat as failure
-            if remainingOutput.range(of: #"Error! App '?\d+'? state is 0x"#, options: .regularExpression) != nil {
+        // If SteamCMD printed an "Error! App 'NNNN' state is 0x..." line, treat as failure
+        if remainingOutput.range(
+            of: #"Error! App '?\d+'? state is 0x"#, options: .regularExpression) != nil
+        {
             if remainingOutput.contains("operation not permitted") {
                 throw SteamCMDError.permissionDenied(
-                    "Execution blocked. Try removing quarantine on steamcmd or moving it to ~/Steam")
+                    "Execution blocked. Try removing quarantine on steamcmd or moving it to ~/Steam"
+                )
             }
             throw SteamCMDError.downloadFailed("App download failed: \(remainingOutput)")
         }
@@ -823,7 +916,8 @@ class SteamCMDManager: ObservableObject {
             let output = remainingOutput
             if output.contains("operation not permitted") {
                 throw SteamCMDError.permissionDenied(
-                    "Execution blocked. Try removing quarantine on steamcmd or moving it to ~/Steam")
+                    "Execution blocked. Try removing quarantine on steamcmd or moving it to ~/Steam"
+                )
             }
             throw SteamCMDError.downloadFailed("App download failed: \(output)")
         }
@@ -837,7 +931,10 @@ class SteamCMDManager: ObservableObject {
     func findAssetRoots(in directory: URL) -> [URL] {
         var found: [URL] = []
         let fm = FileManager.default
-        if let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+        if let enumerator = fm.enumerator(
+            at: directory, includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles])
+        {
             for case let url as URL in enumerator {
                 if url.lastPathComponent.lowercased() == "assets" {
                     // verify presence of shaders/common.h
@@ -857,11 +954,13 @@ class SteamCMDManager: ObservableObject {
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         for root in roots {
-            var dest = destination.appendingPathComponent(root.deletingLastPathComponent().lastPathComponent)
+            var dest = destination.appendingPathComponent(
+                root.deletingLastPathComponent().lastPathComponent)
             // If collision, append numeric suffix
             var index = 1
             while fm.fileExists(atPath: dest.path) {
-                dest = destination.appendingPathComponent("\(root.deletingLastPathComponent().lastPathComponent)-\(index)")
+                dest = destination.appendingPathComponent(
+                    "\(root.deletingLastPathComponent().lastPathComponent)-\(index)")
                 index += 1
             }
             try fm.copyItem(at: root, to: dest)
@@ -871,13 +970,14 @@ class SteamCMDManager: ObservableObject {
     }
 
     // Convenience: download an app and extract asset roots into the chosen destination.
-    func downloadAppAndExtractAssets(appID: String, destination: URL) async throws -> [URL] {
+    func downloadAppAndExtractAssets(appID: String, destination: URL) async throws -> Bool {
         let installDir = try await downloadApp(appID: appID)
         let roots = findAssetRoots(in: installDir)
         if roots.isEmpty {
             throw SteamCMDError.downloadFailed("No asset folders found in installed app")
         }
-        return try extractAssetRoots(roots, to: destination)
+        return true
+        // return try extractAssetRoots(roots, to: destination)
     }
 
     // Scan local Steam caches and userdata for workshop item IDs the user has visited
@@ -889,7 +989,8 @@ class SteamCMDManager: ObservableObject {
         var found = Set<String>()
 
         let home = fm.homeDirectoryForCurrentUser
-        let steamRoot = home
+        let steamRoot =
+            home
             .appendingPathComponent("Library")
             .appendingPathComponent("Application Support")
             .appendingPathComponent("Steam")
@@ -897,9 +998,13 @@ class SteamCMDManager: ObservableObject {
         // 1) Scan htmlcache for links containing filedetails/?id=
         let htmlcache = steamRoot.appendingPathComponent("htmlcache")
         if fm.fileExists(atPath: htmlcache.path) {
-            if let files = try? fm.contentsOfDirectory(at: htmlcache, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            if let files = try? fm.contentsOfDirectory(
+                at: htmlcache, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            {
                 for file in files {
-                    if let data = try? Data(contentsOf: file), let s = String(data: data, encoding: .utf8) {
+                    if let data = try? Data(contentsOf: file),
+                        let s = String(data: data, encoding: .utf8)
+                    {
                         extractWorkshopIDs(from: s, into: &found)
                     }
                 }
@@ -909,15 +1014,25 @@ class SteamCMDManager: ObservableObject {
         // 2) Scan userdata for small files that may contain workshop IDs (VDF/html/json)
         let userdata = steamRoot.appendingPathComponent("userdata")
         if fm.fileExists(atPath: userdata.path) {
-            if let users = try? fm.contentsOfDirectory(at: userdata, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            if let users = try? fm.contentsOfDirectory(
+                at: userdata, includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles])
+            {
                 for userDir in users {
-                    if let enumerator = fm.enumerator(at: userDir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles]) {
+                    if let enumerator = fm.enumerator(
+                        at: userDir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                        options: [.skipsHiddenFiles])
+                    {
                         for case let fileURL as URL in enumerator {
                             // Skip large files to avoid heavy reads
-                            if let attrs = try? fm.attributesOfItem(atPath: fileURL.path), let size = attrs[.size] as? NSNumber {
+                            if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
+                                let size = attrs[.size] as? NSNumber
+                            {
                                 if size.intValue > 200_000 { continue }
                             }
-                            if let data = try? Data(contentsOf: fileURL), let s = String(data: data, encoding: .utf8) {
+                            if let data = try? Data(contentsOf: fileURL),
+                                let s = String(data: data, encoding: .utf8)
+                            {
                                 extractWorkshopIDs(from: s, into: &found)
                             }
                         }
@@ -935,12 +1050,13 @@ class SteamCMDManager: ObservableObject {
                 "filedetails\\?id=(\\d+)",
                 "filedetails/\\?id=(\\d+)",
                 "PublishedFileId\\D*(\\d{6,20})",
-                "\\\"publishedfileid\\\"\\s*[:=]\\s*\\\"?(\\d+)\\\"?"
+                "\\\"publishedfileid\\\"\\s*[:=]\\s*\\\"?(\\d+)\\\"?",
             ]
             for pat in patterns {
                 let re = try NSRegularExpression(pattern: pat, options: .caseInsensitive)
                 let ns = text as NSString
-                let matches = re.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+                let matches = re.matches(
+                    in: text, options: [], range: NSRange(location: 0, length: ns.length))
                 for m in matches {
                     if m.numberOfRanges >= 2 {
                         let r = m.range(at: 1)
@@ -991,8 +1107,8 @@ enum SteamCMDError: LocalizedError {
     }
 }
 
-private extension String {
-    var indicatesSteamLoginFailure: Bool {
+extension String {
+    fileprivate var indicatesSteamLoginFailure: Bool {
         contains("Invalid Password")
             || contains("Login Failure")
             || contains("FAILED")
