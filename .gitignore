@@ -15,7 +15,7 @@ xcuserdata/
 *.derived-data
 WallpaperExtractor/assets/
 examples/
-
+Scratch/
 # Swift Package Manager
 .build/
 Packages/

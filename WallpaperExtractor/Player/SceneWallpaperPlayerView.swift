@@ -2133,21 +2133,36 @@ struct SceneTextureResolutionMetadata {
 
 struct SceneVisibilityBinding {
     let userName: String
+    let condition: String?
     let fallback: Bool
 
     init?(value: SceneJSONValue?) {
-        guard let value,
-            let userName = value.userPropertyName,
-            !userName.isEmpty
-        else {
+        guard let value else {
             return nil
         }
+
+        let userValue = value.objectValue?["user"]
+        let conditionalUser = userValue?.objectValue
+        let userName =
+            conditionalUser?["name"]?.flexibleString
+            ?? userValue?.flexibleString
+            ?? value.userPropertyName
+        guard let userName, !userName.isEmpty else { return nil }
+
         self.userName = userName
+        condition = conditionalUser?["condition"]?.flexibleString
         fallback = value.boolValue ?? true
     }
 
     func isVisible(settings: SceneRenderDebugSettings?) -> Bool {
-        settings?.scriptRuntime?.propertyValue(named: userName)?.boolValue ?? fallback
+        guard let propertyValue = settings?.scriptRuntime?.propertyValue(named: userName) else {
+            return fallback
+        }
+        guard let condition else {
+            return propertyValue.boolValue ?? fallback
+        }
+        return propertyValue.textValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            == condition.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -4206,6 +4221,13 @@ private final class SceneWallpaperModel: ObservableObject {
         texturePath: String,
         store: SceneAssetStore
     ) async throws -> SceneEffectTextureContent? {
+        if texturePath.lowercased().hasSuffix(".tex") {
+            let data = try store.data(for: texturePath)
+            if let image = try await Self.decodeTexShaderResourceOffMain(data) {
+                return .image(image)
+            }
+        }
+
         switch try await makeLayerContent(texturePath: texturePath, store: store) {
         case .image(let image):
             return .image(image)
@@ -4314,9 +4336,12 @@ private final class SceneWallpaperModel: ObservableObject {
         let lowerPath = texturePath.lowercased()
         let lowerEffect = (effectFile ?? "").lowercased()
 
-        // For waterflow and refraction effects, texture at index 1 is a flow map or
-        // normal map respectively — not an opacity mask. Never classify it as a mask.
-        if index == 1 && (lowerEffect.contains("waterflow") || lowerEffect.contains("refract")) {
+        // For displacement effects, texture slot 1 is effect data (flow/direction/normal),
+        // even when Wallpaper Engine stores it under materials/masks.
+        if index == 1
+            && (lowerEffect.contains("shake") || lowerEffect.contains("waterflow")
+                || lowerEffect.contains("refract"))
+        {
             return false
         }
 
@@ -4351,49 +4376,26 @@ private final class SceneWallpaperModel: ObservableObject {
     private func mergeMaskImages(_ images: [NSImage]) -> NSImage? {
         guard let first = images.first else { return nil }
         guard images.count > 1 else { return first }
-        guard let firstCIImage = ciImage(from: first) else { return first }
 
-        let extent = CGRect(origin: .zero, size: first.size)
-        var composite = firstCIImage.transformed(
-            by: CGAffineTransform(
-                scaleX: extent.width / max(firstCIImage.extent.width, 1),
-                y: extent.height / max(firstCIImage.extent.height, 1))
-        )
-        .cropped(to: extent)
+        let size = first.size
+        let mergedImage = NSImage(size: size)
+        mergedImage.lockFocus()
+        defer { mergedImage.unlockFocus() }
 
+        guard let context = NSGraphicsContext.current?.cgContext else {
+            return first
+        }
+
+        // Draw first image
+        first.draw(in: CGRect(origin: .zero, size: size))
+
+        // Draw subsequent images with lighten blend mode (maximum compositing)
+        context.setBlendMode(.lighten)
         for image in images.dropFirst() {
-            guard let nextCIImage = ciImage(from: image) else { continue }
-            let resized = nextCIImage.transformed(
-                by: CGAffineTransform(
-                    scaleX: extent.width / max(nextCIImage.extent.width, 1),
-                    y: extent.height / max(nextCIImage.extent.height, 1))
-            )
-            .cropped(to: extent)
-            composite =
-                CIFilter(
-                    name: "CIMaximumCompositing",
-                    parameters: [
-                        kCIInputImageKey: resized,
-                        kCIInputBackgroundImageKey: composite,
-                    ])?.outputImage?.cropped(to: extent) ?? composite
+            image.draw(in: CGRect(origin: .zero, size: size))
         }
 
-        let context = CIContext(options: nil)
-        guard let cgImage = context.createCGImage(composite, from: extent) else { return first }
-        return NSImage(cgImage: cgImage, size: extent.size)
-    }
-
-    private func ciImage(from image: NSImage) -> CIImage? {
-        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            return CIImage(cgImage: cgImage)
-        }
-        guard let tiff = image.tiffRepresentation,
-            let bitmap = NSBitmapImageRep(data: tiff),
-            let cgImage = bitmap.cgImage
-        else {
-            return nil
-        }
-        return CIImage(cgImage: cgImage)
+        return mergedImage
     }
 
     private func transparentImage(size: CGSize) -> NSImage {
@@ -4958,7 +4960,7 @@ private final class SceneWallpaperModel: ObservableObject {
             defaults.colorMax = overrideColor
         }
         if let overrideAlpha = override?.alpha {
-            defaults.opacity *= clamp(overrideAlpha, 0, 1)
+            defaults.opacity = clamp(overrideAlpha, 0, 1)
         }
         if let overrideLifetime = override?.lifetime {
             let lifetime = max(0.05, overrideLifetime)
@@ -5266,27 +5268,31 @@ private final class SceneWallpaperModel: ObservableObject {
 
         let mode = animationMode?.lowercased() ?? ""
         guard mode.contains("randomframe") || mode.contains("sequence") else {
-            if style == .fog || style == .smoke {
-                if let maskImage = darkAlphaSpriteAsWhiteMask(image) {
-                    return [maskImage]
+            let metadata = textureMetadata(for: texturePath, store: store)
+            let formatLower = metadata?.format?.lowercased()
+            let sourceIsR8 = formatLower == "r8"
+            let sourceIsRG88 = formatLower == "rg88"
+
+            var proposedRect = CGRect(origin: .zero, size: image.size)
+            if let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) {
+                if sourceIsR8 || sourceIsRG88 || cgImageHasUsefulAlpha(cgImage) {
+                    return [image]
                 }
-                if let alphaImage = backgroundAwareLuminanceAlphaImage(
-                    from: image,
-                    whiteRGB: true)
+                
+                if style == .fog || style == .smoke {
+                    if let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: true) {
+                        let alphaImage = NSImage(cgImage: alphaCG, size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
+                        return [alphaImage]
+                    }
+                }
+                
+                let needsDerivedAlpha = !cgImageHasUsefulAlpha(cgImage)
+                if needsDerivedAlpha && (additiveBlending || cgImageLikelyLuminanceMask(cgImage)),
+                    let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: true)
                 {
+                    let alphaImage = NSImage(cgImage: alphaCG, size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
                     return [alphaImage]
                 }
-            }
-            if additiveBlending && likelyLuminanceMaskImage(image),
-                let alphaImage = backgroundAwareLuminanceAlphaImage(from: image, whiteRGB: true)
-            {
-                return [alphaImage]
-            }
-            let needsDerivedAlpha = !imageHasUsefulAlpha(image)
-            if needsDerivedAlpha && (additiveBlending || likelyLuminanceMaskImage(image)),
-                let alphaImage = backgroundAwareLuminanceAlphaImage(from: image, whiteRGB: true)
-            {
-                return [alphaImage]
             }
             return [image]
         }
@@ -5348,7 +5354,9 @@ private final class SceneWallpaperModel: ObservableObject {
 
         let columns = max(1, cgImage.width / frameWidth)
         let maxFrames = min(sequence.frames, columns * max(1, cgImage.height / frameHeight))
-        let sourceIsR8 = metadata.format?.lowercased() == "r8"
+        let formatLower = metadata.format?.lowercased()
+        let sourceIsR8 = formatLower == "r8"
+        let sourceIsRG88 = formatLower == "rg88"
         var frames: [NSImage] = []
         frames.reserveCapacity(maxFrames)
 
@@ -5361,27 +5369,28 @@ private final class SceneWallpaperModel: ObservableObject {
                 width: frameWidth,
                 height: frameHeight)
             guard let cropped = cgImage.cropping(to: crop) else { continue }
-            let frame = NSImage(
-                cgImage: cropped,
-                size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
-            if sourceIsR8 {
-                if let alphaFrame = luminanceAsWhiteAlphaImage(from: frame) {
-                    frames.append(alphaFrame)
-                } else {
-                    frames.append(frame)
-                }
+            
+            if sourceIsR8 || sourceIsRG88 || cgImageHasUsefulAlpha(cropped) {
+                let frame = NSImage(
+                    cgImage: cropped,
+                    size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
+                frames.append(frame)
             } else if style == .fog || style == .smoke {
-                if let maskFrame = darkAlphaSpriteAsWhiteMask(frame) {
-                    frames.append(maskFrame)
-                } else if let alphaFrame = backgroundAwareLuminanceAlphaImage(
-                    from: frame,
-                    whiteRGB: true)
-                {
-                    frames.append(alphaFrame)
+                if let alphaCG = cgImageLuminanceAlpha(from: cropped, whiteRGB: true) {
+                    let frame = NSImage(
+                        cgImage: alphaCG,
+                        size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
+                    frames.append(frame)
                 } else {
+                    let frame = NSImage(
+                        cgImage: cropped,
+                        size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
                     frames.append(frame)
                 }
             } else {
+                let frame = NSImage(
+                    cgImage: cropped,
+                    size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
                 frames.append(frame)
             }
         }
@@ -5405,51 +5414,6 @@ private final class SceneWallpaperModel: ObservableObject {
         return nil
     }
 
-    private func luminanceAsWhiteAlphaImage(from image: NSImage) -> NSImage? {
-        guard
-            let tiff = image.tiffRepresentation,
-            let bitmap = NSBitmapImageRep(data: tiff)
-        else {
-            return nil
-        }
-
-        let width = bitmap.pixelsWide
-        let height = bitmap.pixelsHigh
-        guard width > 0, height > 0,
-            let output = NSBitmapImageRep(
-                bitmapDataPlanes: nil,
-                pixelsWide: width,
-                pixelsHigh: height,
-                bitsPerSample: 8,
-                samplesPerPixel: 4,
-                hasAlpha: true,
-                isPlanar: false,
-                colorSpaceName: .deviceRGB,
-                bytesPerRow: 0,
-                bitsPerPixel: 0)
-        else {
-            return nil
-        }
-
-        for y in 0..<height {
-            for x in 0..<width {
-                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
-                let luminance =
-                    color.redComponent * 0.299
-                    + color.greenComponent * 0.587
-                    + color.blueComponent * 0.114
-                output.setColor(
-                    NSColor(calibratedWhite: 1, alpha: luminance),
-                    atX: x,
-                    y: y)
-            }
-        }
-
-        let outputImage = NSImage(size: CGSize(width: width, height: height))
-        outputImage.addRepresentation(output)
-        return outputImage
-    }
-
     private func layerContentWithDerivedAlphaIfNeeded(
         _ content: SceneRenderLayer.Content,
         selectedTexturePath: String,
@@ -5457,19 +5421,246 @@ private final class SceneWallpaperModel: ObservableObject {
         object: WallpaperEngineSceneObject
     ) -> SceneRenderLayer.Content {
         guard case .image(let image) = content else { return content }
-        let lowerPath = selectedTexturePath.lowercased()
-        let lowerBlending = pass.blending?.lowercased() ?? ""
-        let shouldDeriveAlpha =
-            !imageHasUsefulAlpha(image)
-            && (lowerBlending == "translucent" || lowerBlending.contains("add")
-                || object.colorBlendMode != nil || lowerPath.contains("aura"))
-            && likelyLuminanceMaskImage(image)
-        guard shouldDeriveAlpha,
-            let alphaImage = backgroundAwareLuminanceAlphaImage(from: image, whiteRGB: false)
+        var proposedRect = CGRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
         else {
             return content
         }
+        
+        let lowerPath = selectedTexturePath.lowercased()
+        let lowerBlending = pass.blending?.lowercased() ?? ""
+        let colorBlendMode = object.colorBlendMode ?? 0
+        let pathSuggestsMaskLikeTexture =
+            lowerPath.contains("/masks/")
+            || lowerPath.contains("_mask")
+            || lowerPath.contains("aura")
+            || lowerPath.contains("fog")
+            || lowerPath.contains("smoke")
+            || lowerPath.contains("glow")
+            || lowerPath.contains("light")
+        let shouldDeriveAlpha =
+            !cgImageHasUsefulAlpha(cgImage)
+            && (pathSuggestsMaskLikeTexture
+                || lowerBlending.contains("add")
+                || colorBlendMode != 0)
+            && cgImageLikelyLuminanceMask(cgImage)
+            
+        guard shouldDeriveAlpha,
+            let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: false)
+        else {
+            return content
+        }
+        let alphaImage = NSImage(cgImage: alphaCG, size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
         return .image(alphaImage)
+    }
+
+    private func cgImagePixels(from cgImage: CGImage) -> (pixels: [UInt8], width: Int, height: Int)? {
+        let w = cgImage.width
+        let h = cgImage.height
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        guard let context = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            return nil
+        }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return (pixels, w, h)
+    }
+
+    private func cgEdgeLuminanceEstimate(pixels: [UInt8], width: Int, height: Int) -> Double {
+        let stepX = max(1, width / 24)
+        let stepY = max(1, height / 24)
+        var samples: [Double] = []
+        samples.reserveCapacity(128)
+        
+        var x = 0
+        while x < width {
+            for y in [0, height - 1] {
+                let idx = (y * width + x) * 4
+                let r = Double(pixels[idx]) / 255.0
+                let g = Double(pixels[idx + 1]) / 255.0
+                let b = Double(pixels[idx + 2]) / 255.0
+                samples.append(r * 0.299 + g * 0.587 + b * 0.114)
+            }
+            x += stepX
+        }
+        var y = 0
+        while y < height {
+            for x in [0, width - 1] {
+                let idx = (y * width + x) * 4
+                let r = Double(pixels[idx]) / 255.0
+                let g = Double(pixels[idx + 1]) / 255.0
+                let b = Double(pixels[idx + 2]) / 255.0
+                samples.append(r * 0.299 + g * 0.587 + b * 0.114)
+            }
+            y += stepY
+        }
+        guard !samples.isEmpty else { return 0 }
+        samples.sort()
+        return samples[samples.count / 2]
+    }
+
+    private func cgImageHasUsefulAlpha(_ cgImage: CGImage) -> Bool {
+        guard let (pixels, w, h) = cgImagePixels(from: cgImage) else { return false }
+        let stepX = max(1, w / 32)
+        let stepY = max(1, h / 32)
+        var translucentSamples = 0
+        var sampleCount = 0
+        var y = 0
+        while y < h {
+            var x = 0
+            while x < w {
+                let idx = (y * w + x) * 4
+                let a = pixels[idx + 3]
+                sampleCount += 1
+                if a < 250 {
+                    translucentSamples += 1
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        return sampleCount > 0 && Double(translucentSamples) / Double(sampleCount) > 0.02
+    }
+
+    private func cgImageLikelyLuminanceMask(_ cgImage: CGImage) -> Bool {
+        guard let (pixels, w, h) = cgImagePixels(from: cgImage) else { return false }
+        let background = cgEdgeLuminanceEstimate(pixels: pixels, width: w, height: h)
+        var maxDelta = 0.0
+        let stepX = max(1, w / 48)
+        let stepY = max(1, h / 48)
+        var y = 0
+        while y < h {
+            var x = 0
+            while x < w {
+                let idx = (y * w + x) * 4
+                let r = Double(pixels[idx]) / 255.0
+                let g = Double(pixels[idx + 1]) / 255.0
+                let b = Double(pixels[idx + 2]) / 255.0
+                let a = Double(pixels[idx + 3]) / 255.0
+                
+                let unPremulR = a > 0 ? min(max(r / a, 0), 1) : 0
+                let unPremulG = a > 0 ? min(max(g / a, 0), 1) : 0
+                let unPremulB = a > 0 ? min(max(b / a, 0), 1) : 0
+                
+                let luminance = unPremulR * 0.299 + unPremulG * 0.587 + unPremulB * 0.114
+                maxDelta = max(maxDelta, luminance - background)
+                x += stepX
+            }
+            y += stepY
+        }
+        return maxDelta > 0.08 || background < 0.08
+    }
+
+    private func cgImageLuminanceAlpha(from cgImage: CGImage, whiteRGB: Bool) -> CGImage? {
+        guard let (pixels, w, h) = cgImagePixels(from: cgImage) else { return nil }
+        var outPixels = [UInt8](repeating: 0, count: w * h * 4)
+        
+        let background = whiteRGB ? 0.0 : cgEdgeLuminanceEstimate(pixels: pixels, width: w, height: h)
+        let divisor = max(0.08, 1.0 - background)
+        
+        for i in 0..<(w * h) {
+            let r = Double(pixels[i * 4]) / 255.0
+            let g = Double(pixels[i * 4 + 1]) / 255.0
+            let b = Double(pixels[i * 4 + 2]) / 255.0
+            let a = Double(pixels[i * 4 + 3]) / 255.0
+            
+            let unPremulR = a > 0 ? min(max(r / a, 0), 1) : 0
+            let unPremulG = a > 0 ? min(max(g / a, 0), 1) : 0
+            let unPremulB = a > 0 ? min(max(b / a, 0), 1) : 0
+            
+            let luminance = unPremulR * 0.299 + unPremulG * 0.587 + unPremulB * 0.114
+            let alpha = min(max((luminance - background - 0.015) / divisor, 0), 1) * a
+            
+            let finalA = UInt8(alpha * 255.0)
+            if whiteRGB {
+                outPixels[i * 4] = finalA
+                outPixels[i * 4 + 1] = finalA
+                outPixels[i * 4 + 2] = finalA
+                outPixels[i * 4 + 3] = finalA
+            } else {
+                outPixels[i * 4] = UInt8(unPremulR * alpha * 255.0)
+                outPixels[i * 4 + 1] = UInt8(unPremulG * alpha * 255.0)
+                outPixels[i * 4 + 2] = UInt8(unPremulB * alpha * 255.0)
+                outPixels[i * 4 + 3] = finalA
+            }
+        }
+        
+        let provider = CGDataProvider(data: Data(outPixels) as CFData)!
+        return CGImage(
+            width: w, height: h,
+            bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
+    }
+
+    private func cgImageDarkAlphaSpriteAsWhiteMask(_ cgImage: CGImage) -> CGImage? {
+        guard let (pixels, w, h) = cgImagePixels(from: cgImage) else { return nil }
+        
+        let stepX = max(1, w / 48)
+        let stepY = max(1, h / 48)
+        var alphaWeightedLuminance = 0.0
+        var alphaWeight = 0.0
+        var translucentSamples = 0
+        var visibleSamples = 0
+        var y = 0
+        while y < h {
+            var x = 0
+            while x < w {
+                let idx = (y * w + x) * 4
+                let a = Double(pixels[idx + 3]) / 255.0
+                if a > 0.03 {
+                    visibleSamples += 1
+                    if a < 0.98 {
+                        translucentSamples += 1
+                    }
+                    let r = Double(pixels[idx]) / 255.0
+                    let g = Double(pixels[idx + 1]) / 255.0
+                    let b = Double(pixels[idx + 2]) / 255.0
+                    
+                    let unPremulR = a > 0 ? min(max(r / a, 0), 1) : 0
+                    let unPremulG = a > 0 ? min(max(g / a, 0), 1) : 0
+                    let unPremulB = a > 0 ? min(max(b / a, 0), 1) : 0
+                    
+                    let luminance = unPremulR * 0.299 + unPremulG * 0.587 + unPremulB * 0.114
+                    alphaWeightedLuminance += luminance * a
+                    alphaWeight += a
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        
+        guard visibleSamples > 0, alphaWeight > 0 else { return nil }
+        let averageLuminance = alphaWeightedLuminance / alphaWeight
+        let hasUsefulTransparency = Double(translucentSamples) / Double(visibleSamples) > 0.05
+        guard hasUsefulTransparency && averageLuminance < 0.35 else { return nil }
+        
+        var outPixels = [UInt8](repeating: 0, count: w * h * 4)
+        for i in 0..<(w * h) {
+            let a = pixels[i * 4 + 3]
+            outPixels[i * 4] = a
+            outPixels[i * 4 + 1] = a
+            outPixels[i * 4 + 2] = a
+            outPixels[i * 4 + 3] = a
+        }
+        
+        let provider = CGDataProvider(data: Data(outPixels) as CFData)!
+        return CGImage(
+            width: w, height: h,
+            bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
     }
 
     private func imageHasUsefulAlpha(_ image: NSImage) -> Bool {
@@ -5913,6 +6104,12 @@ private final class SceneWallpaperModel: ObservableObject {
     }
 
     private func isLikelyPlaceholderParticleSprite(_ image: NSImage) -> Bool {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return true }
+        // Actual placeholder sprites are typically 2x2 solid colors. We only perform
+        // expensive bitmap checks for small textures (<= 16x16).
+        guard size.width <= 16, size.height <= 16 else { return false }
+
         guard
             let tiff = image.tiffRepresentation,
             let bitmap = NSBitmapImageRep(data: tiff)
@@ -6166,6 +6363,16 @@ private final class SceneWallpaperModel: ObservableObject {
     private static func decodeTexOffMain(_ data: Data) async throws -> NSImage? {
         try await Task.detached(priority: .userInitiated) {
             try TexDecoder.decode(data)
+        }.value
+    }
+
+    private static func decodeTexShaderResourceOffMain(_ data: Data) async throws -> NSImage? {
+        try await Task.detached(priority: .userInitiated) {
+            try TexDecoder.decode(
+                data,
+                options: TexDecoder.Options(
+                    premultiplyAlpha: false,
+                    channelMode: .shaderResource))
         }.value
     }
 
@@ -6985,6 +7192,8 @@ private final class SceneAssetStore {
         if let configuredRoot = DefaultWallpaperAssetSettings.selectedRoot {
             appendIfValidAssetRoot(configuredRoot)
         }
+
+        appendIfValidAssetRoot(URL(fileURLWithPath: "/path/to/WallpaperSilicon/WallpaperExtractor/assets"))
 
         if let bundledRoot = Bundle.main.resourceURL?
             .appendingPathComponent("assets", isDirectory: true)
@@ -7979,6 +8188,12 @@ private func projectUserProperty(
             label: label,
             kind: .color,
             defaultValue: .text(stringValue(rawValue) ?? "1 1 1"))
+    case "combo":
+        return SceneScriptProperty(
+            name: name,
+            label: label,
+            kind: .text,
+            defaultValue: .text(stringValue(rawValue) ?? ""))
     default:
         guard let value = SceneScriptPropertyValue(projectValue: rawValue) else { return nil }
         return SceneScriptProperty(

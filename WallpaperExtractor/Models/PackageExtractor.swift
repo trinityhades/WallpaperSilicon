@@ -385,7 +385,24 @@ class PackageExtractor: ObservableObject {
                         ? (CGColorSpace(name: CGColorSpace.linearSRGB)
                             ?? CGColorSpaceCreateDeviceRGB()) : CGColorSpaceCreateDeviceRGB()
                     let texOptions = TexDecoder.Options(
-                        premultiplyAlpha: !options.nonPremultipliedAlpha, colorSpace: colorSpace)
+                        premultiplyAlpha: false,
+                        colorSpace: colorSpace,
+                        channelMode: .shaderResource)
+
+                    if options.includeOther {
+                        let rawName =
+                            options.flattenFolders
+                            ? ((entry.name as NSString).lastPathComponent) : entry.name
+                        let rawURL = uniqueOutputURL(
+                            baseName: rawName, destinationFolder: destinationFolder,
+                            flatten: options.flattenFolders)
+                        if !options.flattenFolders {
+                            try FileManager.default.createDirectory(
+                                at: rawURL.deletingLastPathComponent(),
+                                withIntermediateDirectories: true)
+                        }
+                        try bytes.write(to: rawURL)
+                    }
 
                     if options.exportMipmaps {
                         let images = try TexDecoder.decodeAllMipmaps(bytes, options: texOptions)

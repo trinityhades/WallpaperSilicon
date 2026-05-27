@@ -4,15 +4,23 @@ import Compression
 
 class TexDecoder {
     struct Options {
+        enum ChannelMode {
+            case alphaMaskCompatibility
+            case shaderResource
+        }
+
         var premultiplyAlpha: Bool = true
         var colorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
+        var channelMode: ChannelMode = .alphaMaskCompatibility
 
         nonisolated init(
             premultiplyAlpha: Bool = true,
-            colorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB()
+            colorSpace: CGColorSpace = CGColorSpaceCreateDeviceRGB(),
+            channelMode: ChannelMode = .alphaMaskCompatibility
         ) {
             self.premultiplyAlpha = premultiplyAlpha
             self.colorSpace = colorSpace
+            self.channelMode = channelMode
         }
     }
     struct Header {
@@ -814,15 +822,21 @@ class TexDecoder {
         let expectedSize = width * height
         guard data.count >= expectedSize else { return nil }
 
-        // Convert to RGBA by replicating the R value to RGB
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
 
         for i in 0..<expectedSize {
-            let gray = data[i]
-            rgba[i * 4] = gray
-            rgba[i * 4 + 1] = gray
-            rgba[i * 4 + 2] = gray
-            rgba[i * 4 + 3] = 255
+            let val = data[i]
+            if options.channelMode == .shaderResource {
+                rgba[i * 4] = val
+                rgba[i * 4 + 1] = val
+                rgba[i * 4 + 2] = val
+                rgba[i * 4 + 3] = 255
+            } else {
+                rgba[i * 4] = 255
+                rgba[i * 4 + 1] = 255
+                rgba[i * 4 + 2] = 255
+                rgba[i * 4 + 3] = val
+            }
         }
 
         return createImage(from: Data(rgba), width: width, height: height, options: options)
@@ -835,14 +849,22 @@ class TexDecoder {
         let expectedSize = width * height * 2
         guard data.count >= expectedSize else { return nil }
 
-        // Convert to RGBA
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
 
         for i in 0..<(width * height) {
-            rgba[i * 4] = data[i * 2]  // R
-            rgba[i * 4 + 1] = data[i * 2 + 1]  // G
-            rgba[i * 4 + 2] = 0  // B
-            rgba[i * 4 + 3] = 255  // A
+            let rVal = data[i * 2]
+            let gVal = data[i * 2 + 1]
+            if options.channelMode == .shaderResource {
+                rgba[i * 4] = rVal
+                rgba[i * 4 + 1] = gVal
+                rgba[i * 4 + 2] = 0
+                rgba[i * 4 + 3] = 255
+            } else {
+                rgba[i * 4] = rVal
+                rgba[i * 4 + 1] = rVal
+                rgba[i * 4 + 2] = rVal
+                rgba[i * 4 + 3] = gVal
+            }
         }
 
         return createImage(from: Data(rgba), width: width, height: height, options: options)
