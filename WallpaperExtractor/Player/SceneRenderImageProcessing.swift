@@ -497,6 +497,10 @@ private final class SceneMetalEffectStackRenderer {
         case waterWaves = 27
         case opacity = 28
         case waterRipple = 29
+        case blendGradient = 30
+        case colorKey = 31
+        case fishEye = 32
+        case edgeDetection = 33
     }
 
     struct Parameters {
@@ -972,6 +976,82 @@ private final class SceneMetalEffectStackRenderer {
             float3 normal = normalize(float3(n1.xy + n2.xy, max(n1.z, 0.001)));
             float2 sampleUV = uv + normal.xy * strength * strength * mask;
             result = sourceTexture.sample(linearSampler, clamp(sampleUV, 0.0, 1.0));
+        } else if (effectType == 30) {
+            float multiply = clamp(params.p0.x, 0.0, 1.0);
+            float gradientScale = max(params.p0.y, 0.0001);
+            float alphaMultiply = clamp(params.p0.z, 0.0, 1.0);
+            int mode = int(round(params.p0.w));
+            float4 blendColor = auxTexture.sample(linearSampler, uv);
+            float gradient = auxTexture2.sample(linearSampler, uv).r;
+            float blend = smoothstep(clamp(gradient - gradientScale, 0.0, 1.0), clamp(gradient + gradientScale, 0.0, 1.0), multiply);
+            if (params.flags.x > 0.5) {
+                blend *= opacityMaskSample(maskTexture, linearSampler, uv);
+            }
+            float blendAlpha = blend * alphaMultiply;
+            if (params.flags.y > 0.5) {
+                float newAlpha = original.a * (1.0 - blendAlpha) + blendColor.a * blendAlpha;
+                float3 rgb = original.rgb * original.a * (1.0 - blendAlpha) + blendColor.rgb * blendColor.a * blendAlpha;
+                result = float4(rgb / max(newAlpha, 0.0001), newAlpha);
+            } else {
+                float3 blended = applyImageBlend(mode, original.rgb, blendColor.rgb);
+                result = float4(mix(original.rgb, blended, clamp(blendAlpha * blendColor.a, 0.0, 1.0)), original.a);
+            }
+        } else if (effectType == 31) {
+            float3 keyColor = clamp(params.p0.rgb, 0.0, 1.0);
+            float keyAlpha = clamp(params.p0.w, 0.0, 1.0);
+            float fuzz = max(params.p1.x, 0.0);
+            float tolerance = max(params.p1.y, 0.0);
+            float delta = dot(abs(keyColor - original.rgb), float3(1.0));
+            float blend = smoothstep(0.001, 0.002 + fuzz, delta - tolerance);
+            if (params.flags.x > 0.5) {
+                blend = 1.0 - blend;
+            }
+            result = original;
+            result.a *= mix(keyAlpha, 1.0, blend);
+            if (params.flags.y > 0.5) {
+                result.rgb *= result.a;
+            }
+        } else if (effectType == 32) {
+            float2 center = params.p0.xy;
+            float size = max(params.p0.z, 0.0001);
+            float distortion = clamp(params.p0.w, 0.0, 2.5);
+            float aperture = 178.0;
+            float apertureHalf = 0.5 * aperture * 0.017453292519943295;
+            float maxFactor = sin(apertureHalf);
+            float2 xy = (uv - center) * 2.0 / size;
+            float d = length(xy);
+            float2 warpedUV = uv;
+            float alpha = 1.0;
+            if (d < (2.0 - maxFactor)) {
+                d = length(xy * maxFactor);
+                float z = sqrt(max(1.0 - d * d, 0.0));
+                float r = atan2(d, z) / 3.141592653589793;
+                float phi = atan2(xy.y, xy.x);
+                warpedUV = float2(r * cos(phi), r * sin(phi)) * size + center;
+            } else if (params.flags.x < 0.5) {
+                alpha = 0.0;
+            }
+            result = sourceTexture.sample(linearSampler, clamp(mix(uv, warpedUV, distortion), 0.0, 1.0));
+            result.a *= alpha;
+        } else if (effectType == 33) {
+            float2 stepUV = max(params.p1.xy, texel);
+            float3 sample00 = sourceTexture.sample(linearSampler, clamp(uv + stepUV * float2(-1.0, -1.0), 0.0, 1.0)).rgb;
+            float3 sample10 = sourceTexture.sample(linearSampler, clamp(uv + stepUV * float2( 0.0, -1.0), 0.0, 1.0)).rgb;
+            float3 sample20 = sourceTexture.sample(linearSampler, clamp(uv + stepUV * float2( 1.0, -1.0), 0.0, 1.0)).rgb;
+            float3 sample01 = sourceTexture.sample(linearSampler, clamp(uv + stepUV * float2(-1.0,  0.0), 0.0, 1.0)).rgb;
+            float3 sample21 = sourceTexture.sample(linearSampler, clamp(uv + stepUV * float2( 1.0,  0.0), 0.0, 1.0)).rgb;
+            float3 sample02 = sourceTexture.sample(linearSampler, clamp(uv + stepUV * float2(-1.0,  1.0), 0.0, 1.0)).rgb;
+            float3 sample12 = sourceTexture.sample(linearSampler, clamp(uv + stepUV * float2( 0.0,  1.0), 0.0, 1.0)).rgb;
+            float3 sample22 = sourceTexture.sample(linearSampler, clamp(uv + stepUV * float2( 1.0,  1.0), 0.0, 1.0)).rgb;
+            float3 gx = sample20 - sample00 + (sample21 - sample01) * 2.0 + sample22 - sample02;
+            float3 gy = sample00 - sample02 + (sample10 - sample12) * 2.0 + sample20 - sample22;
+            float edge = abs(luma(gx)) + abs(luma(gy));
+            float edgeMix = clamp((edge - params.p0.x) * params.p0.y, 0.0, 1.0);
+            float3 edgeColor = mix(params.p2.rgb, params.p3.rgb, edgeMix) * params.p0.z;
+            int mode = int(round(params.p0.w));
+            result.rgb = applyImageBlend(mode, original.rgb, edgeColor);
+            result.rgb = mix(original.rgb, result.rgb, clamp(params.p1.z, 0.0, 1.0));
+            result.a = original.a;
         } else if (effectType == 17) {
             float2 center = params.p0.xy;
             float2 texCoord = uv - center;
@@ -1674,6 +1754,9 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         private func nativeMetalEffectType(for effect: SceneEffectInstance)
             -> SceneMetalEffectStackRenderer.EffectType?
         {
+            if let specificType = nativeMetalSpecificEffectTypeFromShaderNames(for: effect) {
+                return specificType
+            }
             switch effect.kind {
             case .shake:
                 return .shake
@@ -1693,6 +1776,12 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 let source = effect.source.lowercased()
                 if source.contains("effects/t2") || source.contains("/t2/effect.json") {
                     return .rotate2D
+                }
+                if source.contains("fisheye") {
+                    return .fishEye
+                }
+                if source.contains("edgedetection") || source.contains("edge_detection") {
+                    return .edgeDetection
                 }
                 if source.contains("clouds") || source.contains("cloudmotion") {
                     return .clouds
@@ -1740,8 +1829,14 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 if effect.source.lowercased().contains("opacity") {
                     return .opacity
                 }
+                if effect.source.lowercased().contains("blendgradient") {
+                    return .blendGradient
+                }
                 return .blend
             case .chromatic:
+                if effect.source.lowercased().contains("colorkey") {
+                    return .colorKey
+                }
                 return .chromatic
             case .contrast:
                 return .contrast
@@ -1767,47 +1862,58 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             var resolvedTypes: [SceneMetalEffectStackRenderer.EffectType] = []
             for runtimePass in effect.shaderPasses {
                 let type: SceneMetalEffectStackRenderer.EffectType?
-                switch runtimePass.mslTranslation.kind {
-                case .genericImage:
-                    type = .genericImage
-                case .blend:
-                    type = .blend
-                case .waterFlow, .water:
-                    type = .water
-                case .blur:
-                    type = .blur
-                case .shake:
-                    type = .shake
-                case .vhs:
-                    type = .vhs
-                case .foliage:
-                    type = .foliage
-                case .iris:
-                    type = .iris
-                case .refraction, .depthParallax:
-                    type = .refraction
-                case .godRays:
-                    type = .godRays
-                case .localContrast:
-                    type = .contrast
-                case .tint:
-                    type = .tint
-                case .shine:
-                    type = .shine
-                case .chromaticAberration:
-                    type = .chromatic
-                case .caustics:
-                    type = .caustics
-                case .shimmer:
-                    type = .shimmer
-                case .audioBar:
-                    type = .audioBar
-                case .fluidSimulation:
-                    type = .fluidSimulation
-                case .scroll:
-                    type = .scroll
-                case .unsupported, .missingStage, .xray:
-                    type = nil
+                let shaderName = runtimePass.shaderName.lowercased()
+                if shaderName.contains("blendgradient") {
+                    type = .blendGradient
+                } else if shaderName.contains("colorkey") {
+                    type = .colorKey
+                } else if shaderName.contains("fisheye") {
+                    type = .fishEye
+                } else if shaderName.contains("edgedetection") || shaderName.contains("edge_detection") {
+                    type = .edgeDetection
+                } else {
+                    switch runtimePass.mslTranslation.kind {
+                    case .genericImage:
+                        type = .genericImage
+                    case .blend:
+                        type = .blend
+                    case .waterFlow, .water:
+                        type = .water
+                    case .blur:
+                        type = .blur
+                    case .shake:
+                        type = .shake
+                    case .vhs:
+                        type = .vhs
+                    case .foliage:
+                        type = .foliage
+                    case .iris:
+                        type = .iris
+                    case .refraction, .depthParallax:
+                        type = .refraction
+                    case .godRays:
+                        type = .godRays
+                    case .localContrast:
+                        type = .contrast
+                    case .tint:
+                        type = .tint
+                    case .shine:
+                        type = .shine
+                    case .chromaticAberration:
+                        type = .chromatic
+                    case .caustics:
+                        type = .caustics
+                    case .shimmer:
+                        type = .shimmer
+                    case .audioBar:
+                        type = .audioBar
+                    case .fluidSimulation:
+                        type = .fluidSimulation
+                    case .scroll:
+                        type = .scroll
+                    case .unsupported, .missingStage, .xray:
+                        type = nil
+                    }
                 }
                 guard let type else { return nil }
                 resolvedTypes.append(type)
@@ -1815,6 +1921,27 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             guard !resolvedTypes.isEmpty else { return nil }
             let first = resolvedTypes[0]
             return resolvedTypes.allSatisfy { $0 == first } ? first : nil
+        }
+
+        private func nativeMetalSpecificEffectTypeFromShaderNames(for effect: SceneEffectInstance)
+            -> SceneMetalEffectStackRenderer.EffectType?
+        {
+            for runtimePass in effect.shaderPasses {
+                let shaderName = runtimePass.shaderName.lowercased()
+                if shaderName.contains("blendgradient") {
+                    return .blendGradient
+                }
+                if shaderName.contains("colorkey") {
+                    return .colorKey
+                }
+                if shaderName.contains("fisheye") {
+                    return .fishEye
+                }
+                if shaderName.contains("edgedetection") || shaderName.contains("edge_detection") {
+                    return .edgeDetection
+                }
+            }
+            return nil
         }
 
         private func ensureShakeRenderer() -> SceneMetalShakeRenderer? {
@@ -2106,6 +2233,10 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFoliageNoiseTexture()
                 aux2 = texture(from: effectTextureImage(effect, at: 2)) ?? transparentTexture
                 mask = texture(from: effectTextureImage(effect, at: 3) ?? effect.primaryMaskImage) ?? whiteTexture
+            case .blendGradient?:
+                aux = texture(from: effectTextureImage(effect, at: 1)) ?? whiteTexture
+                aux2 = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackFoliageNoiseTexture()
+                mask = texture(from: effectTextureImage(effect, at: 3) ?? effect.primaryMaskImage) ?? whiteTexture
             case .blend?:
                 aux = texture(from: effectTextureImage(effect, at: 1)) ?? transparentTexture
                 aux2 = fallbackPhaseTexture()
@@ -2114,7 +2245,8 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 aux = texture(from: effectTextureImage(effect, at: 1)) ?? fallbackFlowTexture()
                 aux2 = fallbackPhaseTexture()
                 mask = texture(from: effectTextureImage(effect, at: 2) ?? effect.primaryMaskImage) ?? whiteTexture
-            case .chromatic?, .contrast?, .filmGrain?, .shine?, .iris?:
+            case .colorKey?, .fishEye?, .edgeDetection?,
+                .chromatic?, .contrast?, .filmGrain?, .shine?, .iris?:
                 aux = transparentTexture
                 aux2 = fallbackPhaseTexture()
                 mask = texture(from: effect.primaryMaskImage) ?? whiteTexture
@@ -2436,6 +2568,65 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     hasEffectTexture(effect, at: 7) || effect.primaryMaskImage != nil ? 1 : 0,
                     transformUV ? 1 : 0,
                     Float(transformRepeat.rounded()),
+                    0)
+            case .blendGradient:
+                parameters.p0 = SIMD4<Float>(
+                    Float(clamp(effect.double(["multiply"], fallback: 1, at: metalTime, settings: settings), 0, 1)),
+                    Float(max(0.0001, effect.double(["gradientscale"], fallback: 0.05, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["alpha", "alphamultiply"], fallback: 1, at: metalTime, settings: settings), 0, 1)),
+                    Float(effect.double(["blendmode"], fallback: 0, at: metalTime, settings: settings).rounded()))
+                parameters.flags = SIMD4<Float>(
+                    hasEffectTexture(effect, at: 3) || effect.primaryMaskImage != nil ? 1 : 0,
+                    effect.bool(["writealpha"], fallback: false) ? 1 : 0,
+                    0,
+                    0)
+            case .colorKey:
+                let color = normalizedRGB(effect.vector(["color", "keycolor"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                parameters.p0 = SIMD4<Float>(
+                    Float(color.x),
+                    Float(color.y),
+                    Float(color.z),
+                    Float(clamp(effect.double(["alpha", "keyalpha"], fallback: 0, at: metalTime, settings: settings), 0, 1)))
+                parameters.p1 = SIMD4<Float>(
+                    Float(max(0, effect.double(["fuzziness", "fuzz", "keyfuzz"], fallback: 0, at: metalTime, settings: settings))),
+                    Float(max(0, effect.double(["tolerance", "keytolerance"], fallback: 0.1, at: metalTime, settings: settings))),
+                    0,
+                    0)
+                parameters.flags = SIMD4<Float>(
+                    effect.bool(["invert"], fallback: false) ? 1 : 0,
+                    effect.bool(["flatten"], fallback: false) ? 1 : 0,
+                    0,
+                    0)
+            case .fishEye:
+                let center = effect.vector(["center"], fallback: [0.5, 0.5], at: metalTime, settings: settings)
+                parameters.p0 = SIMD4<Float>(
+                    Float(clamp(center.value(at: 0, fallback: 0.5), 0, 1)),
+                    Float(clamp(center.value(at: 1, fallback: 0.5), 0, 1)),
+                    Float(max(0.0001, effect.double(["size"], fallback: 1, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["distortion", "scale"], fallback: 1, at: metalTime, settings: settings), 0, 2.5)))
+                parameters.flags.x = effect.bool(["background"], fallback: true) ? 1 : 0
+            case .edgeDetection:
+                let outlineColor = normalizedRGB(effect.vector(["outlinecolor"], fallback: [0, 0, 0], at: metalTime, settings: settings))
+                let backgroundColor = normalizedRGB(effect.vector(["outlinecolorbg"], fallback: [1, 1, 1], at: metalTime, settings: settings))
+                parameters.p0 = SIMD4<Float>(
+                    Float(max(0, effect.double(["detectthreshold"], fallback: 0.5, at: metalTime, settings: settings))),
+                    Float(max(0, effect.double(["detectmultiply"], fallback: 1, at: metalTime, settings: settings))),
+                    Float(clamp(effect.double(["brightness", "blendbrightness"], fallback: 1, at: metalTime, settings: settings), 0, 2)),
+                    Float(effect.double(["blendmode"], fallback: 0, at: metalTime, settings: settings).rounded()))
+                parameters.p1 = SIMD4<Float>(
+                    Float(1 / max(1, outputSize.width)),
+                    Float(1 / max(1, outputSize.height)),
+                    Float(clamp(effect.double(["alpha", "blendalpha"], fallback: 1, at: metalTime, settings: settings), 0, 1)),
+                    0)
+                parameters.p2 = SIMD4<Float>(
+                    Float(backgroundColor.x),
+                    Float(backgroundColor.y),
+                    Float(backgroundColor.z),
+                    0)
+                parameters.p3 = SIMD4<Float>(
+                    Float(outlineColor.x),
+                    Float(outlineColor.y),
+                    Float(outlineColor.z),
                     0)
             case .chromatic:
                 let direction = effect.vector(["direction", "offset"], fallback: [1, 0], at: metalTime, settings: settings)
