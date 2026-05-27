@@ -2057,7 +2057,11 @@ struct SceneParticleSystemView: View {
             if system.additiveBlending {
                 localContext.blendMode = .plusLighter
             }
-            localContext.draw(Image(nsImage: sprite), in: rect)
+            localContext.translateBy(x: rect.midX, y: rect.midY)
+            localContext.rotate(by: particle.rotation)
+            localContext.draw(
+                Image(nsImage: sprite),
+                in: CGRect(x: -rect.width / 2, y: -rect.height / 2, width: rect.width, height: rect.height))
         } else {
             context.fill(
                 Path(ellipseIn: rect),

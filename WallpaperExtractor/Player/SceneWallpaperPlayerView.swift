@@ -2730,6 +2730,7 @@ struct SceneParticleSnapshot {
     var velocity: CGVector
     let color: Color
     let opacity: Double
+    let rotation: Angle
     let spriteFrameIndex: Int
 }
 
@@ -2839,6 +2840,7 @@ struct SceneParticleSystem: Identifiable {
             velocity: velocity,
             color: color,
             opacity: easedAlpha,
+            rotation: .radians(unitRandom(indexSeed + 12.8) * .pi * 2),
             spriteFrameIndex: Int(unitRandom(indexSeed + 11.9) * Double(max(spriteFrames.count, 1)))
         )
     }
@@ -2937,6 +2939,23 @@ struct ParticleColor {
     let green: Double
     let blue: Double
     let alpha: Double
+
+    init(red: Double, green: Double, blue: Double, alpha: Double) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.alpha = alpha
+    }
+
+    init?(vector: [Double]) {
+        guard vector.count >= 3 else { return nil }
+        let divisor: Double = vector.prefix(3).contains { $0 > 1 } ? 255 : 1
+        self.init(
+            red: max(0, min(1, vector.value(at: 0, fallback: 1) / divisor)),
+            green: max(0, min(1, vector.value(at: 1, fallback: 1) / divisor)),
+            blue: max(0, min(1, vector.value(at: 2, fallback: 1) / divisor)),
+            alpha: max(0, min(1, vector.value(at: 3, fallback: 1))))
+    }
 
     var color: Color {
         Color(
@@ -3468,15 +3487,15 @@ private final class SceneWallpaperModel: ObservableObject {
             if object.particle != nil {
                 particleCount += 1
                 do {
-                    if let particleSystem = try await makeParticleSystem(
+                    let systems = try await makeParticleSystems(
                         object: object,
                         index: index,
                         fallbackCanvasSize: canvasSize,
                         objectsByID: objectsByID,
                         store: store,
                         diagnostics: diagnostics)
-                    {
-                        particleSystems.append(particleSystem)
+                    if !systems.isEmpty {
+                        particleSystems.append(contentsOf: systems)
                     } else {
                         diagnostics.warning(
                             "Particles",
@@ -4851,16 +4870,94 @@ private final class SceneWallpaperModel: ObservableObject {
         return references
     }
 
-    private func makeParticleSystem(
+    private func makeParticleSystems(
         object: WallpaperEngineSceneObject,
         index: Int,
         fallbackCanvasSize: CGSize,
         objectsByID: [Int: WallpaperEngineSceneObject],
         store: SceneAssetStore,
         diagnostics: ScenePlayerDiagnostics
-    ) async throws -> SceneParticleSystem? {
-        guard let particlePath = object.particle else { return nil }
+    ) async throws -> [SceneParticleSystem] {
+        guard let particlePath = object.particle else { return [] }
+        let resolvedParticlePath = store.resolveParticlePath(particlePath) ?? particlePath
+        return try await makeParticleSystems(
+            object: object,
+            index: index,
+            particlePath: resolvedParticlePath,
+            zOffset: 0,
+            fallbackCanvasSize: fallbackCanvasSize,
+            objectsByID: objectsByID,
+            store: store,
+            diagnostics: diagnostics,
+            visitedParticlePaths: [])
+    }
+
+    private func makeParticleSystems(
+        object: WallpaperEngineSceneObject,
+        index: Int,
+        particlePath: String,
+        zOffset: Double,
+        fallbackCanvasSize: CGSize,
+        objectsByID: [Int: WallpaperEngineSceneObject],
+        store: SceneAssetStore,
+        diagnostics: ScenePlayerDiagnostics,
+        visitedParticlePaths: Set<String>
+    ) async throws -> [SceneParticleSystem] {
+        let normalizedPath = particlePath.lowercased()
+        guard !visitedParticlePaths.contains(normalizedPath) else { return [] }
         let particle = try store.decode(ParticleFile.self, from: particlePath)
+        var systems: [SceneParticleSystem] = []
+        if let system = try await makeParticleSystem(
+            object: object,
+            index: index,
+            particlePath: particlePath,
+            particle: particle,
+            zOffset: zOffset,
+            fallbackCanvasSize: fallbackCanvasSize,
+            objectsByID: objectsByID,
+            store: store,
+            diagnostics: diagnostics)
+        {
+            systems.append(system)
+        }
+
+        var childOffset = 0
+        for child in particle.children {
+            guard let childPath = child.string(["name", "particle", "file"]),
+                !childPath.isEmpty
+            else {
+                continue
+            }
+            let resolvedChildPath = store.resolveParticlePath(
+                childPath,
+                relativeTo: particlePath) ?? childPath
+            let childSystems = try await makeParticleSystems(
+                object: object,
+                index: index,
+                particlePath: resolvedChildPath,
+                zOffset: zOffset + 0.01 + Double(childOffset) * 0.01,
+                fallbackCanvasSize: fallbackCanvasSize,
+                objectsByID: objectsByID,
+                store: store,
+                diagnostics: diagnostics,
+                visitedParticlePaths: visitedParticlePaths.union([normalizedPath]))
+            systems.append(contentsOf: childSystems)
+            childOffset += 1
+        }
+        return systems
+    }
+
+    private func makeParticleSystem(
+        object: WallpaperEngineSceneObject,
+        index: Int,
+        particlePath: String,
+        particle: ParticleFile,
+        zOffset: Double,
+        fallbackCanvasSize: CGSize,
+        objectsByID: [Int: WallpaperEngineSceneObject],
+        store: SceneAssetStore,
+        diagnostics: ScenePlayerDiagnostics
+    ) async throws -> SceneParticleSystem? {
         let style = SceneParticleStyle(path: particlePath)
         var defaults = ParticleDefaults(style: style, canvasSize: fallbackCanvasSize)
         let transform = resolvedTransform(
@@ -4931,14 +5028,16 @@ private final class SceneWallpaperModel: ObservableObject {
         }
 
         if let color = particle.initializers.firstComponent(containing: ["color"]) {
-            let colorMin = color.particleColor(
-                ["colormin", "min", "minimum"],
-                fallback: defaults.colorMin)
-            let colorMax = color.particleColor(
-                ["colormax", "max", "maximum"],
-                fallback: defaults.colorMax)
             let explicitColorMin = color.optionalVector(["colormin", "min", "minimum"])
             let explicitColorMax = color.optionalVector(["colormax", "max", "maximum"])
+            let colorMin =
+                explicitColorMin.flatMap(ParticleColor.init(vector:))
+                ?? explicitColorMax.flatMap(ParticleColor.init(vector:))
+                ?? defaults.colorMin
+            let colorMax =
+                explicitColorMax.flatMap(ParticleColor.init(vector:))
+                ?? explicitColorMin.flatMap(ParticleColor.init(vector:))
+                ?? defaults.colorMax
             let isUnsetFogColor =
                 style == .fog
                 && (colorMin.isEffectivelyBlack || explicitColorMin == nil)
@@ -5094,7 +5193,7 @@ private final class SceneWallpaperModel: ObservableObject {
         return SceneParticleSystem(
             id: "\(object.id ?? index)-\(particlePath)",
             origin: origin,
-            zIndex: Double(index) + 0.5,
+            zIndex: Double(index) + 0.5 + zOffset,
             style: style,
             maxCount: defaults.maxCount,
             lifeRange: defaults.lifeRange.normalized,
@@ -5135,32 +5234,39 @@ private final class SceneWallpaperModel: ObservableObject {
             style: style,
             particlePath: particlePath)
 
-        if let materialPath = particle.material,
-            let material = try? store.decode(MaterialFile.self, from: materialPath)
-        {
-            let pass = material.passes?.first
-            overbright =
-                pass?.double(["ui_editor_properties_overbright", "overbright"], fallback: 1) ?? 1
-            additiveBlending = pass?.blending?.lowercased().contains("add") == true
-            if let selected = selectedTexture(
-                in: material,
-                materialPath: materialPath,
-                store: store,
-                mode: .automatic)
-            {
-                diagnostics.info(
-                    "Particles",
-                    "Resolved \(particlePath) material texture \(selected.path)")
-                textureCandidates.append(selected.path)
+        if let declaredMaterialPath = particle.material {
+            let materialPath =
+                store.resolveParticleMaterialPath(
+                    declaredMaterialPath,
+                    particlePath: particlePath) ?? declaredMaterialPath
+            if let material = try? store.decode(MaterialFile.self, from: materialPath) {
+                let pass = material.passes?.first
+                overbright =
+                    pass?.double(["ui_editor_properties_overbright", "overbright"], fallback: 1) ?? 1
+                additiveBlending = pass?.blending?.lowercased().contains("add") == true
+                if let selected = selectedTexture(
+                    in: material,
+                    materialPath: materialPath,
+                    store: store,
+                    mode: .automatic)
+                {
+                    diagnostics.info(
+                        "Particles",
+                        "Resolved \(particlePath) material texture \(selected.path)")
+                    textureCandidates.append(
+                        contentsOf: particleTextureCandidates(
+                            selectedTexturePath: selected.path,
+                            materialPath: materialPath))
+                } else {
+                    diagnostics.warning(
+                        "Particles",
+                        "Could not resolve particle material texture for \(particlePath) using \(materialPath)")
+                }
             } else {
                 diagnostics.warning(
                     "Particles",
-                    "Could not resolve particle material texture for \(particlePath) using \(materialPath)")
+                    "Could not load particle material \(materialPath) for \(particlePath)")
             }
-        } else if let materialPath = particle.material {
-            diagnostics.warning(
-                "Particles",
-                "Could not load particle material \(materialPath) for \(particlePath)")
         }
 
         var seenTexturePaths = Set<String>()
@@ -5211,6 +5317,43 @@ private final class SceneWallpaperModel: ObservableObject {
             opacityMultiplier: clamp(overbright, 0.35, 1.4))
     }
 
+    private func particleTextureCandidates(
+        selectedTexturePath: String,
+        materialPath: String
+    ) -> [String] {
+        let normalized = selectedTexturePath
+        let base = (normalized as NSString).deletingPathExtension
+        let ext = (normalized as NSString).pathExtension.lowercased()
+        var candidates: [String] = []
+
+        if ext == "tex" {
+            candidates.append("\(base)_preview.gif")
+        }
+        candidates.append(normalized)
+
+        let materialDirectory = (materialPath as NSString).deletingLastPathComponent
+        let fileName = (base as NSString).lastPathComponent
+        let directory = (base as NSString).deletingLastPathComponent
+        if directory.contains("particle") {
+            candidates.append("materials/\(directory)/\(fileName)_preview.gif")
+            candidates.append("materials/\(directory)/\(fileName).tex")
+        }
+        if materialDirectory.contains("materials/particle") {
+            candidates.append("materials/particle/\(fileName)_preview.gif")
+            candidates.append("materials/particle/\(fileName).tex")
+        }
+
+        var deduped: [String] = []
+        var seen = Set<String>()
+        for candidate in candidates {
+            let key = candidate.lowercased()
+            if seen.insert(key).inserted {
+                deduped.append(candidate)
+            }
+        }
+        return deduped
+    }
+
     private func nativeWaterParticleTextureCandidates(
         style: SceneParticleStyle,
         particlePath: String
@@ -5258,7 +5401,8 @@ private final class SceneWallpaperModel: ObservableObject {
             from: image,
             texturePath: texturePath,
             store: store,
-            style: style)
+            style: style,
+            additiveBlending: additiveBlending)
         {
             diagnostics.info(
                 "Particles",
@@ -5275,7 +5419,16 @@ private final class SceneWallpaperModel: ObservableObject {
 
             var proposedRect = CGRect(origin: .zero, size: image.size)
             if let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) {
-                if sourceIsR8 || sourceIsRG88 || cgImageHasUsefulAlpha(cgImage) {
+                if sourceIsR8 || sourceIsRG88 {
+                    if let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: true) {
+                        let alphaImage = NSImage(
+                            cgImage: alphaCG,
+                            size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
+                        return [alphaImage]
+                    }
+                }
+
+                if cgImageHasUsefulAlpha(cgImage) && !additiveBlending {
                     return [image]
                 }
                 
@@ -5287,8 +5440,9 @@ private final class SceneWallpaperModel: ObservableObject {
                 }
                 
                 let needsDerivedAlpha = !cgImageHasUsefulAlpha(cgImage)
-                if needsDerivedAlpha && (additiveBlending || cgImageLikelyLuminanceMask(cgImage)),
-                    let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: true)
+                if (needsDerivedAlpha || additiveBlending)
+                    && (additiveBlending || cgImageLikelyLuminanceMask(cgImage)),
+                    let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: additiveBlending)
                 {
                     let alphaImage = NSImage(cgImage: alphaCG, size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
                     return [alphaImage]
@@ -5297,7 +5451,21 @@ private final class SceneWallpaperModel: ObservableObject {
             return [image]
         }
 
-        let frames = alphaComponentSpriteFrames(from: image)
+        if let atlasFrames = regularParticleAtlasFrames(
+            from: image,
+            style: style,
+            additiveBlending: additiveBlending)
+        {
+            diagnostics.info(
+                "Particles",
+                "Split \(texturePath) into \(atlasFrames.count) inferred atlas frame(s) for \(particlePath)")
+            return atlasFrames
+        }
+
+        let frames = alphaComponentSpriteFrames(
+            from: image,
+            style: style,
+            additiveBlending: additiveBlending)
         return frames.isEmpty ? [image] : frames
     }
 
@@ -5331,7 +5499,8 @@ private final class SceneWallpaperModel: ObservableObject {
         from image: NSImage,
         texturePath: String,
         store: SceneAssetStore,
-        style: SceneParticleStyle
+        style: SceneParticleStyle,
+        additiveBlending: Bool
     ) -> [NSImage]? {
         guard let metadata = textureMetadata(for: texturePath, store: store),
             let sequence = metadata.spritesheetsequences?.first,
@@ -5370,32 +5539,94 @@ private final class SceneWallpaperModel: ObservableObject {
                 height: frameHeight)
             guard let cropped = cgImage.cropping(to: crop) else { continue }
             
-            if sourceIsR8 || sourceIsRG88 || cgImageHasUsefulAlpha(cropped) {
+            if sourceIsR8 || sourceIsRG88 {
+                let alphaCG = cgImageLuminanceAlpha(from: cropped, whiteRGB: true) ?? cropped
+                let frameCG = cgImageTrimTransparentEdges(alphaCG) ?? alphaCG
                 let frame = NSImage(
-                    cgImage: cropped,
-                    size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
+                    cgImage: frameCG,
+                    size: CGSize(width: CGFloat(frameCG.width), height: CGFloat(frameCG.height)))
                 frames.append(frame)
-            } else if style == .fog || style == .smoke {
-                if let alphaCG = cgImageLuminanceAlpha(from: cropped, whiteRGB: true) {
-                    let frame = NSImage(
-                        cgImage: alphaCG,
-                        size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
-                    frames.append(frame)
-                } else {
-                    let frame = NSImage(
-                        cgImage: cropped,
-                        size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
-                    frames.append(frame)
-                }
-            } else {
-                let frame = NSImage(
-                    cgImage: cropped,
-                    size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
+            } else if let frame = preparedParticleFrame(
+                from: cropped,
+                style: style,
+                additiveBlending: additiveBlending)
+            {
                 frames.append(frame)
             }
         }
 
         return frames.isEmpty ? nil : frames
+    }
+
+    private func regularParticleAtlasFrames(
+        from image: NSImage,
+        style: SceneParticleStyle,
+        additiveBlending: Bool
+    ) -> [NSImage]? {
+        var proposedRect = CGRect(origin: .zero, size: image.size)
+        guard let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
+        else {
+            return nil
+        }
+
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
+
+        let aspect = Double(width) / Double(height)
+        let columns = aspect >= 1.8 ? Int(aspect.rounded()) : 1
+        let rows = aspect <= 0.56 ? Int((1.0 / max(aspect, 0.01)).rounded()) : 1
+        guard (columns > 1 || rows > 1), columns <= 64, rows <= 64 else { return nil }
+
+        let frameCount = columns * rows
+        var frames: [NSImage] = []
+        frames.reserveCapacity(frameCount)
+
+        for row in 0..<rows {
+            for column in 0..<columns {
+                let minX = Int((Double(column) * Double(width) / Double(columns)).rounded(.down))
+                let maxX = Int((Double(column + 1) * Double(width) / Double(columns)).rounded(.down))
+                let minY = Int((Double(row) * Double(height) / Double(rows)).rounded(.down))
+                let maxY = Int((Double(row + 1) * Double(height) / Double(rows)).rounded(.down))
+                let crop = CGRect(
+                    x: minX,
+                    y: minY,
+                    width: max(1, maxX - minX),
+                    height: max(1, maxY - minY))
+                guard let cropped = cgImage.cropping(to: crop),
+                    let frame = preparedParticleFrame(
+                        from: cropped,
+                        style: style,
+                        additiveBlending: additiveBlending)
+                else {
+                    continue
+                }
+                frames.append(frame)
+            }
+        }
+
+        return frames.count > 1 ? frames : nil
+    }
+
+    private func preparedParticleFrame(
+        from cgImage: CGImage,
+        style: SceneParticleStyle,
+        additiveBlending: Bool
+    ) -> NSImage? {
+        let shouldUseWhiteMask = style == .fog || style == .smoke || additiveBlending
+        var prepared = cgImage
+        if (!cgImageHasUsefulAlpha(cgImage) || additiveBlending)
+            && (additiveBlending || cgImageLikelyLuminanceMask(cgImage)),
+            let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: shouldUseWhiteMask)
+        {
+            prepared = alphaCG
+        }
+        if let trimmed = cgImageTrimTransparentEdges(prepared) {
+            prepared = trimmed
+        }
+        return NSImage(
+            cgImage: prepared,
+            size: CGSize(width: CGFloat(prepared.width), height: CGFloat(prepared.height)))
     }
 
     private func textureMetadata(for texturePath: String, store: SceneAssetStore)
@@ -5600,6 +5831,42 @@ private final class SceneWallpaperModel: ObservableObject {
             bitmapInfo: CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)),
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
         )
+    }
+
+    private func cgImageTrimTransparentEdges(_ cgImage: CGImage) -> CGImage? {
+        guard let (pixels, w, h) = cgImagePixels(from: cgImage), w > 0, h > 0 else {
+            return nil
+        }
+
+        var minX = w
+        var maxX = -1
+        var minY = h
+        var maxY = -1
+        for y in 0..<h {
+            for x in 0..<w {
+                let alpha = pixels[(y * w + x) * 4 + 3]
+                guard alpha > 4 else { continue }
+                minX = min(minX, x)
+                maxX = max(maxX, x)
+                minY = min(minY, y)
+                maxY = max(maxY, y)
+            }
+        }
+
+        guard maxX >= minX, maxY >= minY else { return nil }
+        let padding = 2
+        let cropMinX = max(0, minX - padding)
+        let cropMinY = max(0, minY - padding)
+        let cropMaxX = min(w - 1, maxX + padding)
+        let cropMaxY = min(h - 1, maxY + padding)
+        guard cropMinX > 0 || cropMinY > 0 || cropMaxX < w - 1 || cropMaxY < h - 1 else {
+            return cgImage
+        }
+        return cgImage.cropping(to: CGRect(
+            x: cropMinX,
+            y: cropMinY,
+            width: cropMaxX - cropMinX + 1,
+            height: cropMaxY - cropMinY + 1))
     }
 
     private func cgImageDarkAlphaSpriteAsWhiteMask(_ cgImage: CGImage) -> CGImage? {
@@ -5807,7 +6074,11 @@ private final class SceneWallpaperModel: ObservableObject {
         return outputImage
     }
 
-    private func alphaComponentSpriteFrames(from image: NSImage) -> [NSImage] {
+    private func alphaComponentSpriteFrames(
+        from image: NSImage,
+        style: SceneParticleStyle,
+        additiveBlending: Bool
+    ) -> [NSImage] {
         guard
             let tiff = image.tiffRepresentation,
             let bitmap = NSBitmapImageRep(data: tiff)
@@ -5941,13 +6212,19 @@ private final class SceneWallpaperModel: ObservableObject {
 
         return filtered.compactMap { component in
             let rect = component.rect.integral
-            if alphaLooksOpaque {
-                return luminanceAlphaCrop(from: bitmap, rect: rect)
-            }
             guard let cropped = cgImage.cropping(to: rect) else { return nil }
-            return NSImage(
-                cgImage: cropped,
-                size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
+            if alphaLooksOpaque {
+                return preparedParticleFrame(
+                    from: cropped,
+                    style: style,
+                    additiveBlending: additiveBlending)
+            }
+            if let trimmed = cgImageTrimTransparentEdges(cropped) {
+                return NSImage(
+                    cgImage: trimmed,
+                    size: CGSize(width: CGFloat(trimmed.width), height: CGFloat(trimmed.height)))
+            }
+            return NSImage(cgImage: cropped, size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
         }
     }
 
@@ -6888,6 +7165,58 @@ private final class SceneAssetStore {
             if !texture.hasPrefix("materials/") {
                 candidates.append("materials/\(texture)")
             }
+        }
+
+        return firstExistingPath(in: candidates)
+    }
+
+    func resolveParticlePath(_ particleName: String, relativeTo parentParticlePath: String? = nil)
+        -> String?
+    {
+        let particle = normalize(particleName)
+        var candidates: [String] = []
+
+        if let parentParticlePath {
+            let parentDirectory = normalize(
+                (parentParticlePath as NSString).deletingLastPathComponent)
+            if !parentDirectory.isEmpty {
+                candidates.append("\(parentDirectory)/\((particle as NSString).lastPathComponent)")
+            }
+            if let range = parentParticlePath.range(of: "particles/", options: [.caseInsensitive]) {
+                let presetRoot = String(parentParticlePath[..<range.lowerBound])
+                candidates.append("\(presetRoot)\(particle)")
+            }
+        }
+
+        candidates.append(particle)
+
+        if particle.hasPrefix("particles/presets/") {
+            let presetName = ((particle as NSString).deletingPathExtension as NSString)
+                .lastPathComponent
+            candidates.append("presets/\(presetName)/\(particle)")
+        }
+
+        if (particle as NSString).pathExtension.isEmpty {
+            candidates.append("\(particle).json")
+        }
+
+        return firstExistingPath(in: candidates)
+    }
+
+    func resolveParticleMaterialPath(_ materialName: String, particlePath: String) -> String? {
+        let material = normalize(materialName)
+        var candidates: [String] = []
+
+        if let range = particlePath.range(of: "particles/", options: [.caseInsensitive]) {
+            let presetRoot = String(particlePath[..<range.lowerBound])
+            candidates.append("\(presetRoot)\(material)")
+        }
+        candidates.append(material)
+
+        if material.hasPrefix("materials/presets/") {
+            let presetName = ((material as NSString).deletingPathExtension as NSString)
+                .lastPathComponent
+            candidates.append("presets/\(presetName)/\(material)")
         }
 
         return firstExistingPath(in: candidates)
