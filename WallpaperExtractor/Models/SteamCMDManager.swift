@@ -709,7 +709,9 @@ class SteamCMDManager: ObservableObject {
 
             // Parse chunk lines and present friendlier progress messages to the UI
             Task { @MainActor in
-                let lines = chunk.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let lines = chunk.components(separatedBy: "\n").map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                }.filter { !$0.isEmpty }
                 var lastFriendly: String? = nil
                 for line in lines {
                     let l = line.lowercased()
@@ -725,27 +727,45 @@ class SteamCMDManager: ObservableObject {
                         friendly = "🔍 Verifying installation..."
                     } else if l.contains("loading steam api") {
                         friendly = "🔌 Loading Steam API..."
-                    } else if l.contains("logging in using cached credentials") || l.contains("using cached login") {
+                    } else if l.contains("logging in using cached credentials")
+                        || l.contains("using cached login")
+                    {
                         friendly = "🔐 Using saved Steam login..."
                     } else if l.contains("logging in user") {
                         friendly = "🔄 Authenticating with Steam..."
-                    } else if l.contains("waiting for client config") || l.contains("client config") {
+                    } else if l.contains("waiting for client config") || l.contains("client config")
+                    {
                         friendly = "⏳ Loading Steam configuration..."
                     } else if l.contains("waiting for user info") || l.contains("user info") {
                         friendly = "⏳ Retrieving user information..."
                     } else if l.contains("waiting for confirmation") {
                         friendly = "🔐 Waiting for Steam Guard confirmation..."
-                    } else if l.contains("update state") || l.contains("updating workshop items") || l.contains("preallocating") || l.contains("progress:") {
+                    } else if l.contains("update state") || l.contains("updating workshop items")
+                        || l.contains("preallocating") || l.contains("progress:")
+                    {
                         // Try to extract a numeric progress value
-                        if let regex = try? NSRegularExpression(pattern: "progress:\\s*([0-9]+(?:\\.[0-9]+)?)", options: [.caseInsensitive]) {
+                        if let regex = try? NSRegularExpression(
+                            pattern: "progress:\\s*([0-9]+(?:\\.[0-9]+)?)",
+                            options: [.caseInsensitive])
+                        {
                             let nsLine = line as NSString
-                            if let m = regex.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)), m.numberOfRanges >= 2 {
+                            if let m = regex.firstMatch(
+                                in: line, options: [],
+                                range: NSRange(location: 0, length: nsLine.length)),
+                                m.numberOfRanges >= 2
+                            {
                                 let p = nsLine.substring(with: m.range(at: 1))
                                 friendly = "⬇️ Updating Workshop items: \(p)%"
                             } else {
                                 // Fallback: try to find a bare percent number
-                                if let regex2 = try? NSRegularExpression(pattern: "([0-9]{1,3}(?:\\.[0-9]+)?)\\s*%", options: [.caseInsensitive]),
-                                   let m2 = regex2.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)), m2.numberOfRanges >= 2 {
+                                if let regex2 = try? NSRegularExpression(
+                                    pattern: "([0-9]{1,3}(?:\\.[0-9]+)?)\\s*%",
+                                    options: [.caseInsensitive]),
+                                    let m2 = regex2.firstMatch(
+                                        in: line, options: [],
+                                        range: NSRange(location: 0, length: nsLine.length)),
+                                    m2.numberOfRanges >= 2
+                                {
                                     let p2 = nsLine.substring(with: m2.range(at: 1))
                                     friendly = "⬇️ Updating Workshop items: \(p2)%"
                                 } else {
@@ -755,13 +775,17 @@ class SteamCMDManager: ObservableObject {
                         } else {
                             friendly = "⬇️ Updating Workshop items..."
                         }
-                    } else if l.contains("success!") || l.contains("subscriptions updated") || l.contains("download complete") || l.contains("fully installed") {
+                    } else if l.contains("success!") || l.contains("subscriptions updated")
+                        || l.contains("download complete") || l.contains("fully installed")
+                    {
                         friendly = "✅ Subscriptions updated"
                     } else if l.contains("timed out") && l.contains("update") {
                         friendly = "⚠️ Update timed out waiting for update to start"
                     } else if l.contains("operation not permitted") {
                         friendly = "❌ Permission denied while running SteamCMD"
-                    } else if l.range(of: "error! app '?\\d+'? state is 0x", options: .regularExpression) != nil {
+                    } else if l.range(
+                        of: "error! app '?\\d+'? state is 0x", options: .regularExpression) != nil
+                    {
                         friendly = "❌ SteamCMD reported an app update error"
                     } else if !line.isEmpty {
                         // Default: show the raw line (trimmed)
