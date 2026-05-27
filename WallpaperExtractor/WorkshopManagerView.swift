@@ -12,14 +12,11 @@ struct WorkshopManagerView: View {
     @State private var typeFilter: TypeFilter = .all
     @State private var panelMode: PanelMode = .local
     @State private var browserSelectedURL: URL?
-    @State private var browserSelectedWorkshopID: String?
-    @State private var browserURLField: String = ""
     @State private var browserDownloading: Bool = false
     @State private var browserErrorMessage: String?
     @State private var browserShowingError: Bool = false
-    @State private var subscribedIDs: [String] = []
-    @State private var scanningSubscriptions: Bool = false
-    @State private var subscriptionRemoteCache: [String: (title: String, image: NSImage?)] = [:]
+    @State private var isUpdatingSubscriptions: Bool = false
+    @State private var showFolderSettings: Bool = false
 
     enum SortMode: String, CaseIterable, Identifiable {
         case downloadNewest = "Download Date (Newest)"
@@ -31,7 +28,6 @@ struct WorkshopManagerView: View {
 
     enum PanelMode: String, CaseIterable, Identifiable {
         case local = "Local"
-        case subscriptions = "Subscriptions"
         case discover = "Discover"
         var id: String { rawValue }
     }
@@ -70,10 +66,15 @@ struct WorkshopManagerView: View {
             panelContent()
         }
         .padding()
-        .frame(width: 900, height: .infinity)
+        .frame(width: 1200, height: .infinity)
         .onAppear { loadItems() }
         .onReceive(NotificationCenter.default.publisher(for: .workshopItemsChanged)) { _ in
             loadItems()
+        }
+        .alert("Workshop Error", isPresented: $browserShowingError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(browserErrorMessage ?? "Unknown error")
         }
     }
 
@@ -83,7 +84,8 @@ struct WorkshopManagerView: View {
             return selected
         }
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return home
+        return
+            home
             .appendingPathComponent("Library")
             .appendingPathComponent("Application Support")
             .appendingPathComponent("Steam")
@@ -102,8 +104,6 @@ struct WorkshopManagerView: View {
         switch panelMode {
         case .local:
             localPanel()
-        case .subscriptions:
-            subscriptionsPanel()
         case .discover:
             discoverPanel()
         }
@@ -112,109 +112,113 @@ struct WorkshopManagerView: View {
     @ViewBuilder
     private func localPanel() -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Install base / assets selection
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text("Install Base:")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Text(steamManager.effectiveAppInstallBase.path)
-                        .font(.caption)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Button("Choose…") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseDirectories = true
-                        panel.canChooseFiles = false
-                        panel.allowsMultipleSelection = false
-                        if panel.runModal() == .OK, let url = panel.url {
-                            steamManager.setAppInstallBase(url)
-                            loadItems()
-                        }
-                    }
-                    Button("Reset") {
-                        steamManager.resetAppInstallBase()
-                        loadItems()
-                    }
-                    Button("Reveal") {
-                        NSWorkspace.shared.activateFileViewerSelecting([steamManager.effectiveAppInstallBase])
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    Text("Workshop Folder:")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    if let selected = steamManager.selectedAssetRoot {
-                        Text(selected.path)
+            DisclosureGroup("Folders", isExpanded: $showFolderSettings) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("Install Base:")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Text(steamManager.effectiveAppInstallBase.path)
                             .font(.caption)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                    } else {
-                        Text("Using Steam workshop path")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Button("Select Folder") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseDirectories = true
-                        panel.canChooseFiles = false
-                        panel.allowsMultipleSelection = false
-                        if panel.runModal() == .OK, let url = panel.url {
-                            steamManager.setSelectedAssetRoot(url)
+                        Spacer()
+                        Button("Choose...") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseDirectories = true
+                            panel.canChooseFiles = false
+                            panel.allowsMultipleSelection = false
+                            if panel.runModal() == .OK, let url = panel.url {
+                                steamManager.setAppInstallBase(url)
+                                loadItems()
+                            }
+                        }
+                        Button("Reset") {
+                            steamManager.resetAppInstallBase()
                             loadItems()
                         }
-                    }
-                    Button("Clear") {
-                        steamManager.setSelectedAssetRoot(nil)
-                        loadItems()
-                    }
-                    if steamManager.selectedAssetRoot != nil {
                         Button("Reveal") {
-                            if let sel = steamManager.selectedAssetRoot {
-                                NSWorkspace.shared.activateFileViewerSelecting([sel])
+                            NSWorkspace.shared.activateFileViewerSelecting([
+                                steamManager.effectiveAppInstallBase
+                            ])
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Workshop Folder:")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        if let selected = steamManager.selectedAssetRoot {
+                            Text(selected.path)
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text("Using Steam workshop path")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button("Select Folder") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseDirectories = true
+                            panel.canChooseFiles = false
+                            panel.allowsMultipleSelection = false
+                            if panel.runModal() == .OK, let url = panel.url {
+                                steamManager.setSelectedAssetRoot(url)
+                                loadItems()
+                            }
+                        }
+                        Button("Clear") {
+                            steamManager.setSelectedAssetRoot(nil)
+                            loadItems()
+                        }
+                        if steamManager.selectedAssetRoot != nil {
+                            Button("Reveal") {
+                                if let sel = steamManager.selectedAssetRoot {
+                                    NSWorkspace.shared.activateFileViewerSelecting([sel])
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Default Assets:")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        if let selected = steamManager.defaultWallpaperAssetRoot {
+                            Text(selected.path)
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text("Auto-detecting bundled or nearby Wallpaper Engine assets")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button("Select Folder") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseDirectories = true
+                            panel.canChooseFiles = false
+                            panel.allowsMultipleSelection = false
+                            if panel.runModal() == .OK, let url = panel.url {
+                                steamManager.setDefaultWallpaperAssetRoot(url)
+                            }
+                        }
+                        Button("Clear") {
+                            steamManager.setDefaultWallpaperAssetRoot(nil)
+                        }
+                        if steamManager.defaultWallpaperAssetRoot != nil {
+                            Button("Reveal") {
+                                if let sel = steamManager.defaultWallpaperAssetRoot {
+                                    NSWorkspace.shared.activateFileViewerSelecting([sel])
+                                }
                             }
                         }
                     }
                 }
-
-                HStack(spacing: 8) {
-                    Text("Default Assets:")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    if let selected = steamManager.defaultWallpaperAssetRoot {
-                        Text(selected.path)
-                            .font(.caption)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    } else {
-                        Text("Auto-detecting bundled or nearby Wallpaper Engine assets")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Button("Select Folder") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseDirectories = true
-                        panel.canChooseFiles = false
-                        panel.allowsMultipleSelection = false
-                        if panel.runModal() == .OK, let url = panel.url {
-                            steamManager.setDefaultWallpaperAssetRoot(url)
-                        }
-                    }
-                    Button("Clear") {
-                        steamManager.setDefaultWallpaperAssetRoot(nil)
-                    }
-                    if steamManager.defaultWallpaperAssetRoot != nil {
-                        Button("Reveal") {
-                            if let sel = steamManager.defaultWallpaperAssetRoot {
-                                NSWorkspace.shared.activateFileViewerSelecting([sel])
-                            }
-                        }
-                    }
-                }
+                .padding(.top, 4)
             }
 
             HStack(spacing: 12) {
@@ -233,6 +237,10 @@ struct WorkshopManagerView: View {
                 }
                 .pickerStyle(.menu)
                 Button("Refresh") { loadItems() }
+                Button(isUpdatingSubscriptions ? "Downloading..." : "Download Subscriptions") {
+                    syncSubscriptions()
+                }
+                .disabled(isUpdatingSubscriptions)
             }
 
             if items.isEmpty {
@@ -240,15 +248,21 @@ struct WorkshopManagerView: View {
                     Text("No workshop items found")
                         .foregroundColor(.secondary)
                     Text("Expected in: \(workshopBaseURL.path)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     let filtered = applyFiltersAndSorting()
                     LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 240), spacing: 16)], spacing: 16
+                        columns: [
+                            GridItem(.flexible(minimum: 0), spacing: 16),
+                            GridItem(.flexible(minimum: 0), spacing: 16),
+                            GridItem(.flexible(minimum: 0), spacing: 16),
+                            GridItem(.flexible(minimum: 0), spacing: 16)
+                        ],
+                        spacing: 16
                     ) {
                         ForEach(filtered) { item in
                             WorkshopItemCard(item: item, steamManager: steamManager)
@@ -262,165 +276,18 @@ struct WorkshopManagerView: View {
     }
 
     @ViewBuilder
-    private func subscriptionsPanel() -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button("Refresh Subscriptions") {
-                    scanningSubscriptions = true
-                    Task {
-                        subscribedIDs = steamManager.scanSubscribedWorkshopIDs()
-                        scanningSubscriptions = false
-                    }
-                }
-                Spacer()
-                Button("Open in Browser") {
-                    if let url = URL(string: "https://steamcommunity.com/profiles/76561198122474412/myworkshopfiles/?appid=431960&browsefilter=mysubscriptions") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-            }
-
-            if scanningSubscriptions {
-                ProgressView("Scanning subscriptions…")
-                    .frame(maxWidth: .infinity, alignment: .center)
-            } else if subscribedIDs.isEmpty {
-                Text("No subscriptions found. Try refreshing or use Discover.")
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(subscribedIDs, id: \.self) { id in
-                            subscriptionRow(id: id)
-                        }
-                    }
-                    .padding(.vertical, 6)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func subscriptionRowDetails(
-        id: String
-    ) -> (localDir: URL, titleText: String, previewImage: NSImage?, projectJSON: URL) {
-        let localDir = workshopBaseURL.appendingPathComponent(id)
-        let projectJSON = localDir.appendingPathComponent("project.json")
-        var titleText = id
-        var previewImage: NSImage? = nil
-
-        if FileManager.default.fileExists(atPath: projectJSON.path) {
-            if let data = try? Data(contentsOf: projectJSON),
-               let meta = try? JSONDecoder().decode(ProjectMetadata.self, from: data) {
-                titleText = meta.title ?? id
-                if let previewName = meta.preview {
-                    let previewURL = localDir.appendingPathComponent(previewName)
-                    if let imgData = try? Data(contentsOf: previewURL), let img = NSImage(data: imgData) {
-                        previewImage = img
-                    }
-                }
-            }
-        } else if let cached = subscriptionRemoteCache[id] {
-            titleText = cached.title
-            previewImage = cached.image
-        }
-
-        return (localDir, titleText, previewImage, projectJSON)
-    }
-
-    @ViewBuilder
-    private func subscriptionRow(id: String) -> some View {
-        let row = subscriptionRowDetails(id: id)
-
-        HStack(spacing: 12) {
-            if let img = row.previewImage {
-                Image(nsImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 120, height: 68)
-                    .clipped()
-                    .cornerRadius(6)
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.secondary.opacity(0.1))
-                        .frame(width: 120, height: 68)
-                    Image(systemName: "photo")
-                        .font(.system(size: 24))
-                        .foregroundColor(.secondary)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(row.titleText)
-                    .font(.headline)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                Text("ID: \(id)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-
-            Spacer()
-
-            if FileManager.default.fileExists(atPath: row.localDir.path) {
-                Button("Reveal") {
-                    NSWorkspace.shared.activateFileViewerSelecting([row.localDir])
-                }
-            } else {
-                Button("Download") {
-                    Task {
-                        do {
-                            _ = try await steamManager.downloadWorkshopItem(workshopID: id)
-                            items = steamManager.scanDownloadedWorkshopItems()
-                        } catch {
-                            browserErrorMessage = error.localizedDescription
-                            browserShowingError = true
-                        }
-                    }
-                }
-            }
-
-            Button("Copy") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(id, forType: .string)
-            }
-        }
-        .onAppear {
-            if !FileManager.default.fileExists(atPath: row.projectJSON.path) && subscriptionRemoteCache[id] == nil {
-                Task {
-                    let meta = await steamManager.fetchRemoteWorkshopMetadata(workshopID: id)
-                    var img: NSImage? = nil
-                    if let imgURL = meta.imageURL {
-                        do {
-                            let (data, _) = try await URLSession.shared.data(from: imgURL)
-                            img = NSImage(data: data)
-                        } catch {
-                            img = nil
-                        }
-                    }
-                    await MainActor.run {
-                        subscriptionRemoteCache[id] = (meta.title ?? id, img)
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 6)
-        Divider()
-    }
-
-    @ViewBuilder
     private func discoverPanel() -> some View {
         VStack(alignment: .leading, spacing: 8) {
             WorkshopBrowserView(initialURL: discoverURL) { selected in
                 browserSelectedURL = selected
-                if let id = try? steamManager.parseWorkshopURL(selected.absoluteString) {
-                    browserSelectedWorkshopID = id
-                } else {
-                    browserSelectedWorkshopID = nil
-                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 470, maxHeight: .infinity)
+            .background(Color(NSColor.textBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.secondary.opacity(0.2))
+            )
 
             HStack {
                 if let selected = browserSelectedURL {
@@ -435,24 +302,22 @@ struct WorkshopManagerView: View {
                         .foregroundColor(.secondary)
                 }
                 Spacer()
-                if let id = browserSelectedWorkshopID {
-                    Button(browserDownloading ? "Downloading…" : "Download Selected") {
-                        guard !browserDownloading else { return }
-                        browserDownloading = true
-                        browserErrorMessage = nil
-                        Task {
-                            do {
-                                _ = try await steamManager.downloadWorkshopItem(workshopID: id)
-                                items = steamManager.scanDownloadedWorkshopItems()
-                            } catch {
-                                browserErrorMessage = error.localizedDescription
-                                browserShowingError = true
-                            }
-                            browserDownloading = false
+                Button(browserDownloading ? "Downloading..." : "Sync Subscriptions") {
+                    guard !browserDownloading else { return }
+                    browserDownloading = true
+                    browserErrorMessage = nil
+                    Task {
+                        do {
+                            try await steamManager.updateWallpaperEngineSubscriptions()
+                            items = steamManager.scanDownloadedWorkshopItems()
+                        } catch {
+                            browserErrorMessage = error.localizedDescription
+                            browserShowingError = true
                         }
+                        browserDownloading = false
                     }
-                    .disabled(browserDownloading)
                 }
+                .disabled(browserDownloading)
                 Button("Open in Browser") {
                     if let selected = browserSelectedURL {
                         NSWorkspace.shared.open(selected)
@@ -473,6 +338,22 @@ struct WorkshopManagerView: View {
 
     private func loadItems() {
         items = steamManager.scanDownloadedWorkshopItems()
+    }
+
+    private func syncSubscriptions() {
+        guard !isUpdatingSubscriptions else { return }
+        isUpdatingSubscriptions = true
+        browserErrorMessage = nil
+        Task {
+            do {
+                try await steamManager.updateWallpaperEngineSubscriptions()
+                items = steamManager.scanDownloadedWorkshopItems()
+            } catch {
+                browserErrorMessage = error.localizedDescription
+                browserShowingError = true
+            }
+            isUpdatingSubscriptions = false
+        }
     }
 
     private func applyFiltersAndSorting() -> [WorkshopItem] {
@@ -523,31 +404,7 @@ private struct WorkshopItemCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if item.isAnimatedPreview, let url = item.previewURL {
-                AnimatedImageView(url: url)
-                    .frame(height: 140)
-                    .clipped()
-                    .cornerRadius(8)
-                    .allowsHitTesting(false)
-            } else if let img = item.previewImage {
-                Image(nsImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(height: 140)
-                    .clipped()
-                    .cornerRadius(8)
-                    .allowsHitTesting(false)
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.secondary.opacity(0.1))
-                        .frame(height: 140)
-                    Image(systemName: "photo")
-                        .font(.system(size: 40))
-                        .foregroundColor(.secondary)
-                }
-                .allowsHitTesting(false)
-            }
+            previewView
 
             Text(item.metadata.title ?? item.folderURL.lastPathComponent)
                 .font(.headline)
@@ -576,7 +433,7 @@ private struct WorkshopItemCard: View {
             .frame(height: 24)
             .allowsHitTesting(false)
 
-            HStack {
+            HStack(spacing: 8) {
                 Button("Play") {
                     do {
                         let project = try WallpaperProjectLoader.loadProject(at: item.folderURL)
@@ -640,7 +497,11 @@ private struct WorkshopItemCard: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
-                Spacer()
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
                 Button("Reveal") {
                     print("[WorkshopManager] Reveal button clicked for: \(item.folderURL.path)")
                     NSWorkspace.shared.activateFileViewerSelecting([item.folderURL])
@@ -678,12 +539,41 @@ private struct WorkshopItemCard: View {
             .zIndex(1)
         }
         .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.2)))
         .alert("Wallpaper Error", isPresented: $showingError) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(errorMessage ?? "Unknown error")
         }
+    }
+
+    @ViewBuilder
+    private var previewView: some View {
+        GeometryReader { proxy in
+            ZStack {
+                if item.isAnimatedPreview, let url = item.previewURL {
+                    AnimatedImageView(url: url)
+                        .frame(width: proxy.size.width, height: 140)
+                } else if let img = item.previewImage {
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: proxy.size.width, height: 140)
+                } else {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.secondary.opacity(0.1))
+                    Image(systemName: "photo")
+                        .font(.system(size: 40))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .frame(width: proxy.size.width, height: 140)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .frame(height: 140)
+        .allowsHitTesting(false)
     }
 }
 
@@ -711,8 +601,9 @@ private struct WorkshopBrowserView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        guard webView.url != initialURL else { return }
-        webView.load(URLRequest(url: initialURL))
+        if webView.url == nil {
+            webView.load(URLRequest(url: initialURL))
+        }
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
@@ -728,7 +619,8 @@ private struct WorkshopBrowserView: NSViewRepresentable {
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
             if navigationAction.navigationType == .linkActivated,
-               let url = navigationAction.request.url {
+                let url = navigationAction.request.url
+            {
                 if url.path.contains("filedetails") || (url.query?.contains("id=") ?? false) {
                     onURLSelected(url)
                 }
@@ -751,8 +643,10 @@ private struct AnimatedImageView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSImageView {
         let imageView = NSImageView()
-        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.imageScaling = .scaleAxesIndependently
         imageView.animates = true
+        imageView.wantsLayer = true
+        imageView.layer?.masksToBounds = true
         return imageView
     }
 

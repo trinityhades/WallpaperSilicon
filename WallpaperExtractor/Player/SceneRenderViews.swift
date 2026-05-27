@@ -83,6 +83,12 @@ struct SceneRenderDebugPanel: View {
     @Binding var colorAdjustmentStrength: Double
     @Binding var textScale: Double
     @Binding var playbackSpeed: Double
+    @Binding var wallpaperSchemeColor: Color
+    @Binding var wallpaperScaleMode: SceneWallpaperScaleMode
+    @Binding var wallpaperPosition: Double
+    @Binding var wallpaperFlipHorizontally: Bool
+    @Binding var wallpaperImageFilter: SceneWallpaperImageFilter
+    @Binding var wallpaperShowColorOptions: Bool
     @Binding var enableDirectMetalShake: Bool
     @Binding var directMetalAnimationRate: Double
     @Binding var textureSelectionMode: SceneTextureSelectionMode
@@ -123,6 +129,18 @@ struct SceneRenderDebugPanel: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Scene Render Debug")
                             .font(.headline)
+
+                        SceneWallpaperPropertiesSection(
+                            schemeColor: $wallpaperSchemeColor,
+                            playbackSpeed: $playbackSpeed,
+                            scaleMode: $wallpaperScaleMode,
+                            position: $wallpaperPosition,
+                            flipHorizontally: $wallpaperFlipHorizontally,
+                            imageFilter: $wallpaperImageFilter,
+                            showColorOptions: $wallpaperShowColorOptions,
+                            runtime: scriptRuntime)
+
+                        Divider()
 
                         Picker("Texture", selection: $textureSelectionMode) {
                             ForEach(SceneTextureSelectionMode.allCases) { mode in
@@ -201,21 +219,11 @@ struct SceneRenderDebugPanel: View {
                             range: 0.5...3,
                             format: "%.2f")
 
-                        Divider()
-
-                        SceneDebugSliderRow(
-                            title: "Playback speed",
-                            value: $playbackSpeed,
-                            range: 0...3,
-                            format: "%.2f")
-
                         SceneAudioControlPanel(audioSettings: $audioSettings, tracks: audioTracks)
 
                         SceneFrameTimingSection(profiler: frameTimingProfiler)
 
                         SceneEffectTimingSection(profiler: effectTimingProfiler)
-
-                        SceneScriptDebugSection(runtime: scriptRuntime)
 
                         HStack {
                             Spacer()
@@ -234,6 +242,89 @@ struct SceneRenderDebugPanel: View {
             Rectangle()
                 .fill(.white.opacity(0.08))
                 .frame(width: 1)
+        }
+    }
+}
+
+struct SceneWallpaperPropertiesSection: View {
+    @Binding var schemeColor: Color
+    @Binding var playbackSpeed: Double
+    @Binding var scaleMode: SceneWallpaperScaleMode
+    @Binding var position: Double
+    @Binding var flipHorizontally: Bool
+    @Binding var imageFilter: SceneWallpaperImageFilter
+    @Binding var showColorOptions: Bool
+    @ObservedObject var runtime: SceneScriptRuntime
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Properties", systemImage: "slider.horizontal.3")
+                .font(.headline)
+
+            ColorPicker("Scheme color", selection: $schemeColor, supportsOpacity: false)
+
+            SceneDebugSliderRow(
+                title: "Playback rate",
+                value: $playbackSpeed,
+                range: 0...3,
+                format: "%.2f")
+
+            Picker("Alignment", selection: $scaleMode) {
+                ForEach(SceneWallpaperScaleMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.menu)
+
+            SceneDebugSliderRow(
+                title: "Position",
+                value: $position,
+                range: 0...100,
+                format: "%.0f")
+
+            Toggle("Flip", isOn: $flipHorizontally)
+
+            Picker("Image filter", selection: $imageFilter) {
+                ForEach(SceneWallpaperImageFilter.allCases) { filter in
+                    Text(filter.title).tag(filter)
+                }
+            }
+            .pickerStyle(.menu)
+
+            Toggle("Show color options", isOn: $showColorOptions)
+
+            if !wallpaperPropertyControls.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(wallpaperPropertyControls) { control in
+                        SceneScriptControlGroupView(control: control, runtime: runtime)
+                    }
+                }
+            }
+        }
+    }
+
+    private var wallpaperPropertyControls: [SceneScriptControlGroup] {
+        runtime.controls.filter { $0.id == "project-user-properties" }
+    }
+}
+
+private struct SceneWallpaperImageFilterModifier: ViewModifier {
+    let filter: SceneWallpaperImageFilter
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        switch filter {
+        case .none:
+            content
+        case .grayscale:
+            content.saturation(0)
+        case .sepia:
+            content
+                .saturation(0.45)
+                .colorMultiply(Color(red: 1.0, green: 0.84, blue: 0.58))
+        case .invert:
+            content.colorInvert()
         }
     }
 }
@@ -609,10 +700,26 @@ struct SceneCanvasView: View {
         let coverScale = max(
             proxy.size.width / max(document.canvasSize.width, 1),
             proxy.size.height / max(document.canvasSize.height, 1))
-        let viewportScale = document.sceneSettings.cameraPreviewEnabled ? coverScale : fitScale
-        let scaledSize = CGSize(
+        let viewportScale: CGFloat
+        switch debugSettings.wallpaperProperties.scaleMode {
+        case .center:
+            viewportScale = 1
+        case .cover:
+            viewportScale = coverScale
+        case .fill, .free, .fit, .stretch:
+            viewportScale = fitScale
+        }
+        let fittedSize = CGSize(
             width: document.canvasSize.width * viewportScale,
             height: document.canvasSize.height * viewportScale)
+        let renderedSize = wallpaperRenderedSize(
+            viewportSize: proxy.size,
+            fittedSize: fittedSize,
+            scaleMode: debugSettings.wallpaperProperties.scaleMode)
+        let alignmentOffset = wallpaperAlignmentOffset(
+            viewportSize: proxy.size,
+            contentSize: renderedSize,
+            position: debugSettings.wallpaperProperties.position)
         let shouldTrackHover = debugSettings.showHoverInspector
         let visibleLayers = timedStage("layers.resolve") {
             visibleLayerStates(at: elapsed, scale: viewportScale)
@@ -661,30 +768,55 @@ struct SceneCanvasView: View {
                     }
                 }
             }
-            .frame(width: scaledSize.width, height: scaledSize.height)
-            .clipped()
-            .contentShape(Rectangle())
-            .onContinuousHover { phase in
-                guard shouldTrackHover else { return }
-                switch phase {
-                case .active(let location):
-                    hoverLocation = location
-                case .ended:
-                    hoverLocation = nil
+            .frame(width: fittedSize.width, height: fittedSize.height)
+            .scaleEffect(
+                x: debugSettings.wallpaperProperties.scaleMode == .stretch
+                    ? proxy.size.width / max(fittedSize.width, 1)
+                    : 1,
+                y: debugSettings.wallpaperProperties.scaleMode == .stretch
+                    ? proxy.size.height / max(fittedSize.height, 1)
+                    : 1,
+                anchor: .center)
+            .modifier(
+                SceneWallpaperImageFilterModifier(
+                    filter: debugSettings.wallpaperProperties.imageFilter))
+            .overlay {
+                if debugSettings.wallpaperProperties.showColorOptions {
+                    debugSettings.wallpaperProperties.schemeColor
+                        .opacity(0.16)
+                        .blendMode(.overlay)
+                        .allowsHitTesting(false)
                 }
             }
-            .onTapGesture {
-                guard debugSettings.showHoverInspector else { return }
-                copyHoverInfoToClipboard(hoverInfos)
-            }
-
+            .rotationEffect(.radians(cameraRoll), anchor: .center)
+            .scaleEffect(
+                x: (debugSettings.wallpaperProperties.flipHorizontally ? -sceneScale : sceneScale),
+                y: sceneScale,
+                anchor: .center)
+            .offset(
+                x: cameraOffset.width * viewportScale * 0.02,
+                y: cameraOffset.height * viewportScale * 0.02
+            )
+            .position(
+                x: proxy.size.width * 0.5 + alignmentOffset.width,
+                y: proxy.size.height * 0.5 + alignmentOffset.height)
         }
-        .rotationEffect(.radians(cameraRoll), anchor: .center)
-        .scaleEffect(sceneScale, anchor: .center)
-        .offset(
-            x: cameraOffset.width * viewportScale * 0.02,
-            y: cameraOffset.height * viewportScale * 0.02
-        )
+        .frame(width: proxy.size.width, height: proxy.size.height)
+        .clipped()
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            guard shouldTrackHover else { return }
+            switch phase {
+            case .active(let location):
+                hoverLocation = location
+            case .ended:
+                hoverLocation = nil
+            }
+        }
+        .onTapGesture {
+            guard debugSettings.showHoverInspector else { return }
+            copyHoverInfoToClipboard(hoverInfos)
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .topTrailing) {
             if debugSettings.showHoverInspector {
@@ -721,6 +853,27 @@ struct SceneCanvasView: View {
                 hoverLocation = nil
             }
         }
+    }
+
+    private func wallpaperRenderedSize(
+        viewportSize: CGSize,
+        fittedSize: CGSize,
+        scaleMode: SceneWallpaperScaleMode
+    ) -> CGSize {
+        guard scaleMode == .stretch else {
+            return fittedSize
+        }
+        return viewportSize
+    }
+
+    private func wallpaperAlignmentOffset(
+        viewportSize: CGSize,
+        contentSize: CGSize,
+        position: Double
+    ) -> CGSize {
+        let normalized = CGFloat(clamp(position, 0, 100) / 100.0)
+        let horizontalOffset = (contentSize.width - viewportSize.width) * (0.5 - normalized)
+        return CGSize(width: horizontalOffset, height: 0)
     }
 
     private func selectedLabLayer(
@@ -1474,6 +1627,7 @@ private struct SceneLayerLabRawPreview: View {
                             colorAdjustmentStrength: 0,
                             textScale: 1,
                             playbackSpeed: 1,
+                            wallpaperProperties: .default,
                             enableDirectMetalShake: true,
                             directMetalAnimationRate: 1,
                             scriptRuntime: nil,
@@ -1520,6 +1674,11 @@ private struct SceneLayerLabTexturePreview: View {
                         .scaledToFit()
                 case .video(let url):
                     LoopingVideoView(url: url, muted: true, videoGravity: .resize)
+                case .renderTarget(let target):
+                    Image(nsImage: target.sourceImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
                 }
             } else {
                 RoundedRectangle(cornerRadius: 10)
@@ -1741,6 +1900,10 @@ private struct SceneEffectTextureView: View {
                 .interpolation(.high)
         case .video(let url):
             LoopingVideoView(url: url, muted: muted, videoGravity: .resize)
+        case .renderTarget(let target):
+            Image(nsImage: target.sourceImage)
+                .resizable()
+                .interpolation(.high)
         }
     }
 }

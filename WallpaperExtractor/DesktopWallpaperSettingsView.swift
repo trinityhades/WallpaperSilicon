@@ -44,12 +44,16 @@ private struct DesktopWallpaperControlPanel: View {
     @AppStorage("sceneRenderTextScale") private var textScale = 1.0
     @AppStorage("sceneRenderPlaybackSpeed") private var playbackSpeed = 1.0
     @AppStorage("sceneRenderWallpaperFPS") private var wallpaperFPS = 20.0
+    @AppStorage("sceneRenderWallpaperSchemeColor") private var wallpaperSchemeColorRaw = "0.12 0.08 1.0"
     @AppStorage("sceneRenderWallpaperScaleMode") private var wallpaperScaleModeRaw =
-        SceneWallpaperScaleMode.fit.rawValue
+        SceneWallpaperScaleMode.cover.rawValue
+    @AppStorage("sceneRenderWallpaperPosition") private var wallpaperPosition = 50.0
+    @AppStorage("sceneRenderWallpaperFlipHorizontally") private var wallpaperFlipHorizontally = false
+    @AppStorage("sceneRenderWallpaperImageFilter") private var wallpaperImageFilterRaw =
+        SceneWallpaperImageFilter.none.rawValue
+    @AppStorage("sceneRenderWallpaperShowColorOptions") private var wallpaperShowColorOptions = false
     @AppStorage("sceneRenderTextureSelectionMode") private var textureSelectionModeRaw =
         SceneTextureSelectionMode.automatic.rawValue
-    @AppStorage("sceneRenderWallpaperOffsetX") private var wallpaperOffsetX = 0.0
-    @AppStorage("sceneRenderWallpaperOffsetY") private var wallpaperOffsetY = 0.0
 
     @ObservedObject private var desktopPlayer = WallpaperDesktopPlayer.shared
     @ObservedObject private var sceneScriptRuntime: SceneScriptRuntime
@@ -65,24 +69,10 @@ private struct DesktopWallpaperControlPanel: View {
         VStack(alignment: .leading, spacing: 14) {
             header
 
-            TabView {
-                ScrollView {
-                    generalSettings
-                        .padding(.top, 8)
-                        .padding(.horizontal, 2)
-                }
-                .tabItem {
-                    Label("Display", systemImage: "display")
-                }
-
-                ScrollView {
-                    sceneSettings
-                        .padding(.top, 8)
-                        .padding(.horizontal, 2)
-                }
-                .tabItem {
-                    Label("Scene", systemImage: "slider.horizontal.3")
-                }
+            ScrollView {
+                generalSettings
+                    .padding(.top, 8)
+                    .padding(.horizontal, 2)
             }
             .frame(minHeight: placement == .menuBar ? 520 : 560)
         }
@@ -124,18 +114,17 @@ private struct DesktopWallpaperControlPanel: View {
 
             Divider()
 
-            compactToggleGrid
+            SceneWallpaperPropertiesSection(
+                schemeColor: wallpaperSchemeColorBinding,
+                playbackSpeed: $playbackSpeed,
+                scaleMode: wallpaperScaleModeBinding,
+                position: $wallpaperPosition,
+                flipHorizontally: $wallpaperFlipHorizontally,
+                imageFilter: wallpaperImageFilterBinding,
+                showColorOptions: $wallpaperShowColorOptions,
+                runtime: sceneScriptRuntime)
 
-            Picker("Scene scale", selection: wallpaperScaleModeBinding) {
-                ForEach(SceneWallpaperScaleMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            Text(wallpaperScaleMode.detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Divider()
 
             Picker("Texture", selection: textureSelectionModeBinding) {
                 ForEach(SceneTextureSelectionMode.allCases) { mode in
@@ -170,38 +159,9 @@ private struct DesktopWallpaperControlPanel: View {
                     format: "%.2f")
 
                 SceneDebugSliderRow(
-                    title: "Text scale",
+                    title: "Text size",
                     value: $textScale,
                     range: 0.5...3,
-                    format: "%.2f")
-
-                // Recenter offsets for Fill/Stretch modes
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Recenter (Fill & Stretch)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-
-                    HStack {
-                        Text("X")
-                            .frame(width: 18, alignment: .leading)
-                        Slider(value: $wallpaperOffsetX, in: -1...1)
-                        Text(String(format: "%+.2f", wallpaperOffsetX))
-                            .frame(width: 56, alignment: .trailing)
-                    }
-
-                    HStack {
-                        Text("Y")
-                            .frame(width: 18, alignment: .leading)
-                        Slider(value: $wallpaperOffsetY, in: -1...1)
-                        Text(String(format: "%+.2f", wallpaperOffsetY))
-                            .frame(width: 56, alignment: .trailing)
-                    }
-                }
-
-                SceneDebugSliderRow(
-                    title: "Playback speed",
-                    value: $playbackSpeed,
-                    range: 0...3,
                     format: "%.2f")
 
                 SceneDebugSliderRow(
@@ -233,43 +193,6 @@ private struct DesktopWallpaperControlPanel: View {
                     Label("Stop", systemImage: "stop.circle")
                 }
                 .disabled(!desktopPlayer.isActive)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var sceneSettings: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if sceneScriptRuntime.controls.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("No SceneScript controls", systemImage: "slider.horizontal.below.rectangle")
-                        .font(.headline)
-                    Text("Scene controls appear here after a scene wallpaper with editable script properties is active.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                HStack {
-                    Label(
-                        "Scene Scripts (\(sceneScriptRuntime.controls.count))",
-                        systemImage: "curlybraces")
-                    Spacer()
-                    Button("Reset") {
-                        sceneScriptRuntime.resetControlValues()
-                    }
-                    .controlSize(.small)
-                }
-
-                Toggle("Enable SceneScript values", isOn: $sceneScriptRuntime.enabled)
-
-                SceneAudioMeterView(levels: sceneScriptRuntime.audioBands)
-
-                ForEach(sceneScriptRuntime.controls) { control in
-                    SceneScriptControlGroupView(
-                        control: control,
-                        runtime: sceneScriptRuntime)
-                }
             }
         }
     }
@@ -310,19 +233,6 @@ private struct DesktopWallpaperControlPanel: View {
         return "\(project.title) · \(project.kind.displayName)"
     }
 
-    private var compactToggleGrid: some View {
-        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-            GridRow {
-                Toggle("Base", isOn: $showBaseContent)
-                Toggle("Effects", isOn: $showEffectOverlays)
-            }
-            GridRow {
-                Toggle("Particles", isOn: $showParticles)
-                Toggle("Normal blend", isOn: $forceNormalBlend)
-            }
-        }
-    }
-
     private var textureSelectionModeBinding: Binding<SceneTextureSelectionMode> {
         Binding(
             get: {
@@ -332,13 +242,29 @@ private struct DesktopWallpaperControlPanel: View {
     }
 
     private var wallpaperScaleMode: SceneWallpaperScaleMode {
-        SceneWallpaperScaleMode(rawValue: wallpaperScaleModeRaw) ?? .fit
+        (SceneWallpaperScaleMode(rawValue: wallpaperScaleModeRaw) ?? .cover).normalizedForDisplay
     }
 
     private var wallpaperScaleModeBinding: Binding<SceneWallpaperScaleMode> {
         Binding(
             get: { wallpaperScaleMode },
             set: { wallpaperScaleModeRaw = $0.rawValue })
+    }
+
+    private var wallpaperImageFilter: SceneWallpaperImageFilter {
+        SceneWallpaperImageFilter(rawValue: wallpaperImageFilterRaw) ?? .none
+    }
+
+    private var wallpaperImageFilterBinding: Binding<SceneWallpaperImageFilter> {
+        Binding(
+            get: { wallpaperImageFilter },
+            set: { wallpaperImageFilterRaw = $0.rawValue })
+    }
+
+    private var wallpaperSchemeColorBinding: Binding<Color> {
+        Binding(
+            get: { desktopSceneColor(from: wallpaperSchemeColorRaw) },
+            set: { wallpaperSchemeColorRaw = desktopSceneColorString(from: $0) })
     }
 
     private func qualityPresetButton(
@@ -373,7 +299,38 @@ private struct DesktopWallpaperControlPanel: View {
         textScale = 1.0
         playbackSpeed = 1.0
         wallpaperFPS = 20.0
-        wallpaperScaleModeRaw = SceneWallpaperScaleMode.fit.rawValue
+        wallpaperSchemeColorRaw = "0.12 0.08 1.0"
+        wallpaperScaleModeRaw = SceneWallpaperScaleMode.cover.rawValue
+        wallpaperPosition = 50
+        wallpaperFlipHorizontally = false
+        wallpaperImageFilterRaw = SceneWallpaperImageFilter.none.rawValue
+        wallpaperShowColorOptions = false
         textureSelectionModeRaw = SceneTextureSelectionMode.automatic.rawValue
     }
+}
+
+private func desktopSceneColor(from value: String) -> Color {
+    let components = value
+        .split { $0 == " " || $0 == "\t" || $0 == "," }
+        .compactMap { Double($0) }
+    guard components.count >= 3 else {
+        return Color(red: 0.12, green: 0.08, blue: 1.0)
+    }
+    return Color(
+        red: clamp(components[0], 0, 1),
+        green: clamp(components[1], 0, 1),
+        blue: clamp(components[2], 0, 1))
+}
+
+private func desktopSceneColorString(from color: Color) -> String {
+    let nsColor = NSColor(color).usingColorSpace(.deviceRGB) ?? NSColor(
+        red: 0.12,
+        green: 0.08,
+        blue: 1.0,
+        alpha: 1)
+    return String(
+        format: "%.6f %.6f %.6f",
+        Double(nsColor.redComponent),
+        Double(nsColor.greenComponent),
+        Double(nsColor.blueComponent))
 }

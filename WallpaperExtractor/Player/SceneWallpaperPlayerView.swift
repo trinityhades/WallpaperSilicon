@@ -1539,12 +1539,23 @@ struct SceneWallpaperPlayerView: View {
     @AppStorage("sceneRenderEnableDirectMetalShake") private var enableDirectMetalShake = true
     @AppStorage("sceneRenderDirectMetalAnimationRate") private var directMetalAnimationRate = 0.45
     @AppStorage("sceneRenderWallpaperFPS") private var wallpaperFPS = 20.0
+    @AppStorage("sceneRenderWallpaperSchemeColor") private var wallpaperSchemeColorRaw = "0.12 0.08 1.0"
+    @AppStorage("sceneRenderWallpaperScaleMode") private var wallpaperScaleModeRaw =
+        SceneWallpaperScaleMode.cover.rawValue
+    @AppStorage("sceneRenderWallpaperPosition") private var wallpaperPosition = 50.0
+    @AppStorage("sceneRenderWallpaperFlipHorizontally") private var wallpaperFlipHorizontally = false
+    @AppStorage("sceneRenderWallpaperImageFilter") private var wallpaperImageFilterRaw =
+        SceneWallpaperImageFilter.none.rawValue
+    @AppStorage("sceneRenderWallpaperShowColorOptions") private var wallpaperShowColorOptions = false
     @AppStorage(DefaultWallpaperAssetSettings.defaultsKey) private var defaultAssetRootPath = ""
     @AppStorage("sceneRenderTextureSelectionMode") private var textureSelectionModeRaw =
         SceneTextureSelectionMode.automatic.rawValue
     @State private var audioSettings = SceneAudioSettings()
 
-    init(project: WallpaperProject, muted: Bool, showDebugUI: Bool = true, scriptRuntime: SceneScriptRuntime? = nil) {
+    init(
+        project: WallpaperProject, muted: Bool, showDebugUI: Bool = true,
+        scriptRuntime: SceneScriptRuntime? = nil
+    ) {
         self.project = project
         self.muted = muted
         self.showDebugUI = showDebugUI
@@ -1586,6 +1597,12 @@ struct SceneWallpaperPlayerView: View {
                     colorAdjustmentStrength: $colorAdjustmentStrength,
                     textScale: $textScale,
                     playbackSpeed: $playbackSpeed,
+                    wallpaperSchemeColor: wallpaperSchemeColorBinding,
+                    wallpaperScaleMode: wallpaperScaleModeBinding,
+                    wallpaperPosition: $wallpaperPosition,
+                    wallpaperFlipHorizontally: $wallpaperFlipHorizontally,
+                    wallpaperImageFilter: wallpaperImageFilterBinding,
+                    wallpaperShowColorOptions: $wallpaperShowColorOptions,
                     enableDirectMetalShake: $enableDirectMetalShake,
                     directMetalAnimationRate: $directMetalAnimationRate,
                     textureSelectionMode: textureSelectionModeBinding,
@@ -1676,7 +1693,7 @@ struct SceneWallpaperPlayerView: View {
 
     private var debugSettings: SceneRenderDebugSettings {
         let debugPanelExpanded = showDebugUI && showingDebugPanel
-            return SceneRenderDebugSettings(
+        return SceneRenderDebugSettings(
             showBaseContent: showBaseContent,
             showEffectOverlays: showEffectOverlays,
             showParticles: showParticles,
@@ -1691,6 +1708,7 @@ struct SceneWallpaperPlayerView: View {
             colorAdjustmentStrength: colorAdjustmentStrength,
             textScale: textScale,
             playbackSpeed: max(0, playbackSpeed),
+            wallpaperProperties: wallpaperPropertySettings,
             enableDirectMetalShake: enableDirectMetalShake,
             directMetalAnimationRate: clamp(directMetalAnimationRate, 0.1, 2.0),
             scriptRuntime: providedScriptRuntime ?? ownedScriptRuntime,
@@ -1716,6 +1734,42 @@ struct SceneWallpaperPlayerView: View {
         Binding(
             get: { textureSelectionMode },
             set: { textureSelectionModeRaw = $0.rawValue })
+    }
+
+    private var wallpaperScaleMode: SceneWallpaperScaleMode {
+        (SceneWallpaperScaleMode(rawValue: wallpaperScaleModeRaw) ?? .cover).normalizedForDisplay
+    }
+
+    private var wallpaperScaleModeBinding: Binding<SceneWallpaperScaleMode> {
+        Binding(
+            get: { wallpaperScaleMode },
+            set: { wallpaperScaleModeRaw = $0.rawValue })
+    }
+
+    private var wallpaperImageFilter: SceneWallpaperImageFilter {
+        SceneWallpaperImageFilter(rawValue: wallpaperImageFilterRaw) ?? .none
+    }
+
+    private var wallpaperImageFilterBinding: Binding<SceneWallpaperImageFilter> {
+        Binding(
+            get: { wallpaperImageFilter },
+            set: { wallpaperImageFilterRaw = $0.rawValue })
+    }
+
+    private var wallpaperSchemeColorBinding: Binding<Color> {
+        Binding(
+            get: { sceneColor(from: wallpaperSchemeColorRaw) },
+            set: { wallpaperSchemeColorRaw = sceneColorString(from: $0) })
+    }
+
+    private var wallpaperPropertySettings: SceneWallpaperPropertySettings {
+        SceneWallpaperPropertySettings(
+            schemeColor: sceneColor(from: wallpaperSchemeColorRaw),
+            scaleMode: wallpaperScaleMode,
+            position: wallpaperPosition,
+            flipHorizontally: wallpaperFlipHorizontally,
+            imageFilter: wallpaperImageFilter,
+            showColorOptions: wallpaperShowColorOptions)
     }
 
     private var reloadKey: String {
@@ -1759,10 +1813,18 @@ struct SceneWallpaperPlayerView: View {
         colorAdjustmentStrength = 0.35
         textScale = 1.0
         playbackSpeed = 1.0
+        wallpaperSchemeColorRaw = "0.12 0.08 1.0"
+        wallpaperScaleModeRaw = SceneWallpaperScaleMode.cover.rawValue
+        wallpaperPosition = 50
+        wallpaperFlipHorizontally = false
+        wallpaperImageFilterRaw = SceneWallpaperImageFilter.none.rawValue
+        wallpaperShowColorOptions = false
         enableDirectMetalShake = true
         directMetalAnimationRate = 0.45
         textureSelectionModeRaw = SceneTextureSelectionMode.automatic.rawValue
-        (providedScriptRuntime ?? ownedScriptRuntime).resetControlValues()
+        let runtime = providedScriptRuntime ?? ownedScriptRuntime
+        runtime.enabled = true
+        runtime.resetControlValues()
         effectTimingProfiler.reset()
         frameTimingProfiler.reset()
     }
@@ -2111,6 +2173,7 @@ struct SceneRenderDocument {
 enum SceneEffectTextureContent {
     case image(NSImage)
     case video(URL)
+    case renderTarget(SceneEffectRenderTargetContent)
 
     var cacheComponent: String {
         switch self {
@@ -2118,8 +2181,18 @@ enum SceneEffectTextureContent {
             return "image"
         case .video(let url):
             return "video:\(url.lastPathComponent.lowercased())"
+        case .renderTarget(let target):
+            return "renderTarget:\(target.id)"
         }
     }
+}
+
+struct SceneEffectRenderTargetContent {
+    let id: String
+    let sourceImage: NSImage
+    let baseMaskImage: NSImage?
+    let effects: [SceneEffectInstance]
+    let targetSize: CGSize
 }
 
 struct SceneTextureResolutionMetadata {
@@ -2837,10 +2910,11 @@ struct SceneParticleSystem: Identifiable {
             width: particleSize,
             height: particleHeight(for: particleSize))
         let easedAlpha = alpha * (style == .star ? 0.45 + 0.55 * sin(progress * .pi) : 1)
-        let rotation = lerp(
-            rotationRange.lowerBound,
-            rotationRange.upperBound,
-            unitRandom(indexSeed + 12.8))
+        let rotation =
+            lerp(
+                rotationRange.lowerBound,
+                rotationRange.upperBound,
+                unitRandom(indexSeed + 12.8))
             + lerp(
                 angularVelocityRange.lowerBound,
                 angularVelocityRange.upperBound,
@@ -3219,6 +3293,32 @@ extension SceneRenderLayer {
     }
 }
 
+private func sceneColor(from value: String) -> Color {
+    let components = value
+        .split { $0 == " " || $0 == "\t" || $0 == "," }
+        .compactMap { Double($0) }
+    guard components.count >= 3 else {
+        return Color(red: 0.12, green: 0.08, blue: 1.0)
+    }
+    return Color(
+        red: clamp(components[0], 0, 1),
+        green: clamp(components[1], 0, 1),
+        blue: clamp(components[2], 0, 1))
+}
+
+private func sceneColorString(from color: Color) -> String {
+    let nsColor = NSColor(color).usingColorSpace(.deviceRGB) ?? NSColor(
+        red: 0.12,
+        green: 0.08,
+        blue: 1.0,
+        alpha: 1)
+    return String(
+        format: "%.6f %.6f %.6f",
+        Double(nsColor.redComponent),
+        Double(nsColor.greenComponent),
+        Double(nsColor.blueComponent))
+}
+
 @MainActor
 private final class SceneWallpaperModel: ObservableObject {
     @Published var state: SceneLoadState = .idle
@@ -3264,6 +3364,7 @@ private final class SceneWallpaperModel: ObservableObject {
         self.audioSettings = audioSettings
         let projectControls = projectUserPropertyControls(from: project)
         scriptRuntime.configure(controls: projectControls)
+        scriptRuntime.enabled = true
         let diagnostics = ScenePlayerDiagnostics()
         diagnostics.info("Load", "Starting scene player for \(project.rootURL.lastPathComponent)")
 
@@ -3291,6 +3392,7 @@ private final class SceneWallpaperModel: ObservableObject {
                 diagnostics.info("Cache", "Reusing decoded scene document")
                 copyCachedFailures(from: cached.document.diagnostics, into: diagnostics)
                 scriptRuntime.configure(controls: projectControls + cached.scriptControls)
+                scriptRuntime.enabled = true
                 try runStage("Audio", diagnostics: diagnostics) {
                     prepareAudio(
                         from: cached.scene.objects, store: cached.store, diagnostics: diagnostics)
@@ -3313,7 +3415,8 @@ private final class SceneWallpaperModel: ObservableObject {
                 "Assets",
                 store.assetRootDescriptions.isEmpty
                     ? "No default asset roots discovered"
-                    : "Default asset roots: \(store.assetRootDescriptions.joined(separator: " | "))")
+                    : "Default asset roots: \(store.assetRootDescriptions.joined(separator: " | "))"
+            )
             let scenePath: String
             if let projectFile = project.projectFile, !projectFile.isEmpty {
                 scenePath = projectFile
@@ -3329,6 +3432,7 @@ private final class SceneWallpaperModel: ObservableObject {
             }
             let scriptControls = sceneScriptControls(from: scene)
             scriptRuntime.configure(controls: projectControls + scriptControls)
+            scriptRuntime.enabled = true
             diagnostics.info(
                 "Scripts",
                 projectControls.isEmpty && scriptControls.isEmpty
@@ -4211,7 +4315,43 @@ private final class SceneWallpaperModel: ObservableObject {
         else {
             return nil
         }
-        return try await sceneEffectTextureContent(texturePath: selectedTexture.path, store: store)
+        guard
+            let rawContent = try await makeLayerContent(
+                texturePath: selectedTexture.path, store: store)
+        else {
+            return nil
+        }
+        let content = layerContentWithDerivedAlphaIfNeeded(
+            rawContent,
+            selectedTexturePath: selectedTexture.path,
+            pass: selectedTexture.pass,
+            object: object)
+        guard case .image(let image) = content else {
+            return try await sceneEffectTextureContent(texturePath: selectedTexture.path, store: store)
+        }
+
+        let renderEffects = await effectInstances(from: object.effects, store: store)
+        guard !renderEffects.isEmpty else {
+            return .image(image)
+        }
+
+        let objectSize = object.sizeValue?.vectorValue ?? parseVector(object.size, fallback: [])
+        let targetSize = CGSize(
+            width: CGFloat(objectSize.firstPositive ?? Double(image.size.width)),
+            height: CGFloat(objectSize.dropFirst().firstPositive ?? Double(image.size.height)))
+        let baseMaskImage = try await resolveMaterialMaskImage(
+            in: material,
+            materialPath: materialPath,
+            selectedTexturePath: selectedTexture.path,
+            store: store)
+
+        return .renderTarget(
+            SceneEffectRenderTargetContent(
+                id: "\(object.id ?? -1)-\(selectedTexture.path)",
+                sourceImage: image,
+                baseMaskImage: baseMaskImage,
+                effects: renderEffects,
+                targetSize: targetSize))
     }
 
     private func firstBlendTexturePath(
@@ -4940,9 +5080,10 @@ private final class SceneWallpaperModel: ObservableObject {
             else {
                 continue
             }
-            let resolvedChildPath = store.resolveParticlePath(
-                childPath,
-                relativeTo: particlePath) ?? childPath
+            let resolvedChildPath =
+                store.resolveParticlePath(
+                    childPath,
+                    relativeTo: particlePath) ?? childPath
             let childSystems = try await makeParticleSystems(
                 object: object,
                 index: index,
@@ -5058,7 +5199,9 @@ private final class SceneWallpaperModel: ObservableObject {
 
         var angularVelocityRange = 0.0...0.0
         if !keepsUpright,
-            let angularVelocity = particle.initializers.firstComponent(containing: ["angularvelocity"])
+            let angularVelocity = particle.initializers.firstComponent(containing: [
+                "angularvelocity"
+            ])
         {
             let lower = particleScalar(
                 from: angularVelocity,
@@ -5290,7 +5433,8 @@ private final class SceneWallpaperModel: ObservableObject {
             if let material = try? store.decode(MaterialFile.self, from: materialPath) {
                 let pass = material.passes?.first
                 overbright =
-                    pass?.double(["ui_editor_properties_overbright", "overbright"], fallback: 1) ?? 1
+                    pass?.double(["ui_editor_properties_overbright", "overbright"], fallback: 1)
+                    ?? 1
                 additiveBlending = pass?.blending?.lowercased().contains("add") == true
                 if let selected = selectedTexture(
                     in: material,
@@ -5308,7 +5452,8 @@ private final class SceneWallpaperModel: ObservableObject {
                 } else {
                     diagnostics.warning(
                         "Particles",
-                        "Could not resolve particle material texture for \(particlePath) using \(materialPath)")
+                        "Could not resolve particle material texture for \(particlePath) using \(materialPath)"
+                    )
                 }
             } else {
                 diagnostics.warning(
@@ -5375,7 +5520,8 @@ private final class SceneWallpaperModel: ObservableObject {
             return value
         }
         if let vector = component.optionalVector(keys) {
-            return vector.value(at: preferredVectorIndex, fallback: vector.value(at: 0, fallback: fallback))
+            return vector.value(
+                at: preferredVectorIndex, fallback: vector.value(at: 0, fallback: fallback))
         }
         return fallback
     }
@@ -5469,7 +5615,8 @@ private final class SceneWallpaperModel: ObservableObject {
         {
             diagnostics.info(
                 "Particles",
-                "Split \(texturePath) into \(metadataFrames.count) sprite frame(s) for \(particlePath)")
+                "Split \(texturePath) into \(metadataFrames.count) sprite frame(s) for \(particlePath)"
+            )
             return metadataFrames
         }
 
@@ -5481,12 +5628,14 @@ private final class SceneWallpaperModel: ObservableObject {
             let sourceIsRG88 = formatLower == "rg88"
 
             var proposedRect = CGRect(origin: .zero, size: image.size)
-            if let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) {
+            if let cgImage = image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
+            {
                 if sourceIsR8 || sourceIsRG88 {
                     if let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: true) {
                         let alphaImage = NSImage(
                             cgImage: alphaCG,
-                            size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
+                            size: CGSize(
+                                width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
                         return [alphaImage]
                     }
                 }
@@ -5494,20 +5643,26 @@ private final class SceneWallpaperModel: ObservableObject {
                 if cgImageHasUsefulAlpha(cgImage) && !additiveBlending {
                     return [image]
                 }
-                
+
                 if style == .fog || style == .smoke {
                     if let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: true) {
-                        let alphaImage = NSImage(cgImage: alphaCG, size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
+                        let alphaImage = NSImage(
+                            cgImage: alphaCG,
+                            size: CGSize(
+                                width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
                         return [alphaImage]
                     }
                 }
-                
+
                 let needsDerivedAlpha = !cgImageHasUsefulAlpha(cgImage)
                 if (needsDerivedAlpha || additiveBlending)
                     && (additiveBlending || cgImageLikelyLuminanceMask(cgImage)),
                     let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: additiveBlending)
                 {
-                    let alphaImage = NSImage(cgImage: alphaCG, size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
+                    let alphaImage = NSImage(
+                        cgImage: alphaCG,
+                        size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height))
+                    )
                     return [alphaImage]
                 }
             }
@@ -5521,7 +5676,8 @@ private final class SceneWallpaperModel: ObservableObject {
         {
             diagnostics.info(
                 "Particles",
-                "Split \(texturePath) into \(atlasFrames.count) inferred atlas frame(s) for \(particlePath)")
+                "Split \(texturePath) into \(atlasFrames.count) inferred atlas frame(s) for \(particlePath)"
+            )
             return atlasFrames
         }
 
@@ -5547,12 +5703,14 @@ private final class SceneWallpaperModel: ObservableObject {
             let normalized = Double(step) / 96.0
             let alpha = pow(normalized, 1.7) * 0.08
             NSColor(calibratedWhite: 1, alpha: alpha).setFill()
-            NSBezierPath(ovalIn: CGRect(
-                x: center.x - radius * 1.35,
-                y: center.y - radius * 0.78,
-                width: radius * 2.7,
-                height: radius * 1.56))
-                .fill()
+            NSBezierPath(
+                ovalIn: CGRect(
+                    x: center.x - radius * 1.35,
+                    y: center.y - radius * 0.78,
+                    width: radius * 2.7,
+                    height: radius * 1.56)
+            )
+            .fill()
         }
 
         return image
@@ -5601,7 +5759,7 @@ private final class SceneWallpaperModel: ObservableObject {
                 width: frameWidth,
                 height: frameHeight)
             guard let cropped = cgImage.cropping(to: crop) else { continue }
-            
+
             if sourceIsR8 || sourceIsRG88 {
                 let alphaCG = cgImageLuminanceAlpha(from: cropped, whiteRGB: true) ?? cropped
                 let frameCG = cgImageTrimTransparentEdges(alphaCG) ?? alphaCG
@@ -5639,7 +5797,7 @@ private final class SceneWallpaperModel: ObservableObject {
         let aspect = Double(width) / Double(height)
         let columns = aspect >= 1.8 ? Int(aspect.rounded()) : 1
         let rows = aspect <= 0.56 ? Int((1.0 / max(aspect, 0.01)).rounded()) : 1
-        guard (columns > 1 || rows > 1), columns <= 64, rows <= 64 else { return nil }
+        guard columns > 1 || rows > 1, columns <= 64, rows <= 64 else { return nil }
 
         let frameCount = columns * rows
         var frames: [NSImage] = []
@@ -5648,7 +5806,8 @@ private final class SceneWallpaperModel: ObservableObject {
         for row in 0..<rows {
             for column in 0..<columns {
                 let minX = Int((Double(column) * Double(width) / Double(columns)).rounded(.down))
-                let maxX = Int((Double(column + 1) * Double(width) / Double(columns)).rounded(.down))
+                let maxX = Int(
+                    (Double(column + 1) * Double(width) / Double(columns)).rounded(.down))
                 let minY = Int((Double(row) * Double(height) / Double(rows)).rounded(.down))
                 let maxY = Int((Double(row + 1) * Double(height) / Double(rows)).rounded(.down))
                 let crop = CGRect(
@@ -5720,7 +5879,7 @@ private final class SceneWallpaperModel: ObservableObject {
         else {
             return content
         }
-        
+
         let lowerPath = selectedTexturePath.lowercased()
         let lowerBlending = pass.blending?.lowercased() ?? ""
         let colorBlendMode = object.colorBlendMode ?? 0
@@ -5738,29 +5897,35 @@ private final class SceneWallpaperModel: ObservableObject {
                 || lowerBlending.contains("add")
                 || colorBlendMode != 0)
             && cgImageLikelyLuminanceMask(cgImage)
-            
+
         guard shouldDeriveAlpha,
             let alphaCG = cgImageLuminanceAlpha(from: cgImage, whiteRGB: false)
         else {
             return content
         }
-        let alphaImage = NSImage(cgImage: alphaCG, size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
+        let alphaImage = NSImage(
+            cgImage: alphaCG,
+            size: CGSize(width: CGFloat(alphaCG.width), height: CGFloat(alphaCG.height)))
         return .image(alphaImage)
     }
 
-    private func cgImagePixels(from cgImage: CGImage) -> (pixels: [UInt8], width: Int, height: Int)? {
+    private func cgImagePixels(from cgImage: CGImage) -> (pixels: [UInt8], width: Int, height: Int)?
+    {
         let w = cgImage.width
         let h = cgImage.height
         var pixels = [UInt8](repeating: 0, count: w * h * 4)
-        guard let context = CGContext(
-            data: &pixels,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        ) else {
+        guard
+            let context = CGContext(
+                data: &pixels,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    | CGBitmapInfo.byteOrder32Big.rawValue
+            )
+        else {
             return nil
         }
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
@@ -5772,7 +5937,7 @@ private final class SceneWallpaperModel: ObservableObject {
         let stepY = max(1, height / 24)
         var samples: [Double] = []
         samples.reserveCapacity(128)
-        
+
         var x = 0
         while x < width {
             for y in [0, height - 1] {
@@ -5838,11 +6003,11 @@ private final class SceneWallpaperModel: ObservableObject {
                 let g = Double(pixels[idx + 1]) / 255.0
                 let b = Double(pixels[idx + 2]) / 255.0
                 let a = Double(pixels[idx + 3]) / 255.0
-                
+
                 let unPremulR = a > 0 ? min(max(r / a, 0), 1) : 0
                 let unPremulG = a > 0 ? min(max(g / a, 0), 1) : 0
                 let unPremulB = a > 0 ? min(max(b / a, 0), 1) : 0
-                
+
                 let luminance = unPremulR * 0.299 + unPremulG * 0.587 + unPremulB * 0.114
                 maxDelta = max(maxDelta, luminance - background)
                 x += stepX
@@ -5855,23 +6020,24 @@ private final class SceneWallpaperModel: ObservableObject {
     private func cgImageLuminanceAlpha(from cgImage: CGImage, whiteRGB: Bool) -> CGImage? {
         guard let (pixels, w, h) = cgImagePixels(from: cgImage) else { return nil }
         var outPixels = [UInt8](repeating: 0, count: w * h * 4)
-        
-        let background = whiteRGB ? 0.0 : cgEdgeLuminanceEstimate(pixels: pixels, width: w, height: h)
+
+        let background =
+            whiteRGB ? 0.0 : cgEdgeLuminanceEstimate(pixels: pixels, width: w, height: h)
         let divisor = max(0.08, 1.0 - background)
-        
+
         for i in 0..<(w * h) {
             let r = Double(pixels[i * 4]) / 255.0
             let g = Double(pixels[i * 4 + 1]) / 255.0
             let b = Double(pixels[i * 4 + 2]) / 255.0
             let a = Double(pixels[i * 4 + 3]) / 255.0
-            
+
             let unPremulR = a > 0 ? min(max(r / a, 0), 1) : 0
             let unPremulG = a > 0 ? min(max(g / a, 0), 1) : 0
             let unPremulB = a > 0 ? min(max(b / a, 0), 1) : 0
-            
+
             let luminance = unPremulR * 0.299 + unPremulG * 0.587 + unPremulB * 0.114
             let alpha = min(max((luminance - background - 0.015) / divisor, 0), 1) * a
-            
+
             let finalA = UInt8(alpha * 255.0)
             if whiteRGB {
                 outPixels[i * 4] = finalA
@@ -5885,13 +6051,14 @@ private final class SceneWallpaperModel: ObservableObject {
                 outPixels[i * 4 + 3] = finalA
             }
         }
-        
+
         let provider = CGDataProvider(data: Data(outPixels) as CFData)!
         return CGImage(
             width: w, height: h,
             bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
             space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)),
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.union(
+                CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)),
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
         )
     }
@@ -5925,16 +6092,17 @@ private final class SceneWallpaperModel: ObservableObject {
         guard cropMinX > 0 || cropMinY > 0 || cropMaxX < w - 1 || cropMaxY < h - 1 else {
             return cgImage
         }
-        return cgImage.cropping(to: CGRect(
-            x: cropMinX,
-            y: cropMinY,
-            width: cropMaxX - cropMinX + 1,
-            height: cropMaxY - cropMinY + 1))
+        return cgImage.cropping(
+            to: CGRect(
+                x: cropMinX,
+                y: cropMinY,
+                width: cropMaxX - cropMinX + 1,
+                height: cropMaxY - cropMinY + 1))
     }
 
     private func cgImageDarkAlphaSpriteAsWhiteMask(_ cgImage: CGImage) -> CGImage? {
         guard let (pixels, w, h) = cgImagePixels(from: cgImage) else { return nil }
-        
+
         let stepX = max(1, w / 48)
         let stepY = max(1, h / 48)
         var alphaWeightedLuminance = 0.0
@@ -5955,11 +6123,11 @@ private final class SceneWallpaperModel: ObservableObject {
                     let r = Double(pixels[idx]) / 255.0
                     let g = Double(pixels[idx + 1]) / 255.0
                     let b = Double(pixels[idx + 2]) / 255.0
-                    
+
                     let unPremulR = a > 0 ? min(max(r / a, 0), 1) : 0
                     let unPremulG = a > 0 ? min(max(g / a, 0), 1) : 0
                     let unPremulB = a > 0 ? min(max(b / a, 0), 1) : 0
-                    
+
                     let luminance = unPremulR * 0.299 + unPremulG * 0.587 + unPremulB * 0.114
                     alphaWeightedLuminance += luminance * a
                     alphaWeight += a
@@ -5968,12 +6136,12 @@ private final class SceneWallpaperModel: ObservableObject {
             }
             y += stepY
         }
-        
+
         guard visibleSamples > 0, alphaWeight > 0 else { return nil }
         let averageLuminance = alphaWeightedLuminance / alphaWeight
         let hasUsefulTransparency = Double(translucentSamples) / Double(visibleSamples) > 0.05
         guard hasUsefulTransparency && averageLuminance < 0.35 else { return nil }
-        
+
         var outPixels = [UInt8](repeating: 0, count: w * h * 4)
         for i in 0..<(w * h) {
             let a = pixels[i * 4 + 3]
@@ -5982,13 +6150,14 @@ private final class SceneWallpaperModel: ObservableObject {
             outPixels[i * 4 + 2] = a
             outPixels[i * 4 + 3] = a
         }
-        
+
         let provider = CGDataProvider(data: Data(outPixels) as CFData)!
         return CGImage(
             width: w, height: h,
             bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
             space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)),
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.union(
+                CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)),
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
         )
     }
@@ -6107,17 +6276,18 @@ private final class SceneWallpaperModel: ObservableObject {
         let hasUsefulTransparency = Double(translucentSamples) / Double(visibleSamples) > 0.05
         guard hasUsefulTransparency && averageLuminance < 0.35 else { return nil }
 
-        guard let output = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: width,
-            pixelsHigh: height,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0)
+        guard
+            let output = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: width,
+                pixelsHigh: height,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0)
         else {
             return nil
         }
@@ -6287,7 +6457,9 @@ private final class SceneWallpaperModel: ObservableObject {
                     cgImage: trimmed,
                     size: CGSize(width: CGFloat(trimmed.width), height: CGFloat(trimmed.height)))
             }
-            return NSImage(cgImage: cropped, size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
+            return NSImage(
+                cgImage: cropped,
+                size: CGSize(width: CGFloat(cropped.width), height: CGFloat(cropped.height)))
         }
     }
 
@@ -7564,12 +7736,14 @@ private final class SceneAssetStore {
                 return
             }
 
-            let shaderHeaderURL = candidate
+            let shaderHeaderURL =
+                candidate
                 .appendingPathComponent("shaders", isDirectory: true)
                 .appendingPathComponent("common.h")
             let materialsURL = candidate.appendingPathComponent("materials", isDirectory: true)
-            guard fileManager.fileExists(atPath: shaderHeaderURL.path)
-                || fileManager.fileExists(atPath: materialsURL.path)
+            guard
+                fileManager.fileExists(atPath: shaderHeaderURL.path)
+                    || fileManager.fileExists(atPath: materialsURL.path)
             else {
                 return
             }
@@ -7585,7 +7759,8 @@ private final class SceneAssetStore {
             appendIfValidAssetRoot(configuredRoot)
         }
 
-        appendIfValidAssetRoot(URL(fileURLWithPath: "/path/to/WallpaperSilicon/WallpaperExtractor/assets"))
+        appendIfValidAssetRoot(
+            URL(fileURLWithPath: "/path/to/WallpaperSilicon/WallpaperExtractor/assets"))
 
         if let bundledRoot = Bundle.main.resourceURL?
             .appendingPathComponent("assets", isDirectory: true)
@@ -8720,8 +8895,14 @@ struct SceneEffectInstance {
     }
 
     func textureImage(at index: Int) -> NSImage? {
-        guard case .image(let image) = texturesByIndex[index] else { return nil }
-        return image
+        switch texturesByIndex[index] {
+        case .image(let image):
+            return image
+        case .renderTarget(let target):
+            return target.sourceImage
+        case .video, nil:
+            return nil
+        }
     }
 
     func textureContent(at index: Int) -> SceneEffectTextureContent? {

@@ -129,7 +129,8 @@ final class WallpaperDesktopPlayer: ObservableObject {
         Task.detached { [weak self] in
             guard let self else { return }
             do {
-                let cacheFolder = try await self.ensurePersistentCache(for: project, packageURL: packageURL)
+                let cacheFolder = try await self.ensurePersistentCache(
+                    for: project, packageURL: packageURL)
                 saved.cachedFolderPath = cacheFolder.path
                 if let data = try? JSONEncoder().encode(saved) {
                     UserDefaults.standard.set(data, forKey: Self.lastProjectDefaultsKey)
@@ -151,12 +152,12 @@ final class WallpaperDesktopPlayer: ObservableObject {
         }
 
         guard let data = UserDefaults.standard.data(forKey: Self.lastProjectDefaultsKey),
-              let saved = try? JSONDecoder().decode(Saved.self, from: data)
+            let saved = try? JSONDecoder().decode(Saved.self, from: data)
         else { return }
 
         // Prefer a persistent cache folder if one exists (extracted copy from last run)
         if let cached = saved.cachedFolderPath,
-           FileManager.default.fileExists(atPath: cached)
+            FileManager.default.fileExists(atPath: cached)
         {
             let cachedURL = URL(fileURLWithPath: cached)
             do {
@@ -169,7 +170,8 @@ final class WallpaperDesktopPlayer: ObservableObject {
         }
 
         // Next, try loading by package if present and exists, otherwise try the saved root folder.
-        if let packagePath = saved.packagePath, FileManager.default.fileExists(atPath: packagePath) {
+        if let packagePath = saved.packagePath, FileManager.default.fileExists(atPath: packagePath)
+        {
             let pkgURL = URL(fileURLWithPath: packagePath)
             do {
                 let project = try WallpaperProjectLoader.loadProject(forPackage: pkgURL)
@@ -205,15 +207,20 @@ final class WallpaperDesktopPlayer: ObservableObject {
 
     private func cacheFolder(for project: WallpaperProject) throws -> URL {
         let signatureBase: String
-        if let packageURL = project.packageURL, let attrs = try? FileManager.default.attributesOfItem(atPath: packageURL.path) {
+        if let packageURL = project.packageURL,
+            let attrs = try? FileManager.default.attributesOfItem(atPath: packageURL.path)
+        {
             let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
             let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             signatureBase = "pkg:" + packageURL.path + ":\(size):\(Int(modified * 1000))"
-        } else if let projectJSON = project.projectJSONURL, FileManager.default.fileExists(atPath: projectJSON.path) {
+        } else if let projectJSON = project.projectJSONURL,
+            FileManager.default.fileExists(atPath: projectJSON.path)
+        {
             if let attrs = try? FileManager.default.attributesOfItem(atPath: projectJSON.path) {
                 let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
                 let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                signatureBase = "folder:" + project.rootURL.path + ":\(size):\(Int(modified * 1000))"
+                signatureBase =
+                    "folder:" + project.rootURL.path + ":\(size):\(Int(modified * 1000))"
             } else {
                 signatureBase = "folder:" + project.rootURL.path
             }
@@ -222,7 +229,8 @@ final class WallpaperDesktopPlayer: ObservableObject {
         }
 
         let encoded = Data(signatureBase.utf8).base64EncodedString()
-        let safe = encoded
+        let safe =
+            encoded
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "=", with: "")
@@ -232,7 +240,9 @@ final class WallpaperDesktopPlayer: ObservableObject {
     }
 
     /// Ensure a persistent extracted cache exists for the given package project and return its folder.
-    private func ensurePersistentCache(for project: WallpaperProject, packageURL: URL) async throws -> URL {
+    private func ensurePersistentCache(for project: WallpaperProject, packageURL: URL) async throws
+        -> URL
+    {
         let fm = FileManager.default
         let dest = try cacheFolder(for: project)
         if fm.fileExists(atPath: dest.path) {

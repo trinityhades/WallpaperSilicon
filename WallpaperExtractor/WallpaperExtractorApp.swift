@@ -37,7 +37,8 @@ struct WallpaperExtractorApp: App {
         } label: {
             Label(
                 "Wallpaper",
-                systemImage: desktopPlayer.isActive ? "display" : "display.trianglebadge.exclamationmark")
+                systemImage: desktopPlayer.isActive
+                    ? "display" : "display.trianglebadge.exclamationmark")
         }
         .menuBarExtraStyle(.window)
     }

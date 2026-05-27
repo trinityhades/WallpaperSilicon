@@ -19,7 +19,8 @@ struct WorkshopItem: Identifiable {
     let downloadDate: Date?
 
     var typeTag: String {
-        let rawType = (metadata.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawType = (metadata.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         let fileExtension = ((metadata.file ?? "") as NSString).pathExtension.lowercased()
 
         if rawType == "web" || fileExtension == "html" || fileExtension == "htm" {
@@ -53,7 +54,8 @@ extension SteamCMDManager {
             basePaths.append(selected)
         }
         let home = fm.homeDirectoryForCurrentUser
-        let steamBase = home
+        let steamBase =
+            home
             .appendingPathComponent("Library")
             .appendingPathComponent("Application Support")
             .appendingPathComponent("Steam")
@@ -67,8 +69,10 @@ extension SteamCMDManager {
         var seen = Set<String>()
         for base in basePaths {
             guard fm.fileExists(atPath: base.path) else { continue }
-            guard let dirs = try? fm.contentsOfDirectory(
-                at: base, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+            guard
+                let dirs = try? fm.contentsOfDirectory(
+                    at: base, includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles])
             else { continue }
 
             for dir in dirs {
@@ -107,7 +111,8 @@ extension SteamCMDManager {
                 // Determine download/modified date for sorting
                 var downloadDate: Date? = nil
                 if let attrs = try? fm.attributesOfItem(atPath: dir.path) {
-                    downloadDate = (attrs[.modificationDate] as? Date) ?? (attrs[.creationDate] as? Date)
+                    downloadDate =
+                        (attrs[.modificationDate] as? Date) ?? (attrs[.creationDate] as? Date)
                 }
                 results.append(
                     WorkshopItem(

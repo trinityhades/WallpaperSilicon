@@ -23,6 +23,8 @@ class SteamCMDManager: ObservableObject {
     private static let defaultsKey = "steamcmd.path"
     private static let installBaseDefaultsKey = "steamcmd.installBase"
     private static let assetRootDefaultsKey = "steamcmd.selectedAssetRoot"
+    private static let keychainService = "WallpaperExtractor"
+    private static let steamUsernameAccount = "steam.username"
 
     // Optional configured base directory for app installs (root that contains per-app folders).
     @Published var configuredAppInstallBase: URL? {
@@ -98,6 +100,12 @@ class SteamCMDManager: ObservableObject {
     private var remoteWorkshopCache: [String: (title: String?, imageURL: URL?)] = [:]
 
     init() {
+        if let savedUser = Keychain.loadString(
+            service: Self.keychainService, account: Self.steamUsernameAccount)
+        {
+            username = savedUser
+        }
+
         if let saved = UserDefaults.standard.string(forKey: Self.defaultsKey) {
             let url = URL(fileURLWithPath: saved)
             if FileManager.default.fileExists(atPath: url.path) { configuredSteamCMDPath = url }
@@ -145,6 +153,26 @@ class SteamCMDManager: ObservableObject {
                 isLoggedIn = true
             }
         }
+    }
+
+    func loginWithCachedCredentials(username: String) async throws {
+        guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw SteamCMDError.notLoggedIn }
+
+        self.username = trimmed
+        downloadProgress = "Checking saved Steam login..."
+        try prepareSteamCMD()
+
+        let output = try runSteamCMD(
+            arguments: ["+@NoPromptForPassword", "1", "+login", trimmed, "+quit"])
+        if output.indicatesSteamLoginFailure {
+            isLoggedIn = false
+            throw SteamCMDError.loginFailed("Saved Steam login expired. Please sign in again.")
+        }
+
+        isLoggedIn = true
+        downloadProgress = "Using saved Steam login"
     }
 
     func login(username: String, password: String, steamGuardCode: String? = nil) async throws {
@@ -435,6 +463,45 @@ class SteamCMDManager: ObservableObject {
         }
     }
 
+    func updateWallpaperEngineSubscriptions() async throws {
+        guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
+        if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            let savedUser = Keychain.loadString(
+                service: Self.keychainService, account: Self.steamUsernameAccount)
+        {
+            username = savedUser
+        }
+        if !isLoggedIn, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try await loginWithCachedCredentials(username: username)
+        }
+        guard isLoggedIn, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SteamCMDError.notLoggedIn
+        }
+
+        isDownloading = true
+        downloadProgress = "Downloading subscribed Wallpaper Engine items..."
+        defer { isDownloading = false }
+
+        try prepareSteamCMD()
+        let output = try runSteamCMD(
+            arguments: [
+                "+@NoPromptForPassword", "1", "+login", username, "+app_update", workshopAppID,
+                "+quit"
+            ])
+
+        if output.indicatesSteamLoginFailure {
+            isLoggedIn = false
+            throw SteamCMDError.loginFailed("Saved Steam login expired. Please sign in again.")
+        }
+
+        if output.range(of: #"Error! App '?\d+'? state is 0x"#, options: .regularExpression) != nil {
+            throw SteamCMDError.downloadFailed(output)
+        }
+
+        downloadProgress = "Subscriptions updated"
+        NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
+    }
+
     // Fetch basic metadata (title + thumbnail URL) from the Steam Workshop page
     // Uses the og: meta tags on the sharedfiles/filedetails page. This is lightweight
     // scraping and does not require an API key.
@@ -595,6 +662,52 @@ class SteamCMDManager: ObservableObject {
             // Not a hard error, but caller may show this info if subsequent exec fails
             print("[SteamCMDManager] steamcmd is inside an app container: \(path)")
         }
+    }
+
+    private func runSteamCMD(arguments: [String]) throws -> String {
+        let process = Process()
+        process.executableURL = steamCMDURL
+        process.currentDirectoryURL = steamDirectoryURL
+        process.arguments = arguments
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+
+        try process.run()
+
+        let handle = pipe.fileHandleForReading
+        var output = ""
+        handle.readabilityHandler = { fileHandle in
+            let data = fileHandle.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            output += chunk
+            print("[SteamCMD] \(chunk)", terminator: "")
+            Task { @MainActor in
+                self.downloadProgress =
+                    chunk.components(separatedBy: "\n").last ?? self.downloadProgress
+            }
+        }
+
+        process.waitUntilExit()
+        handle.readabilityHandler = nil
+
+        let remainingData = handle.readDataToEndOfFile()
+        if let remaining = String(data: remainingData, encoding: .utf8), !remaining.isEmpty {
+            output += remaining
+            print("[SteamCMD] \(remaining)", terminator: "")
+        }
+
+        if process.terminationStatus != 0 {
+            if output.contains("operation not permitted") {
+                throw SteamCMDError.permissionDenied(
+                    "Execution blocked. Try moving steamcmd to ~/Steam and running: chmod +x steamcmd && xattr -d com.apple.quarantine steamcmd"
+                )
+            }
+            throw SteamCMDError.downloadFailed(output)
+        }
+
+        return output
     }
 
     func installSteamCMD(to installDir: URL? = nil) async throws -> URL {
@@ -875,5 +988,19 @@ enum SteamCMDError: LocalizedError {
         case .permissionDenied(let message):
             return "Permission issue: \(message)"
         }
+    }
+}
+
+private extension String {
+    var indicatesSteamLoginFailure: Bool {
+        contains("Invalid Password")
+            || contains("Login Failure")
+            || contains("FAILED")
+            || contains("No cached credentials")
+            || contains("No cached login")
+            || contains("Steam Guard")
+            || contains("two-factor")
+            || contains("requires password")
+            || contains("Enter the current code")
     }
 }

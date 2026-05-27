@@ -1,8 +1,8 @@
 import AVKit
 import AppKit
+import Combine
 import CoreImage
 import CoreText
-import Combine
 import SwiftUI
 import WebKit
 
@@ -12,6 +12,14 @@ struct WallpaperProjectPlayerView: View {
     let forceMuted: Bool?
     let scriptRuntime: SceneScriptRuntime?
     @AppStorage("wallpaperPlayerMuted") private var muted = false
+    @AppStorage("sceneRenderWallpaperSchemeColor") private var wallpaperSchemeColorRaw = "0.12 0.08 1.0"
+    @AppStorage("sceneRenderWallpaperScaleMode") private var wallpaperScaleModeRaw =
+        SceneWallpaperScaleMode.cover.rawValue
+    @AppStorage("sceneRenderWallpaperPosition") private var wallpaperPosition = 50.0
+    @AppStorage("sceneRenderWallpaperFlipHorizontally") private var wallpaperFlipHorizontally = false
+    @AppStorage("sceneRenderWallpaperImageFilter") private var wallpaperImageFilterRaw =
+        SceneWallpaperImageFilter.none.rawValue
+    @AppStorage("sceneRenderWallpaperShowColorOptions") private var wallpaperShowColorOptions = false
 
     init(
         project: WallpaperProject,
@@ -65,24 +73,39 @@ struct WallpaperProjectPlayerView: View {
                 switch project.kind {
                 case .web:
                     if let url = project.playableFileURL {
-                        WebWallpaperView(url: url, projectRootURL: project.rootURL)
+                        WallpaperAlignedContent(
+                            contentSize: CGSize(width: 16, height: 9),
+                            settings: wallpaperPropertySettings
+                        ) {
+                            WebWallpaperView(url: url, projectRootURL: project.rootURL)
+                        }
                     } else {
                         PlayerErrorView(message: "Missing web wallpaper file.")
                     }
                 case .video:
                     if let url = project.playableFileURL {
-                        LoopingVideoView(url: url, muted: effectiveMuted, videoGravity: .resizeAspect)
+                        WallpaperAlignedContent(
+                            contentSize: videoContentSize(for: url),
+                            settings: wallpaperPropertySettings
+                        ) {
+                            LoopingVideoView(
+                                url: url, muted: effectiveMuted, videoGravity: .resize
+                            )
                             .background(Color.black)
+                        }
                     } else {
                         PlayerErrorView(message: "Missing video wallpaper file.")
                     }
                 case .image:
                     if let url = project.playableFileURL, let image = NSImage(contentsOf: url) {
-                        Image(nsImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color.black)
+                        WallpaperAlignedContent(
+                            contentSize: image.size,
+                            settings: wallpaperPropertySettings
+                        ) {
+                            Image(nsImage: image)
+                                .resizable()
+                                .interpolation(.high)
+                        }
                     } else {
                         PlayerErrorView(message: "Missing image wallpaper file.")
                     }
@@ -94,7 +117,12 @@ struct WallpaperProjectPlayerView: View {
                         scriptRuntime: scriptRuntime
                     )
                 case .preset:
-                    PresetWallpaperPlayerView(project: project)
+                    WallpaperAlignedContent(
+                        contentSize: CGSize(width: 16, height: 9),
+                        settings: wallpaperPropertySettings
+                    ) {
+                        PresetWallpaperPlayerView(project: project)
+                    }
                 case .unknown:
                     PlayerErrorView(message: "This project type is not playable yet.")
                 }
@@ -117,6 +145,127 @@ struct WallpaperProjectPlayerView: View {
     private var effectiveMuted: Bool {
         forceMuted ?? muted
     }
+
+    private var wallpaperPropertySettings: SceneWallpaperPropertySettings {
+        SceneWallpaperPropertySettings(
+            schemeColor: wallpaperColor(from: wallpaperSchemeColorRaw),
+            scaleMode: (SceneWallpaperScaleMode(rawValue: wallpaperScaleModeRaw) ?? .cover)
+                .normalizedForDisplay,
+            position: wallpaperPosition,
+            flipHorizontally: wallpaperFlipHorizontally,
+            imageFilter: SceneWallpaperImageFilter(rawValue: wallpaperImageFilterRaw) ?? .none,
+            showColorOptions: wallpaperShowColorOptions)
+    }
+
+    private func videoContentSize(for url: URL) -> CGSize {
+        let asset = AVURLAsset(url: url)
+        guard let track = asset.tracks(withMediaType: .video).first else {
+            return CGSize(width: 16, height: 9)
+        }
+        let transformed = track.naturalSize.applying(track.preferredTransform)
+        let size = CGSize(width: abs(transformed.width), height: abs(transformed.height))
+        guard size.width > 0, size.height > 0 else {
+            return CGSize(width: 16, height: 9)
+        }
+        return size
+    }
+}
+
+private struct WallpaperAlignedContent<Content: View>: View {
+    let contentSize: CGSize
+    let settings: SceneWallpaperPropertySettings
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        GeometryReader { proxy in
+            let fittedSize = fittedContentSize(in: proxy.size)
+            let renderedSize = settings.scaleMode == .stretch ? proxy.size : fittedSize
+            let offset = horizontalOffset(viewportSize: proxy.size, contentSize: renderedSize)
+
+            ZStack {
+                Color.black
+                content()
+                    .frame(width: fittedSize.width, height: fittedSize.height)
+                    .scaleEffect(
+                        x: settings.scaleMode == .stretch
+                            ? proxy.size.width / max(fittedSize.width, 1)
+                            : 1,
+                        y: settings.scaleMode == .stretch
+                            ? proxy.size.height / max(fittedSize.height, 1)
+                            : 1,
+                        anchor: .center)
+                    .modifier(WallpaperProjectImageFilterModifier(filter: settings.imageFilter))
+                    .overlay {
+                        if settings.showColorOptions {
+                            settings.schemeColor
+                                .opacity(0.16)
+                                .blendMode(.overlay)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .scaleEffect(x: settings.flipHorizontally ? -1 : 1, y: 1, anchor: .center)
+                    .position(x: proxy.size.width * 0.5 + offset, y: proxy.size.height * 0.5)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
+        }
+        .background(Color.black)
+    }
+
+    private func fittedContentSize(in viewportSize: CGSize) -> CGSize {
+        let contentWidth = max(contentSize.width, 1)
+        let contentHeight = max(contentSize.height, 1)
+        let fitScale = min(viewportSize.width / contentWidth, viewportSize.height / contentHeight)
+        let coverScale = max(viewportSize.width / contentWidth, viewportSize.height / contentHeight)
+        let scale: CGFloat
+        switch settings.scaleMode {
+        case .center, .fit:
+            scale = 1
+        case .cover:
+            scale = coverScale
+        case .fill, .free, .stretch:
+            scale = fitScale
+        }
+        return CGSize(width: contentWidth * scale, height: contentHeight * scale)
+    }
+
+    private func horizontalOffset(viewportSize: CGSize, contentSize: CGSize) -> CGFloat {
+        let normalized = CGFloat(clamp(settings.position, 0, 100) / 100)
+        return (contentSize.width - viewportSize.width) * (0.5 - normalized)
+    }
+}
+
+private struct WallpaperProjectImageFilterModifier: ViewModifier {
+    let filter: SceneWallpaperImageFilter
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        switch filter {
+        case .none:
+            content
+        case .grayscale:
+            content.saturation(0)
+        case .sepia:
+            content
+                .saturation(0.45)
+                .colorMultiply(Color(red: 1.0, green: 0.84, blue: 0.58))
+        case .invert:
+            content.colorInvert()
+        }
+    }
+}
+
+private func wallpaperColor(from value: String) -> Color {
+    let components = value
+        .split { $0 == " " || $0 == "\t" || $0 == "," }
+        .compactMap { Double($0) }
+    guard components.count >= 3 else {
+        return Color(red: 0.12, green: 0.08, blue: 1.0)
+    }
+    return Color(
+        red: clamp(components[0], 0, 1),
+        green: clamp(components[1], 0, 1),
+        blue: clamp(components[2], 0, 1))
 }
 
 private struct PlayerErrorView: View {
@@ -148,43 +297,45 @@ private struct WebWallpaperView: NSViewRepresentable {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         let userController = WKUserContentController()
         let injection = """
-        window.__receiveDesktopPointer = function(data) {
-            try {
-                var nx = (data.normalized && data.normalized.x) || 0;
-                var ny = (data.normalized && data.normalized.y) || 0;
-                var lx = (data.local && data.local.x) || 0;
-                var ly = (data.local && data.local.y) || 0;
-                var scale = window.devicePixelRatio || 1;
-                var cssX = lx / scale;
-                var cssY = ly / scale;
-                var target = document.elementFromPoint(cssX, cssY) || document;
-                // Custom event for scripts that opt-in
-                try { window.dispatchEvent(new CustomEvent('desktoppointer', { detail: data })); } catch(e) {}
-
-                // Synthesize PointerEvent and MouseEvent on the element at the point
+            window.__receiveDesktopPointer = function(data) {
                 try {
-                    var pointerInit = { pointerId: 1, bubbles: true, cancelable: true, clientX: cssX, clientY: cssY, pointerType: 'mouse', isPrimary: true };
-                    var movePointer = new PointerEvent('pointermove', pointerInit);
-                    target.dispatchEvent(movePointer);
-                    var moveMouse = new MouseEvent('mousemove', { clientX: cssX, clientY: cssY, bubbles: true, cancelable: true });
-                    target.dispatchEvent(moveMouse);
-                } catch(e) {}
+                    var nx = (data.normalized && data.normalized.x) || 0;
+                    var ny = (data.normalized && data.normalized.y) || 0;
+                    var lx = (data.local && data.local.x) || 0;
+                    var ly = (data.local && data.local.y) || 0;
+                    var scale = window.devicePixelRatio || 1;
+                    var cssX = lx / scale;
+                    var cssY = ly / scale;
+                    var target = document.elementFromPoint(cssX, cssY) || document;
+                    // Custom event for scripts that opt-in
+                    try { window.dispatchEvent(new CustomEvent('desktoppointer', { detail: data })); } catch(e) {}
 
-                window.__lastDesktopDown = window.__lastDesktopDown || false;
-                var down = !!data.down;
-                if (down && !window.__lastDesktopDown) {
-                    try { target.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, bubbles: true, clientX: cssX, clientY: cssY, pointerType: 'mouse', isPrimary: true })); } catch(e) {}
-                    try { target.dispatchEvent(new MouseEvent('mousedown', { clientX: cssX, clientY: cssY, bubbles: true })); } catch(e) {}
-                } else if (!down && window.__lastDesktopDown) {
-                    try { target.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, bubbles: true, clientX: cssX, clientY: cssY, pointerType: 'mouse', isPrimary: true })); } catch(e) {}
-                    try { target.dispatchEvent(new MouseEvent('mouseup', { clientX: cssX, clientY: cssY, bubbles: true })); } catch(e) {}
-                    try { target.dispatchEvent(new MouseEvent('click', { clientX: cssX, clientY: cssY, bubbles: true })); } catch(e) {}
-                }
-                window.__lastDesktopDown = down;
-            } catch(e) {}
-        };
-        """
-        userController.addUserScript(WKUserScript(source: injection, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+                    // Synthesize PointerEvent and MouseEvent on the element at the point
+                    try {
+                        var pointerInit = { pointerId: 1, bubbles: true, cancelable: true, clientX: cssX, clientY: cssY, pointerType: 'mouse', isPrimary: true };
+                        var movePointer = new PointerEvent('pointermove', pointerInit);
+                        target.dispatchEvent(movePointer);
+                        var moveMouse = new MouseEvent('mousemove', { clientX: cssX, clientY: cssY, bubbles: true, cancelable: true });
+                        target.dispatchEvent(moveMouse);
+                    } catch(e) {}
+
+                    window.__lastDesktopDown = window.__lastDesktopDown || false;
+                    var down = !!data.down;
+                    if (down && !window.__lastDesktopDown) {
+                        try { target.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, bubbles: true, clientX: cssX, clientY: cssY, pointerType: 'mouse', isPrimary: true })); } catch(e) {}
+                        try { target.dispatchEvent(new MouseEvent('mousedown', { clientX: cssX, clientY: cssY, bubbles: true })); } catch(e) {}
+                    } else if (!down && window.__lastDesktopDown) {
+                        try { target.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, bubbles: true, clientX: cssX, clientY: cssY, pointerType: 'mouse', isPrimary: true })); } catch(e) {}
+                        try { target.dispatchEvent(new MouseEvent('mouseup', { clientX: cssX, clientY: cssY, bubbles: true })); } catch(e) {}
+                        try { target.dispatchEvent(new MouseEvent('click', { clientX: cssX, clientY: cssY, bubbles: true })); } catch(e) {}
+                    }
+                    window.__lastDesktopDown = down;
+                } catch(e) {}
+            };
+            """
+        userController.addUserScript(
+            WKUserScript(
+                source: injection, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         configuration.userContentController = userController
         configuration.allowsAirPlayForMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
@@ -246,7 +397,8 @@ private struct WebWallpaperView: NSViewRepresentable {
         private func startPointerForwarding(to webView: WKWebView) {
             stopPointerForwarding()
             webViewRef = webView
-            pointerTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self, weak webView] _ in
+            pointerTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) {
+                [weak self, weak webView] _ in
                 guard let self = self, let webView = webView else { return }
                 guard let window = webView.window else { return }
                 let viewRectInWindow = webView.convert(webView.bounds, to: nil)
@@ -264,11 +416,13 @@ private struct WebWallpaperView: NSViewRepresentable {
                     "normalized": ["x": normalizedX, "y": normalizedY],
                     "local": ["x": localX, "y": localY],
                     "down": down,
-                    "click": clickPulse
+                    "click": clickPulse,
                 ]
                 if let data = try? JSONSerialization.data(withJSONObject: jsonObj, options: []),
-                   let jsonString = String(data: data, encoding: .utf8) {
-                    let js = "window.__receiveDesktopPointer && window.__receiveDesktopPointer(\(jsonString));"
+                    let jsonString = String(data: data, encoding: .utf8)
+                {
+                    let js =
+                        "window.__receiveDesktopPointer && window.__receiveDesktopPointer(\(jsonString));"
                     webView.evaluateJavaScript(js, completionHandler: nil)
                 }
             }
@@ -290,7 +444,8 @@ private struct WebWallpaperView: NSViewRepresentable {
                 return fileURL.lastPathComponent
             }
 
-            let relative = String(filePath.dropFirst(rootPath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let relative = String(filePath.dropFirst(rootPath.count)).trimmingCharacters(
+                in: CharacterSet(charactersIn: "/"))
             return relative.isEmpty ? fileURL.lastPathComponent : relative
         }
     }
@@ -378,7 +533,8 @@ struct PresetWallpaperPlayerView: View {
                 PlayerErrorView(message: errorMessage)
             } else if let renderer = model.renderer {
                 TimelineView(.animation) { context in
-                    let image = renderer.renderFrame(at: context.date.timeIntervalSinceReferenceDate)
+                    let image = renderer.renderFrame(
+                        at: context.date.timeIntervalSinceReferenceDate)
                     Image(nsImage: image)
                         .resizable()
                         .scaledToFill()
@@ -443,13 +599,18 @@ private final class PresetWallpaperRenderer {
 
         let previewCI = project.previewURL.flatMap(Self.loadCIImage(from:))
         fallbackPreviewImage = previewCI
-        canvasSize = Self.inferCanvasSize(preview: previewCI, configuration: configuration, project: project)
+        canvasSize = Self.inferCanvasSize(
+            preview: previewCI, configuration: configuration, project: project)
         seed = Self.makeSeed(configuration: configuration)
 
-        backgroundImage = Self.loadCIImage(from: configuration.preset.backgroundURL(in: project.rootURL))
-        gradientImage = Self.loadCIImage(from: configuration.preset.customGradientURL(in: project.rootURL))
-        foregroundImage = Self.loadCIImage(from: configuration.preset.foregroundURL(in: project.rootURL))
-        bannerImage = Self.loadCIImage(from: configuration.preset.customBannerURL(in: project.rootURL))
+        backgroundImage = Self.loadCIImage(
+            from: configuration.preset.backgroundURL(in: project.rootURL))
+        gradientImage = Self.loadCIImage(
+            from: configuration.preset.customGradientURL(in: project.rootURL))
+        foregroundImage = Self.loadCIImage(
+            from: configuration.preset.foregroundURL(in: project.rootURL))
+        bannerImage = Self.loadCIImage(
+            from: configuration.preset.customBannerURL(in: project.rootURL))
         snapshotOverlayImage = Self.loadCIImage(
             from: configuration.snapshotoverlay.map { project.rootURL.appendingPathComponent($0) })
     }
@@ -470,7 +631,8 @@ private final class PresetWallpaperRenderer {
             current = compositeIfNeeded(current, image: foregroundImage, extent: extent, opacity: 1)
         }
         current = applyBannerIfNeeded(current, extent: extent, time: time)
-        current = compositeIfNeeded(current, image: snapshotOverlayImage, extent: extent, opacity: 0.8)
+        current = compositeIfNeeded(
+            current, image: snapshotOverlayImage, extent: extent, opacity: 0.8)
         current = applyChromaticAberration(current, extent: extent, time: time)
         current = applyGlyphField(current, extent: extent, time: time)
         current = applyRainField(current, extent: extent, time: time)
@@ -483,10 +645,14 @@ private final class PresetWallpaperRenderer {
 
     private func backgroundLayer(extent: CGRect) -> CIImage {
         if let backgroundImage {
-            return Self.fit(backgroundImage, to: extent, flipHorizontally: configuration.preset.alignmentfliph ?? false)
+            return Self.fit(
+                backgroundImage, to: extent,
+                flipHorizontally: configuration.preset.alignmentfliph ?? false)
         }
         if let gradientImage {
-            return Self.fit(gradientImage, to: extent, flipHorizontally: configuration.preset.alignmentfliph ?? false)
+            return Self.fit(
+                gradientImage, to: extent,
+                flipHorizontally: configuration.preset.alignmentfliph ?? false)
         }
         if let fallbackPreviewImage {
             return Self.fit(fallbackPreviewImage, to: extent, flipHorizontally: false)
@@ -494,9 +660,11 @@ private final class PresetWallpaperRenderer {
         return CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1)).cropped(to: extent)
     }
 
-    private func applyBannerIfNeeded(_ image: CIImage, extent: CGRect, time: TimeInterval) -> CIImage {
+    private func applyBannerIfNeeded(_ image: CIImage, extent: CGRect, time: TimeInterval)
+        -> CIImage
+    {
         guard configuration.preset.useBanner ?? false,
-              let bannerImage
+            let bannerImage
         else {
             return image
         }
@@ -505,7 +673,8 @@ private final class PresetWallpaperRenderer {
         let bannerWidth = bannerImage.extent.width * bannerScale
         let x = (extent.width - bannerWidth) * 0.5
         let y = extent.height - bannerHeight - max(16, extent.height * 0.05) + sin(time * 1.5) * 2
-        let translated = bannerImage
+        let translated =
+            bannerImage
             .transformed(by: CGAffineTransform(scaleX: bannerScale, y: bannerScale))
             .transformed(by: CGAffineTransform(translationX: x, y: y))
         let adjusted = Self.colorAdjusted(
@@ -517,10 +686,13 @@ private final class PresetWallpaperRenderer {
         return Self.composite(image, over: adjusted.cropped(to: extent))
     }
 
-    private func applyChromaticAberration(_ image: CIImage, extent: CGRect, time: TimeInterval) -> CIImage {
+    private func applyChromaticAberration(_ image: CIImage, extent: CGRect, time: TimeInterval)
+        -> CIImage
+    {
         let shift = CGFloat(configuration.preset.chromaticAberationShift ?? 0)
         guard shift != 0 else { return image }
-        let rotation = ((configuration.preset.chromaticAberationRotation ?? 0) + time * 12)
+        let rotation =
+            ((configuration.preset.chromaticAberationRotation ?? 0) + time * 12)
             * .pi / 180
         let offset = CGVector(dx: cos(rotation) * shift, dy: sin(rotation) * shift)
         let red = Self.channel(image, red: 1, green: 0, blue: 0)
@@ -538,12 +710,13 @@ private final class PresetWallpaperRenderer {
     }
 
     private func applyRainField(_ image: CIImage, extent: CGRect, time: TimeInterval) -> CIImage {
-        guard (configuration.preset.rainSpeedValue ?? 0) > 0
-            || (configuration.preset.rainLengthValue ?? 0) > 0
-            || (configuration.preset.rainSpacingValue ?? 0) > 0
-            || (configuration.preset.rainSpeed ?? false)
-            || (configuration.preset.rainLength ?? false)
-            || (configuration.preset.rainSpacing ?? false)
+        guard
+            (configuration.preset.rainSpeedValue ?? 0) > 0
+                || (configuration.preset.rainLengthValue ?? 0) > 0
+                || (configuration.preset.rainSpacingValue ?? 0) > 0
+                || (configuration.preset.rainSpeed ?? false)
+                || (configuration.preset.rainLength ?? false)
+                || (configuration.preset.rainSpacing ?? false)
         else {
             return image
         }
@@ -557,7 +730,8 @@ private final class PresetWallpaperRenderer {
         let scale = max(0.2, CGFloat(configuration.preset.noiseScale ?? 20))
         let exponent = max(0.1, CGFloat(configuration.preset.noiseExponent ?? 2.0))
         let random = CIFilter(name: "CIRandomGenerator")?.outputImage ?? CIImage(color: .clear)
-        let shifted = random
+        let shifted =
+            random
             .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
             .transformed(by: CGAffineTransform(translationX: time * 12, y: time * 7))
             .cropped(to: extent)
@@ -576,24 +750,33 @@ private final class PresetWallpaperRenderer {
         let brightnessMin = configuration.preset.brightnessMin ?? 1
         let brightnessMax = configuration.preset.brightnessMax ?? 1
         let averageBrightness = ((brightnessMin + brightnessMax) * 0.5) - 1
-        var result = Self.colorAdjusted(image, brightness: averageBrightness, contrast: 1, saturation: 1, hueDegrees: 0)
+        var result = Self.colorAdjusted(
+            image, brightness: averageBrightness, contrast: 1, saturation: 1, hueDegrees: 0)
 
         if configuration.preset.wec_e ?? false {
             let brightness = ((configuration.preset.wec_brs ?? 50) - 50) / 100
             let contrast = max(0.1, (configuration.preset.wec_con ?? 50) / 50)
             let saturation = max(0, (configuration.preset.wec_sa ?? 50) / 50)
             let hue = ((configuration.preset.wec_hue ?? 50) - 50) / 50 * 180
-            result = Self.colorAdjusted(result, brightness: brightness, contrast: contrast, saturation: saturation, hueDegrees: hue)
+            result = Self.colorAdjusted(
+                result, brightness: brightness, contrast: contrast, saturation: saturation,
+                hueDegrees: hue)
         }
 
         if configuration.preset.wec_e ?? false {
             let scheme = schemeColor()
-            let overlay = CIImage(color: CIColor(red: scheme.redComponent, green: scheme.greenComponent, blue: scheme.blueComponent, alpha: 0.16)).cropped(to: extent)
+            let overlay = CIImage(
+                color: CIColor(
+                    red: scheme.redComponent, green: scheme.greenComponent,
+                    blue: scheme.blueComponent, alpha: 0.16)
+            ).cropped(to: extent)
             result = Self.blend(result, overlay: overlay, blendMode: .multiply, opacity: 0.08)
         }
         if let coloring = configuration.preset.coloring?.lowercased(), !coloring.isEmpty {
             let opacity = coloring.contains("strong") ? 0.18 : 0.08
-            result = Self.blend(result, overlay: Self.schemeTint(extent: extent), blendMode: .screen, opacity: opacity)
+            result = Self.blend(
+                result, overlay: Self.schemeTint(extent: extent), blendMode: .screen,
+                opacity: opacity)
         }
         return result
     }
@@ -625,17 +808,23 @@ private final class PresetWallpaperRenderer {
         guard fadeLength > 0 else { return image }
         let radius = max(extent.width, extent.height) * 0.5
         let innerRadius = max(1, radius - fadeLength / 4)
-        let mask = CIFilter(name: "CIRadialGradient", parameters: [
-            "inputCenter": CIVector(x: extent.midX, y: extent.midY),
-            "inputRadius0": innerRadius,
-            "inputRadius1": radius
-        ])?.outputImage?.cropped(to: extent)
+        let mask = CIFilter(
+            name: "CIRadialGradient",
+            parameters: [
+                "inputCenter": CIVector(x: extent.midX, y: extent.midY),
+                "inputRadius0": innerRadius,
+                "inputRadius1": radius,
+            ])?.outputImage?.cropped(to: extent)
         guard let mask else { return image }
-        return CIFilter(name: "CIBlendWithMask", parameters: [
-            kCIInputImageKey: image,
-            kCIInputBackgroundImageKey: CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 0)).cropped(to: extent),
-            kCIInputMaskImageKey: mask
-        ])?.outputImage?.cropped(to: extent) ?? image
+        return CIFilter(
+            name: "CIBlendWithMask",
+            parameters: [
+                kCIInputImageKey: image,
+                kCIInputBackgroundImageKey: CIImage(
+                    color: CIColor(red: 0, green: 0, blue: 0, alpha: 0)
+                ).cropped(to: extent),
+                kCIInputMaskImageKey: mask,
+            ])?.outputImage?.cropped(to: extent) ?? image
     }
 
     private func glyphOverlay(extent: CGRect, time: TimeInterval) -> CIImage {
@@ -645,7 +834,8 @@ private final class PresetWallpaperRenderer {
         let pool = glyphPool()
         let speed = CGFloat(configuration.preset.glyphChangeRateValue ?? 3.86)
         let randomness = CGFloat(configuration.preset.glyphChangeRateRandom ?? 10)
-        let direction = animationVector(from: configuration.preset.direction, animDirection: configuration.preset.animDirection)
+        let direction = animationVector(
+            from: configuration.preset.direction, animDirection: configuration.preset.animDirection)
         let flip = (configuration.preset.alignmentfliph ?? false) ? -1.0 : 1.0
 
         let image = Self.bitmapImage(size: extent.size) { context, pixelSize in
@@ -663,7 +853,8 @@ private final class PresetWallpaperRenderer {
                 let row = index / grid
                 let col = index % grid
                 let jitter = deterministicDouble(index: index, phase: phase, randomness: randomness)
-                let glyphIndex = abs(deterministicInt(index: index, phase: phase, salt: 31)) % max(pool.count, 1)
+                let glyphIndex =
+                    abs(deterministicInt(index: index, phase: phase, salt: 31)) % max(pool.count, 1)
                 let character = pool[glyphIndex]
                 let x = (CGFloat(col) + 0.5) * cellWidth
                 let y = (CGFloat(row) + 0.5) * cellHeight
@@ -696,7 +887,8 @@ private final class PresetWallpaperRenderer {
         let lengthJitter = CGFloat(configuration.preset.rainLengthRandom ?? 3) * 12
         let speed = CGFloat(configuration.preset.rainSpeedValue ?? 7.95)
         let speedJitter = CGFloat(configuration.preset.rainSpeedRandom ?? 1.92)
-        let direction = animationVector(from: configuration.preset.direction, animDirection: configuration.preset.animDirection)
+        let direction = animationVector(
+            from: configuration.preset.direction, animDirection: configuration.preset.animDirection)
         let brightness = CGFloat(configuration.preset.brightnessMin ?? 0.95)
         let lineCount = max(8, Int(extent.width / max(baseSpacing, 4)))
 
@@ -707,15 +899,22 @@ private final class PresetWallpaperRenderer {
             context.setLineWidth(max(1, pixelSize.width / 500))
 
             for index in 0..<lineCount {
-                let seedOffset = deterministicDouble(index: index, phase: time, randomness: Double(spacingJitter))
+                let seedOffset = deterministicDouble(
+                    index: index, phase: time, randomness: Double(spacingJitter))
                 let x = CGFloat(index) * baseSpacing + CGFloat(seedOffset) * baseSpacing * 0.4
-                let travel = CGFloat(time) * speed * animationMultiplier() * (1 + seedOffset * speedJitter) * CGFloat(direction.dy == 0 ? 1 : direction.dy)
-                let top = pixelSize.height - (travel.truncatingRemainder(dividingBy: pixelSize.height + length))
+                let travel =
+                    CGFloat(time) * speed * animationMultiplier() * (1 + seedOffset * speedJitter)
+                    * CGFloat(direction.dy == 0 ? 1 : direction.dy)
+                let top =
+                    pixelSize.height
+                    - (travel.truncatingRemainder(dividingBy: pixelSize.height + length))
                 let xPos = x.truncatingRemainder(dividingBy: max(pixelSize.width, 1))
                 let jitterScale = min(CGFloat(0.4), lengthJitter / 30)
                 let localLength = length * (1 + CGFloat(seedOffset) * jitterScale)
                 context.move(to: CGPoint(x: xPos, y: top))
-                context.addLine(to: CGPoint(x: xPos + CGFloat(direction.dx) * 2, y: top - localLength * brightness))
+                context.addLine(
+                    to: CGPoint(
+                        x: xPos + CGFloat(direction.dx) * 2, y: top - localLength * brightness))
                 context.strokePath()
             }
         }
@@ -766,15 +965,16 @@ private final class PresetWallpaperRenderer {
         value &+= UInt64(bitPattern: Int64(phase * 1000)) &* 1_013_904_223
         value &+= salt &* 97
         value ^= value >> 33
-        value &*= 0xff51afd7ed558ccd
+        value &*= 0xff51_afd7_ed55_8ccd
         value ^= value >> 33
-        value &*= 0xc4ceb9fe1a85ec53
+        value &*= 0xc4ce_b9fe_1a85_ec53
         value ^= value >> 33
         return value
     }
 
     private func schemeColor() -> NSColor {
-        let values = Self.parseVector(configuration.preset.schemecolor, fallback: [0.12, 0.08, 1.0])
+        let values = Self.parseVector(
+            configuration.preset.schemecolor, fallback: [0.12, 0.08, 1.0])
         let divisor: Double = values.prefix(3).contains { $0 > 1 } ? 255 : 1
         return NSColor(
             calibratedRed: CGFloat(values.value(at: 0, fallback: 0.12) / divisor),
@@ -785,7 +985,8 @@ private final class PresetWallpaperRenderer {
 
     private static func parseVector(_ value: String?, fallback: [Double]) -> [Double] {
         guard let value else { return fallback }
-        let parsed = value
+        let parsed =
+            value
             .split { $0 == " " || $0 == "\t" || $0 == "," }
             .compactMap { Double($0) }
         return parsed.isEmpty ? fallback : parsed
@@ -823,23 +1024,32 @@ private final class PresetWallpaperRenderer {
             seedValue,
         ]
         .joined(separator: "|")
-        return pieces.utf8.reduce(1469598103934665603) { partial, byte in
-            (partial ^ UInt64(byte)) &* 1099511628211
+        return pieces.utf8.reduce(1_469_598_103_934_665_603) { partial, byte in
+            (partial ^ UInt64(byte)) &* 1_099_511_628_211
         }
     }
 
-    private static func inferCanvasSize(preview: CIImage?, configuration: PresetProjectFile, project: WallpaperProject) -> CGSize {
+    private static func inferCanvasSize(
+        preview: CIImage?, configuration: PresetProjectFile, project: WallpaperProject
+    ) -> CGSize {
         if let preview {
             return preview.extent.size
         }
-        if let gradient = loadCIImage(from: configuration.preset.customGradientURL(in: project.rootURL)) {
+        if let gradient = loadCIImage(
+            from: configuration.preset.customGradientURL(in: project.rootURL))
+        {
             return gradient.extent.size
         }
-        if let background = loadCIImage(from: configuration.preset.backgroundURL(in: project.rootURL)) {
+        if let background = loadCIImage(
+            from: configuration.preset.backgroundURL(in: project.rootURL))
+        {
             return background.extent.size
         }
-        if let banner = loadCIImage(from: configuration.preset.customBannerURL(in: project.rootURL)) {
-            return CGSize(width: max(1280, banner.extent.width * 2), height: max(720, banner.extent.height * 2))
+        if let banner = loadCIImage(from: configuration.preset.customBannerURL(in: project.rootURL))
+        {
+            return CGSize(
+                width: max(1280, banner.extent.width * 2),
+                height: max(720, banner.extent.height * 2))
         }
         return CGSize(width: 1920, height: 1080)
     }
@@ -855,41 +1065,51 @@ private final class PresetWallpaperRenderer {
             return CIImage(cgImage: cgImage)
         }
         guard let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let cgImage = bitmap.cgImage
+            let bitmap = NSBitmapImageRep(data: tiff),
+            let cgImage = bitmap.cgImage
         else {
             return nil
         }
         return CIImage(cgImage: cgImage)
     }
 
-    private static func fit(_ image: CIImage, to extent: CGRect, flipHorizontally: Bool) -> CIImage {
-        let scale = max(extent.width / max(image.extent.width, 1), extent.height / max(image.extent.height, 1))
+    private static func fit(_ image: CIImage, to extent: CGRect, flipHorizontally: Bool) -> CIImage
+    {
+        let scale = max(
+            extent.width / max(image.extent.width, 1), extent.height / max(image.extent.height, 1))
         var transformed = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         if flipHorizontally {
-            transformed = transformed
+            transformed =
+                transformed
                 .transformed(by: CGAffineTransform(scaleX: -1, y: 1))
                 .transformed(by: CGAffineTransform(translationX: -extent.width, y: 0))
         }
         let dx = extent.midX - transformed.extent.midX
         let dy = extent.midY - transformed.extent.midY
-        return transformed.transformed(by: CGAffineTransform(translationX: dx, y: dy)).cropped(to: extent)
+        return transformed.transformed(by: CGAffineTransform(translationX: dx, y: dy)).cropped(
+            to: extent)
     }
 
     private static func composite(_ background: CIImage, over foreground: CIImage) -> CIImage {
-        CIFilter(name: "CISourceOverCompositing", parameters: [
-            kCIInputImageKey: foreground,
-            kCIInputBackgroundImageKey: background
-        ])?.outputImage ?? background
+        CIFilter(
+            name: "CISourceOverCompositing",
+            parameters: [
+                kCIInputImageKey: foreground,
+                kCIInputBackgroundImageKey: background,
+            ])?.outputImage ?? background
     }
 
-    private static func blend(_ background: CIImage, overlay: CIImage, blendMode: CGBlendMode, opacity: CGFloat) -> CIImage {
-        let tinted = overlay.applyingFilter("CIColorMatrix", parameters: [
-            "inputRVector": CIVector(x: 1, y: 0, z: 0, w: 0),
-            "inputGVector": CIVector(x: 0, y: 1, z: 0, w: 0),
-            "inputBVector": CIVector(x: 0, y: 0, z: 1, w: 0),
-            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: opacity)
-        ])
+    private static func blend(
+        _ background: CIImage, overlay: CIImage, blendMode: CGBlendMode, opacity: CGFloat
+    ) -> CIImage {
+        let tinted = overlay.applyingFilter(
+            "CIColorMatrix",
+            parameters: [
+                "inputRVector": CIVector(x: 1, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 1, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 1, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: opacity),
+            ])
         let filterName: String
         switch blendMode {
         case .multiply: filterName = "CIMultiplyBlendMode"
@@ -898,24 +1118,29 @@ private final class PresetWallpaperRenderer {
         case .overlay: filterName = "CIOverlayBlendMode"
         default: filterName = "CISourceOverCompositing"
         }
-        return CIFilter(name: filterName, parameters: [
-            kCIInputImageKey: tinted,
-            kCIInputBackgroundImageKey: background
-        ])?.outputImage ?? background
+        return CIFilter(
+            name: filterName,
+            parameters: [
+                kCIInputImageKey: tinted,
+                kCIInputBackgroundImageKey: background,
+            ])?.outputImage ?? background
     }
 
     private static func tint(_ image: CIImage, with color: NSColor?) -> CIImage {
         guard let color else { return image }
-        return image.applyingFilter("CIColorMatrix", parameters: [
-            "inputRVector": CIVector(x: color.redComponent, y: 0, z: 0, w: 0),
-            "inputGVector": CIVector(x: 0, y: color.greenComponent, z: 0, w: 0),
-            "inputBVector": CIVector(x: 0, y: 0, z: color.blueComponent, w: 0),
-            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: color.alphaComponent)
-        ])
+        return image.applyingFilter(
+            "CIColorMatrix",
+            parameters: [
+                "inputRVector": CIVector(x: color.redComponent, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: color.greenComponent, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: color.blueComponent, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: color.alphaComponent),
+            ])
     }
 
     private static func schemeTint(extent: CGRect) -> CIImage {
-        return CIImage(color: CIColor(red: 0.12, green: 0.08, blue: 1.0, alpha: 0.16)).cropped(to: extent)
+        return CIImage(color: CIColor(red: 0.12, green: 0.08, blue: 1.0, alpha: 0.16)).cropped(
+            to: extent)
     }
 
     private static func colorAdjusted(
@@ -925,52 +1150,68 @@ private final class PresetWallpaperRenderer {
         saturation: Double,
         hueDegrees: Double
     ) -> CIImage {
-        let adjusted = image.applyingFilter("CIColorControls", parameters: [
-            kCIInputBrightnessKey: brightness,
-            kCIInputContrastKey: contrast,
-            kCIInputSaturationKey: saturation,
-        ])
+        let adjusted = image.applyingFilter(
+            "CIColorControls",
+            parameters: [
+                kCIInputBrightnessKey: brightness,
+                kCIInputContrastKey: contrast,
+                kCIInputSaturationKey: saturation,
+            ])
         guard hueDegrees != 0 else { return adjusted }
-        return adjusted.applyingFilter("CIHueAdjust", parameters: [
-            kCIInputAngleKey: hueDegrees * .pi / 180
-        ])
+        return adjusted.applyingFilter(
+            "CIHueAdjust",
+            parameters: [
+                kCIInputAngleKey: hueDegrees * .pi / 180
+            ])
     }
 
-    private static func bloom(_ image: CIImage, radius: CGFloat, intensity: CGFloat, threshold: CGFloat) -> CIImage {
-        let prepped = image.applyingFilter("CIColorControls", parameters: [
-            kCIInputBrightnessKey: -Double(threshold) * 0.2,
-            kCIInputContrastKey: 1.2,
-            kCIInputSaturationKey: 1.0,
-        ])
-        return prepped.applyingFilter("CIBloom", parameters: [
-            kCIInputRadiusKey: radius,
-            kCIInputIntensityKey: intensity
-        ])
+    private static func bloom(
+        _ image: CIImage, radius: CGFloat, intensity: CGFloat, threshold: CGFloat
+    ) -> CIImage {
+        let prepped = image.applyingFilter(
+            "CIColorControls",
+            parameters: [
+                kCIInputBrightnessKey: -Double(threshold) * 0.2,
+                kCIInputContrastKey: 1.2,
+                kCIInputSaturationKey: 1.0,
+            ])
+        return prepped.applyingFilter(
+            "CIBloom",
+            parameters: [
+                kCIInputRadiusKey: radius,
+                kCIInputIntensityKey: intensity,
+            ])
     }
 
-    private static func channel(_ image: CIImage, red: CGFloat, green: CGFloat, blue: CGFloat) -> CIImage {
-        image.applyingFilter("CIColorMatrix", parameters: [
-            "inputRVector": CIVector(x: red, y: 0, z: 0, w: 0),
-            "inputGVector": CIVector(x: 0, y: green, z: 0, w: 0),
-            "inputBVector": CIVector(x: 0, y: 0, z: blue, w: 0),
-            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)
-        ])
+    private static func channel(_ image: CIImage, red: CGFloat, green: CGFloat, blue: CGFloat)
+        -> CIImage
+    {
+        image.applyingFilter(
+            "CIColorMatrix",
+            parameters: [
+                "inputRVector": CIVector(x: red, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: green, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: blue, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            ])
     }
 
     private static func bitmapImage(size: CGSize, draw: (CGContext, CGSize) -> Void) -> NSImage {
-        let pixelSize = CGSize(width: max(1, size.width.rounded()), height: max(1, size.height.rounded()))
+        let pixelSize = CGSize(
+            width: max(1, size.width.rounded()), height: max(1, size.height.rounded()))
         let width = Int(pixelSize.width)
         let height = Int(pixelSize.height)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-        guard let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo)
+        guard
+            let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo)
         else {
             return NSImage(size: pixelSize)
         }
@@ -983,15 +1224,19 @@ private final class PresetWallpaperRenderer {
         return NSImage(cgImage: cgImage, size: pixelSize)
     }
 
-    private func compositeIfNeeded(_ image: CIImage, image overlay: CIImage?, extent: CGRect, opacity: CGFloat) -> CIImage {
+    private func compositeIfNeeded(
+        _ image: CIImage, image overlay: CIImage?, extent: CGRect, opacity: CGFloat
+    ) -> CIImage {
         guard let overlay else { return image }
         let normalized = overlay.cropped(to: extent)
-        let alphaAdjusted = normalized.applyingFilter("CIColorMatrix", parameters: [
-            "inputRVector": CIVector(x: 1, y: 0, z: 0, w: 0),
-            "inputGVector": CIVector(x: 0, y: 1, z: 0, w: 0),
-            "inputBVector": CIVector(x: 0, y: 0, z: 1, w: 0),
-            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: opacity)
-        ])
+        let alphaAdjusted = normalized.applyingFilter(
+            "CIColorMatrix",
+            parameters: [
+                "inputRVector": CIVector(x: 1, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 1, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 1, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: opacity),
+            ])
         return Self.composite(image, over: alphaAdjusted)
     }
 }
@@ -1173,8 +1418,10 @@ private struct PresetValues: Decodable {
         brightnessBanner = try container.decodeFlexibleDouble(forKey: .brightnessBanner)
         brightnessMax = try container.decodeFlexibleDouble(forKey: .brightnessMax)
         brightnessMin = try container.decodeFlexibleDouble(forKey: .brightnessMin)
-        chromaticAberationRotation = try container.decodeFlexibleDouble(forKey: .chromaticAberationRotation)
-        chromaticAberationShift = try container.decodeFlexibleDouble(forKey: .chromaticAberationShift)
+        chromaticAberationRotation = try container.decodeFlexibleDouble(
+            forKey: .chromaticAberationRotation)
+        chromaticAberationShift = try container.decodeFlexibleDouble(
+            forKey: .chromaticAberationShift)
         coloring = try container.decodeFlexibleString(forKey: .coloring)
         customBanner = try container.decodeFlexibleString(forKey: .customBanner)
         customGradient = try container.decodeFlexibleString(forKey: .customGradient)
@@ -1234,20 +1481,20 @@ private struct PresetValues: Decodable {
     }
 }
 
-private extension KeyedDecodingContainer {
-    func decodeFlexibleString(forKey key: Key) throws -> String? {
+extension KeyedDecodingContainer {
+    fileprivate func decodeFlexibleString(forKey key: Key) throws -> String? {
         try decodeIfPresent(SceneJSONValue.self, forKey: key)?.flexibleString
     }
 
-    func decodeFlexibleDouble(forKey key: Key) throws -> Double? {
+    fileprivate func decodeFlexibleDouble(forKey key: Key) throws -> Double? {
         try decodeIfPresent(SceneJSONValue.self, forKey: key)?.doubleValue
     }
 
-    func decodeFlexibleBool(forKey key: Key) throws -> Bool? {
+    fileprivate func decodeFlexibleBool(forKey key: Key) throws -> Bool? {
         try decodeIfPresent(SceneJSONValue.self, forKey: key)?.boolValue
     }
 
-    func decodeStringArray(forKey key: Key) throws -> [String] {
+    fileprivate func decodeStringArray(forKey key: Key) throws -> [String] {
         guard let value = try decodeIfPresent(SceneJSONValue.self, forKey: key) else {
             return []
         }
@@ -1263,7 +1510,7 @@ private extension KeyedDecodingContainer {
         }
     }
 
-    func decodeOptionalStringArray(forKey key: Key) throws -> [String?] {
+    fileprivate func decodeOptionalStringArray(forKey key: Key) throws -> [String?] {
         guard let value = try decodeIfPresent(SceneJSONValue.self, forKey: key) else {
             return []
         }
@@ -1280,10 +1527,11 @@ private extension KeyedDecodingContainer {
         }
     }
 
-    func decodeLowercasedJSONDictionary(forKey key: Key) throws
+    fileprivate func decodeLowercasedJSONDictionary(forKey key: Key) throws
         -> [String: SceneJSONValue]?
     {
-        guard let dictionary = try decodeIfPresent([String: SceneJSONValue].self, forKey: key) else {
+        guard let dictionary = try decodeIfPresent([String: SceneJSONValue].self, forKey: key)
+        else {
             return nil
         }
         var normalized: [String: SceneJSONValue] = [:]

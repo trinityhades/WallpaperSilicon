@@ -666,6 +666,16 @@ struct WorkshopDownloadView: View {
     @State private var showingPKGPicker: Bool = false
     @State private var showingSteamCMDPicker: Bool = false
     @State private var loginError: String?
+    @State private var attemptedCachedLogin: Bool = false
+    @State private var showWallpaperEngineTools: Bool = false
+
+    private var hasWallpaperEngineAssets: Bool {
+        steamManager.defaultWallpaperAssetRoot != nil
+            || !steamManager.findAssetRoots(
+                in: steamManager.effectiveAppInstallBase.appendingPathComponent(
+                    steamManager.workshopAppID)
+            ).isEmpty
+    }
 
     var body: some View {
         VStack(spacing: 20) {
@@ -740,7 +750,7 @@ struct WorkshopDownloadView: View {
                         .font(.headline)
 
                     Text(
-                        "After first successful login with Steam Guard, this Mac will be remembered and won't require codes for future logins."
+                        "If this Mac already has a remembered SteamCMD login, only your username is needed. Password and Steam Guard are only required when Steam asks for them again."
                     )
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -761,35 +771,47 @@ struct WorkshopDownloadView: View {
                     }
 
                     if !isProcessing {
-                        // Input fields
                         TextField("Steam Username", text: $username)
                             .textFieldStyle(.roundedBorder)
                             .textContentType(.username)
                             .autocorrectionDisabled(true)
                             .privacySensitive()
 
-                        SecureField("Password", text: $password)
-                            .textFieldStyle(.roundedBorder)
-                            .textContentType(.password)
-                            .privacySensitive()
+                        if attemptedCachedLogin || loginError != nil {
+                            SecureField("Password", text: $password)
+                                .textFieldStyle(.roundedBorder)
+                                .textContentType(.password)
+                                .privacySensitive()
 
-                        TextField("Steam Guard Code (optional)", text: $steamGuardCode)
-                            .textFieldStyle(.roundedBorder)
-                            .textContentType(.oneTimeCode)
-                            .autocorrectionDisabled(true)
-                            .privacySensitive()
-                            .onSubmit { submitLogin() }
+                            TextField("Steam Guard Code (optional)", text: $steamGuardCode)
+                                .textFieldStyle(.roundedBorder)
+                                .textContentType(.oneTimeCode)
+                                .autocorrectionDisabled(true)
+                                .privacySensitive()
+                                .onSubmit { submitLogin() }
+                        }
 
                         // Action row
                         HStack {
                             Button("Cancel") { dismiss() }
                             Spacer()
-                            Toggle("Remember Me", isOn: $rememberMe)
-                                .toggleStyle(.checkbox)
-                                .help("Stores credentials securely in Keychain on successful login")
-                            Button("Login") { submitLogin() }
+                            if attemptedCachedLogin || loginError != nil {
+                                Toggle("Remember Me", isOn: $rememberMe)
+                                    .toggleStyle(.checkbox)
+                                    .help("Stores credentials securely in Keychain on successful login")
+                            }
+                            Button(attemptedCachedLogin || loginError != nil ? "Login" : "Continue") {
+                                if attemptedCachedLogin || loginError != nil {
+                                    submitLogin()
+                                } else {
+                                    submitCachedLogin()
+                                }
+                            }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(username.isEmpty || password.isEmpty)
+                                .disabled(
+                                    username.isEmpty
+                                        || ((attemptedCachedLogin || loginError != nil)
+                                            && password.isEmpty))
                         }
                     } else {
                         VStack(spacing: 12) {
@@ -816,7 +838,10 @@ struct WorkshopDownloadView: View {
                         .padding(.vertical, 20)
                     }
                 }
-                .onAppear { prefillCredentials() }
+                .onAppear {
+                    prefillCredentials()
+                    submitCachedLoginIfPossible()
+                }
                 .padding()
                 .frame(width: 450)
             } else if showingPKGPicker {
@@ -890,51 +915,7 @@ struct WorkshopDownloadView: View {
 
                         Spacer()
 
-                            Button("Download Wallpaper Engine & Extract Assets") {
-                                // Ask for destination directory, then run download+extract
-                                let panel = NSOpenPanel()
-                                panel.canChooseDirectories = true
-                                panel.canChooseFiles = false
-                                panel.allowsMultipleSelection = false
-                                panel.prompt = "Choose Destination"
-                                panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
-                                    .appendingPathComponent("Wallpaper-Engine-Assets")
-
-                                panel.begin { response in
-                                    guard response == .OK, let dest = panel.url else { return }
-                                    guard confirmOwnsWallpaperEngine else {
-                                        appDownloadError = "Please confirm you own Wallpaper Engine before downloading."
-                                        return
-                                    }
-                                    isDownloadingApp = true
-                                    appDownloadError = nil
-                                    Task {
-                                        do {
-                                            let copied = try await steamManager.downloadAppAndExtractAssets(
-                                                appID: steamManager.workshopAppID, destination: dest)
-                                            // Post a notification so the UI can refresh discovered assets
-                                            NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
-                                            // Open destination folder
-                                            NSWorkspace.shared.activateFileViewerSelecting(copied)
-                                        } catch {
-                                            appDownloadError = error.localizedDescription
-                                        }
-                                        await MainActor.run { isDownloadingApp = false }
-                                    }
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(isDownloadingApp)
-
-                            Spacer()
-
-                            Toggle("I own a licensed copy of Wallpaper Engine", isOn: $confirmOwnsWallpaperEngine)
-                                .toggleStyle(.checkbox)
-                                .help("You must own Wallpaper Engine to download the app files.")
-
-                            Spacer()
-
-                            Button("Download & Extract") {
+                        Button("Download & Extract") {
                             Task {
                                 isProcessing = true
                                 do {
@@ -965,6 +946,46 @@ struct WorkshopDownloadView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(workshopURL.isEmpty || isProcessing)
+                    }
+
+                    if !hasWallpaperEngineAssets {
+                        DisclosureGroup(
+                            "Wallpaper Engine app files",
+                            isExpanded: $showWallpaperEngineTools
+                        ) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                if let error = appDownloadError {
+                                    Text(error)
+                                        .font(.caption)
+                                        .foregroundColor(.red)
+                                        .textSelection(.enabled)
+                                }
+
+                                Toggle(
+                                    "I own a licensed copy of Wallpaper Engine",
+                                    isOn: $confirmOwnsWallpaperEngine
+                                )
+                                .toggleStyle(.checkbox)
+                                .help("You must own Wallpaper Engine to download the app files.")
+
+                                HStack {
+                                    Button(
+                                        isDownloadingApp
+                                            ? "Downloading..." : "Download & Extract App Assets"
+                                    ) {
+                                        downloadWallpaperEngineAssets()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(isDownloadingApp || !confirmOwnsWallpaperEngine)
+
+                                    if isDownloadingApp {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    }
+                                }
+                            }
+                            .padding(.top, 8)
+                        }
                     }
                 }
                 .padding()
@@ -1014,6 +1035,32 @@ extension WorkshopDownloadView {
         }
     }
 
+    fileprivate func submitCachedLoginIfPossible() {
+        guard !attemptedCachedLogin, !steamManager.isLoggedIn else { return }
+        prefillCredentials()
+        guard !username.isEmpty else { return }
+        submitCachedLogin()
+    }
+
+    fileprivate func submitCachedLogin() {
+        guard !username.isEmpty, !isProcessing else { return }
+        loginError = nil
+        isProcessing = true
+        Task {
+            do {
+                try await steamManager.loginWithCachedCredentials(username: username)
+                try? Keychain.saveString(
+                    service: "WallpaperExtractor", account: "steam.username", value: username)
+            } catch {
+                await MainActor.run {
+                    attemptedCachedLogin = true
+                    loginError = error.localizedDescription
+                }
+            }
+            await MainActor.run { isProcessing = false }
+        }
+    }
+
     fileprivate func prefillCredentials() {
         if let savedUser = Keychain.loadString(
             service: "WallpaperExtractor", account: "steam.username")
@@ -1024,6 +1071,37 @@ extension WorkshopDownloadView {
             service: "WallpaperExtractor", account: "steam.password")
         {
             password = savedPass
+        }
+    }
+
+    fileprivate func downloadWallpaperEngineAssets() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose Destination"
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Wallpaper-Engine-Assets")
+
+        panel.begin { response in
+            guard response == .OK, let dest = panel.url else { return }
+            guard confirmOwnsWallpaperEngine else {
+                appDownloadError = "Please confirm you own Wallpaper Engine before downloading."
+                return
+            }
+            isDownloadingApp = true
+            appDownloadError = nil
+            Task {
+                do {
+                    let copied = try await steamManager.downloadAppAndExtractAssets(
+                        appID: steamManager.workshopAppID, destination: dest)
+                    NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
+                    NSWorkspace.shared.activateFileViewerSelecting(copied)
+                } catch {
+                    appDownloadError = error.localizedDescription
+                }
+                await MainActor.run { isDownloadingApp = false }
+            }
         }
     }
 }

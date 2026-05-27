@@ -1659,6 +1659,8 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         private var whiteTexture: MTLTexture?
         private var transparentTexture: MTLTexture?
         private var imageTextureCache: [ObjectIdentifier: MTLTexture] = [:]
+        private var renderTargetTextureCache: [String: (time: TimeInterval, texture: MTLTexture)] = [:]
+        private var activeRenderTargetIDs = Set<String>()
         private var baseMaskImage: NSImage?
         private var effects: [SceneEffectInstance] = []
         private var copyBackground = false
@@ -1680,6 +1682,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             colorAdjustmentStrength: 0.35,
             textScale: 1,
             playbackSpeed: 1.0,
+            wallpaperProperties: .default,
             enableDirectMetalShake: true,
             directMetalAnimationRate: 1.0,
             scriptRuntime: nil,
@@ -1744,7 +1747,10 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     sourceTexture: sourceTexture,
                     destinationTexture: drawable.texture,
                     outputSize: drawableSize,
-                    renderer: renderer)
+                    renderer: renderer,
+                    effects: effects,
+                    baseMaskImage: baseMaskImage,
+                    usePersistentScratch: true)
             {
                 let encodeStart = DispatchTime.now().uptimeNanoseconds
                 commandBuffer.present(drawable)
@@ -1945,7 +1951,6 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         }
 
         private func canUseNativeMetalEffectStack() -> Bool {
-            guard copyBackground == false else { return false }
             let activeEffects = effects.filter { $0.isVisible(settings: settings) }
             guard !activeEffects.isEmpty || baseMaskImage != nil else { return false }
             return activeEffects.allSatisfy { effect in
@@ -2287,14 +2292,25 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             sourceTexture: MTLTexture,
             destinationTexture: MTLTexture,
             outputSize: CGSize,
-            renderer: SceneMetalEffectStackRenderer
+            renderer: SceneMetalEffectStackRenderer,
+            effects: [SceneEffectInstance],
+            baseMaskImage: NSImage?,
+            usePersistentScratch: Bool
         ) -> Bool {
             let activeEffects = effects.filter { $0.isVisible(settings: settings) }
             let hasBaseMask = baseMaskImage != nil
             let totalPassCount = activeEffects.count + (hasBaseMask ? 1 : 0)
             guard totalPassCount > 0,
-                let pingPongA = temporaryTexture(matching: destinationTexture, outputSize: outputSize, slot: 0),
-                let pingPongB = temporaryTexture(matching: destinationTexture, outputSize: outputSize, slot: 1),
+                let pingPongA = scratchTexture(
+                    matching: destinationTexture,
+                    outputSize: outputSize,
+                    slot: 0,
+                    persistent: usePersistentScratch),
+                let pingPongB = scratchTexture(
+                    matching: destinationTexture,
+                    outputSize: outputSize,
+                    slot: 1,
+                    persistent: usePersistentScratch),
                 let white = fallbackWhiteTexture(),
                 let transparent = fallbackTransparentTexture()
             else {
@@ -2309,7 +2325,11 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     let parameters = nativeMetalParameters(
                         for: effect, outputSize: outputSize, time: time),
                     let resources = nativeMetalResources(
-                        for: effect, whiteTexture: white, transparentTexture: transparent)
+                        for: effect,
+                        commandBuffer: commandBuffer,
+                        renderer: renderer,
+                        whiteTexture: white,
+                        transparentTexture: transparent)
                 else {
                     return false
                 }
@@ -2439,6 +2459,41 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             return texture
         }
 
+        private func scratchTexture(
+            matching destinationTexture: MTLTexture,
+            outputSize: CGSize,
+            slot: Int,
+            persistent: Bool
+        ) -> MTLTexture? {
+            if persistent {
+                return temporaryTexture(
+                    matching: destinationTexture,
+                    outputSize: outputSize,
+                    slot: slot)
+            }
+            return makeTransientTexture(
+                pixelFormat: destinationTexture.pixelFormat,
+                outputSize: outputSize)
+        }
+
+        private func makeTransientTexture(
+            pixelFormat: MTLPixelFormat,
+            outputSize: CGSize
+        ) -> MTLTexture? {
+            let size = clampedTextureSize(outputSize)
+            let width = max(1, Int(size.width.rounded()))
+            let height = max(1, Int(size.height.rounded()))
+            guard let device else { return nil }
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: pixelFormat,
+                width: width,
+                height: height,
+                mipmapped: false)
+            descriptor.usage = [.shaderRead, .shaderWrite]
+            descriptor.storageMode = .private
+            return device.makeTexture(descriptor: descriptor)
+        }
+
         private func clampedTextureSize(_ size: CGSize) -> CGSize {
             let maxDimension = CGFloat(Self.maximumMetalTextureDimension)
             let width = max(1, size.width)
@@ -2457,6 +2512,8 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
         private func nativeMetalResources(
             for effect: SceneEffectInstance,
+            commandBuffer: MTLCommandBuffer,
+            renderer: SceneMetalEffectStackRenderer,
             whiteTexture: MTLTexture,
             transparentTexture: MTLTexture
         ) -> NativeMetalResources? {
@@ -2544,7 +2601,14 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 aux2 = fallbackPhaseTexture()
                 mask = texture(from: effectTextureImage(effect, at: 2) ?? effect.primaryMaskImage) ?? whiteTexture
             case .xray?:
-                aux = texture(from: effectTextureImage(effect, at: 1)) ?? transparentTexture
+                aux =
+                    texture(
+                        from: effectTextureContent(effect, at: 1),
+                        commandBuffer: commandBuffer,
+                        renderer: renderer,
+                        whiteTexture: whiteTexture,
+                        transparentTexture: transparentTexture)
+                    ?? transparentTexture
                 aux2 = texture(from: effectTextureImage(effect, at: 2)) ?? fallbackPhaseTexture()
                 mask = texture(from: effectTextureImage(effect, at: 3) ?? effect.primaryMaskImage) ?? whiteTexture
             case .colorKey?, .fishEye?, .edgeDetection?,
@@ -3305,12 +3369,12 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 let radius = clamp(
                     effect.double(["size", "radius"], fallback: 0.5 / pointerScale, at: metalTime, settings: settings),
                     0.001,
-                    1)
+                    0.2)
                 let center = effect.vector(
                     ["center", "position"],
                     fallback: [
                         Double(pointer.x) * 0.5 + 0.5,
-                        Double(pointer.y) * 0.5 + 0.5,
+                        1 - (Double(pointer.y) * 0.5 + 0.5),
                     ],
                     at: metalTime,
                     settings: settings)
@@ -3382,8 +3446,23 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 if case .image(let image) = runtimePass.textureContentsByIndex[index] {
                     return image
                 }
+                if case .renderTarget(let target) = runtimePass.textureContentsByIndex[index] {
+                    return target.sourceImage
+                }
             }
             return effect.textureImage(at: index)
+        }
+
+        private func effectTextureContent(
+            _ effect: SceneEffectInstance,
+            at index: Int
+        ) -> SceneEffectTextureContent? {
+            for runtimePass in effect.shaderPasses.sorted(by: { $0.index < $1.index }) {
+                if let content = runtimePass.textureContentsByIndex[index] {
+                    return content
+                }
+            }
+            return effect.textureContent(at: index)
         }
 
         private func shaderBlendMode(for effect: SceneEffectInstance, fallback: Double) -> Double {
@@ -3732,6 +3811,93 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             }
             imageTextureCache[identity] = texture
             return texture
+        }
+
+        private func texture(
+            from content: SceneEffectTextureContent?,
+            commandBuffer: MTLCommandBuffer,
+            renderer: SceneMetalEffectStackRenderer,
+            whiteTexture: MTLTexture,
+            transparentTexture: MTLTexture
+        ) -> MTLTexture? {
+            switch content {
+            case .image(let image):
+                return texture(from: image)
+            case .renderTarget(let target):
+                return renderTargetTexture(
+                    from: target,
+                    commandBuffer: commandBuffer,
+                    renderer: renderer,
+                    whiteTexture: whiteTexture,
+                    transparentTexture: transparentTexture)
+            case .video, nil:
+                return nil
+            }
+        }
+
+        private func renderTargetTexture(
+            from target: SceneEffectRenderTargetContent,
+            commandBuffer: MTLCommandBuffer,
+            renderer: SceneMetalEffectStackRenderer,
+            whiteTexture: MTLTexture,
+            transparentTexture: MTLTexture
+        ) -> MTLTexture? {
+            let roundedTime = floor(time * 30) / 30
+            let size = clampedTextureSize(target.targetSize)
+            let width = max(1, Int(size.width.rounded()))
+            let height = max(1, Int(size.height.rounded()))
+            let runtimeKey = settings.scriptRuntime?.stateFingerprint ?? ""
+            let cacheKey = "\(target.id)#\(width)x\(height)#\(runtimeKey)"
+            if let cached = renderTargetTextureCache[cacheKey],
+                cached.time == roundedTime
+            {
+                return cached.texture
+            }
+            guard !activeRenderTargetIDs.contains(cacheKey) else {
+                return texture(from: target.sourceImage)
+            }
+
+            guard let sourceTexture = texture(from: target.sourceImage),
+                let destinationTexture = makeTransientTexture(
+                    pixelFormat: .rgba8Unorm,
+                    outputSize: target.targetSize)
+            else {
+                return nil
+            }
+
+            activeRenderTargetIDs.insert(cacheKey)
+            defer { activeRenderTargetIDs.remove(cacheKey) }
+
+            let rendered: Bool
+            if target.effects.isEmpty && target.baseMaskImage == nil {
+                var parameters = SceneMetalEffectStackRenderer.Parameters(
+                    outputSize: SIMD2<Float>(Float(width), Float(height)),
+                    time: Float(time),
+                    effectType: SceneMetalEffectStackRenderer.EffectType.genericImage.rawValue)
+                parameters.reserved = 1
+                rendered = renderer.encode(
+                    commandBuffer: commandBuffer,
+                    sourceTexture: sourceTexture,
+                    auxTexture: transparentTexture,
+                    auxTexture2: transparentTexture,
+                    maskTexture: whiteTexture,
+                    destinationTexture: destinationTexture,
+                    parameters: parameters)
+            } else {
+                rendered = encodeNativeMetalEffectStack(
+                    commandBuffer: commandBuffer,
+                    sourceTexture: sourceTexture,
+                    destinationTexture: destinationTexture,
+                    outputSize: CGSize(width: width, height: height),
+                    renderer: renderer,
+                    effects: target.effects,
+                    baseMaskImage: target.baseMaskImage,
+                    usePersistentScratch: false)
+            }
+
+            guard rendered else { return nil }
+            renderTargetTextureCache[cacheKey] = (roundedTime, destinationTexture)
+            return destinationTexture
         }
 
         private func makeSolidTexture(red: UInt8, green: UInt8, blue: UInt8, alpha: UInt8)

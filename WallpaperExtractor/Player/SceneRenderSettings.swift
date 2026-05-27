@@ -33,38 +33,91 @@ enum SceneTextureSelectionMode: String, CaseIterable, Identifiable {
 }
 
 enum SceneWallpaperScaleMode: String, CaseIterable, Identifiable {
-    case fit
-    case fill
-    case cover
+    case center
     case stretch
+    case cover
+    case fill
+    case free
+    case fit
+
+    static var allCases: [SceneWallpaperScaleMode] {
+        [.cover, .center, .stretch, .fill, .free]
+    }
 
     var id: String { rawValue }
 
+    var normalizedForDisplay: SceneWallpaperScaleMode {
+        self == .fit ? .fill : self
+    }
+
     var title: String {
         switch self {
-        case .fit:
-            return "Fit"
-        case .fill:
-            return "Fill"
-        case .cover:
-            return "Cover"
+        case .center, .fit:
+            return "Center"
         case .stretch:
             return "Stretch"
+        case .cover:
+            return "Cover"
+        case .fill:
+            return "Fill"
+        case .free:
+            return "Free"
         }
     }
 
     var detail: String {
         switch self {
-        case .fit:
-            return "Scale to fit while preserving aspect ratio."
-        case .fill:
-            return "Fill the screen; content may be cropped."
-        case .cover:
-            return "Cover the screen while preserving aspect ratio; content may be cropped."
+        case .center, .fit:
+            return "Center at the wallpaper's authored size."
         case .stretch:
             return "Stretch to fill; aspect ratio may be ignored."
+        case .cover:
+            return "Cover the screen while preserving aspect ratio; content may be cropped."
+        case .fill:
+            return "Scale to fit while preserving aspect ratio."
+        case .free:
+            return "Use fit scaling with free positioning."
         }
     }
+}
+
+enum SceneWallpaperImageFilter: String, CaseIterable, Identifiable {
+    case none
+    case grayscale
+    case sepia
+    case invert
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none:
+            return "None"
+        case .grayscale:
+            return "Grayscale"
+        case .sepia:
+            return "Sepia"
+        case .invert:
+            return "Invert"
+        }
+    }
+}
+
+struct SceneWallpaperPropertySettings {
+    let schemeColor: Color
+    let scaleMode: SceneWallpaperScaleMode
+    let position: Double
+    let flipHorizontally: Bool
+    let imageFilter: SceneWallpaperImageFilter
+    let showColorOptions: Bool
+
+    static let `default` = SceneWallpaperPropertySettings(
+        schemeColor: Color(red: 0.12, green: 0.08, blue: 1.0),
+        scaleMode: .cover,
+        position: 50,
+        flipHorizontally: false,
+        imageFilter: .none,
+        showColorOptions: false)
 }
 
 struct SceneRenderDebugSettings {
@@ -82,6 +135,7 @@ struct SceneRenderDebugSettings {
     let colorAdjustmentStrength: Double
     let textScale: Double
     let playbackSpeed: Double
+    let wallpaperProperties: SceneWallpaperPropertySettings
     let enableDirectMetalShake: Bool
     let directMetalAnimationRate: Double
     let scriptRuntime: SceneScriptRuntime?
