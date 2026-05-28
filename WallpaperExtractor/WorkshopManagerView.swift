@@ -533,9 +533,7 @@ private struct WorkshopItemCard: View {
                 } else {
                     
                 }
-            
 
-            
                 Button() {
                     print("[WorkshopManager] Reveal button clicked for: \(item.folderURL.path)")
                     NSWorkspace.shared.activateFileViewerSelecting([item.folderURL])

@@ -10,148 +10,144 @@ struct ContentView: View {
     @State private var showingAlert = false
     @State private var alertMessage = ""
     @State private var showingExportPanel = false
-    @State private var showingWorkshopSheet = false
-    @State private var showingWorkshopManager = false
     @State private var showingAbout = false
     @State private var showingWallpaperSettings = false
+
+    private enum Tab: Int, CaseIterable, Identifiable {
+        case workshop = 0, download = 1, extractor = 2
+        var id: Int { rawValue }
+    }
+    @State private var selectedTab: Tab = .workshop
 
     @State private var selectedNode: FileNode?
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top menubar
+            // Top tabs
             HStack {
-                Button(action: { openPKGPicker() }) {
-                    Label("Open PKG…", systemImage: "folder")
+                Picker("", selection: $selectedTab) {
+                    Text("Workshop").tag(Tab.workshop)
+                    Text("Download").tag(Tab.download)
+                    Text("Extractor").tag(Tab.extractor)
                 }
-                .keyboardShortcut("o")
+                .pickerStyle(.segmented)
+                .frame(minWidth: 280, idealWidth: 360)
 
-                Button(action: { openProjectPicker() }) {
-                    Label("Open Project…", systemImage: "folder.badge.gearshape")
-                }
-
-                Button(action: { playLoadedWallpaper() }) {
-                    Label("Play", systemImage: "play.rectangle")
-                }
-                .disabled(!extractor.canPlayLoadedWallpaper)
-
-                Button(action: { setLoadedWallpaper() }) {
-                    Label("Set Wallpaper", systemImage: "display")
-                }
-                .disabled(!extractor.canPlayLoadedWallpaper)
-
-                Button(action: { desktopPlayer.stop() }) {
-                    Label("Stop Wallpaper", systemImage: "stop.circle")
-                }
-                .disabled(!desktopPlayer.isActive)
-
-                Button(action: { showingWallpaperSettings = true }) {
-                    Label("Wallpaper Settings", systemImage: "slider.horizontal.3")
-                }
-
-                Button(action: { showingWorkshopSheet = true }) {
-                    Label("Download", systemImage: "arrow.down.circle")
-                }
-                Button(action: { showingWorkshopManager.toggle() }) {
-                    Label("Workshop", systemImage: "rectangle.grid.2x2")
-                }
-
-                Button(action: { showingExportPanel = true }) {
-                    Label("Export…", systemImage: "square.and.arrow.down")
-                }
-                .disabled(!extractor.canExport)
-
-                Button(action: { showingAbout = true }) {
-                    Label("About", systemImage: "info.circle")
-                }
+                Spacer()
             }
             .padding(8)
             Divider()
 
             Group {
-                if showingWorkshopManager {
-                    WorkshopManagerView(steamManager: steamManager, onClose: { showingWorkshopManager = false })
+                switch selectedTab {
+                case .workshop:
+                    WorkshopManagerView(steamManager: steamManager, onClose: { selectedTab = .extractor })
                         .environmentObject(extractor)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    HSplitView {
-                        // Sidebar: package contents tree
-                        VStack(alignment: .leading, spacing: 0) {
-                            ScrollView {
-                                if extractor.fileTree.isEmpty {
-                                    Text("No package loaded")
-                                        .foregroundColor(.secondary)
-                                        .padding()
-                                } else {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        ForEach(extractor.fileTree) { root in
-                                            FileTreeView(node: root, selectedPath: $selectedNode, depth: 0)
-                                        }
-                                    }
-                                    .padding(.vertical, 4)
-                                }
-                            }
-                        }
-                        .frame(minWidth: 580, idealWidth: 620)
-                        .layoutPriority(1)
 
-                        // Detail: preview and file info
-                        if extractor.fileTree.isEmpty {
-                        } else {
-                            VStack(alignment: .leading) {
-                                if extractor.isExtracting {
-                                    HStack(spacing: 12) {
-                                        ProgressView(value: extractor.extractionProgress)
-                                            .frame(width: 200)
-                                        Text(extractor.extractionMessage)
+                case .download:
+                    WorkshopDownloadView(steamManager: steamManager) { error in
+                        if let error = error {
+                            alertMessage = error.localizedDescription
+                            showingAlert = true
+                        }
+                    }
+                    .environmentObject(extractor)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                case .extractor:
+                    VStack(spacing: 0) {
+                        HStack {
+                            Button(action: { openPKGPicker() }) {
+                                Label("Open PKG…", systemImage: "folder")
+                            }
+                            .keyboardShortcut("o")
+
+                            Button(action: { playLoadedWallpaper() }) {
+                                Label("Play", systemImage: "play.rectangle")
+                            }
+                            .disabled(!extractor.canPlayLoadedWallpaper)
+
+                            Button(action: { setLoadedWallpaper() }) {
+                                Label("Set Wallpaper", systemImage: "display")
+                            }
+                            .disabled(!extractor.canPlayLoadedWallpaper)
+
+                            Spacer()
+                        }
+                        .padding(8)
+                        Divider()
+
+                        HSplitView {
+                            // Sidebar: package contents tree
+                            VStack(alignment: .leading, spacing: 0) {
+                                ScrollView {
+                                    if extractor.fileTree.isEmpty {
+                                        Text("No package loaded")
                                             .foregroundColor(.secondary)
-                                    }
-                                    .padding([.top, .horizontal])
-                                }
-                                if let node = selectedNode {
-                                    HStack {
-                                        Text(node.path)
                                             .padding()
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .padding([.top, .horizontal])
-                                    Divider()
-                                    if !node.isDirectory {
-                                        PackageFilePreview(path: node.path)
-                                            .environmentObject(extractor)
                                     } else {
-                                        Text("Folder contains \(node.children.count) item(s)")
-                                            .foregroundColor(.secondary)
-                                            .padding()
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            ForEach(extractor.fileTree) { root in
+                                                FileTreeView(node: root, selectedPath: $selectedNode, depth: 0)
+                                            }
+                                        }
+                                        .padding(.vertical, 4)
                                     }
-                                    Spacer()
-                                } else {
-                                    VStack(spacing: 12) {
-                                        Text("Select a file or folder on the left")
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 }
                             }
-                            .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                            .frame(minWidth: 580, idealWidth: 620)
+                            .layoutPriority(1)
+
+                            // Detail: preview and file info
+                            if extractor.fileTree.isEmpty {
+                            } else {
+                                VStack(alignment: .leading) {
+                                    if extractor.isExtracting {
+                                        HStack(spacing: 12) {
+                                            ProgressView(value: extractor.extractionProgress)
+                                                .frame(width: 200)
+                                            Text(extractor.extractionMessage)
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .padding([.top, .horizontal])
+                                    }
+                                    if let node = selectedNode {
+                                        HStack {
+                                            Text(node.path)
+                                                .padding()
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .padding([.top, .horizontal])
+                                        Divider()
+                                        if !node.isDirectory {
+                                            PackageFilePreview(path: node.path)
+                                                .environmentObject(extractor)
+                                        } else {
+                                            Text("Folder contains \(node.children.count) item(s)")
+                                                .foregroundColor(.secondary)
+                                                .padding()
+                                        }
+                                        Spacer()
+                                    } else {
+                                        VStack(spacing: 12) {
+                                            Text("Select a file or folder on the left")
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    }
+                                }
+                                .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                            }
                         }
                     }
                 }
             }
         }
 
-        .sheet(isPresented: $showingWorkshopSheet) {
-            WorkshopDownloadView(steamManager: steamManager) { error in
-                if let error = error {
-                    alertMessage = error.localizedDescription
-                    showingAlert = true
-                }
-            }
-            .environmentObject(extractor)
-        }
         .sheet(isPresented: $showingExportPanel) {
             ExportOptionsSheet { destination, options in
                 do {

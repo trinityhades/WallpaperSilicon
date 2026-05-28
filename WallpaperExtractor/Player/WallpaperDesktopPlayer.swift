@@ -3,6 +3,13 @@ import Combine
 import CoreGraphics
 import SwiftUI
 
+private struct Saved: Codable {
+    let rootPath: String
+    let packagePath: String?
+    let projectFile: String?
+    var cachedFolderPath: String?
+}
+
 @MainActor
 final class WallpaperDesktopPlayer: ObservableObject {
     static let shared = WallpaperDesktopPlayer()
@@ -105,13 +112,6 @@ final class WallpaperDesktopPlayer: ObservableObject {
 
     /// Persist the last-started desktop wallpaper so the app can restore it on next launch.
     private func persistLastProject(_ project: WallpaperProject) {
-        struct Saved: Codable {
-            let rootPath: String
-            let packagePath: String?
-            let projectFile: String?
-            var cachedFolderPath: String?
-        }
-
         // Initial save (cachedFolderPath will be filled later if we create a persistent cache)
         var saved = Saved(
             rootPath: project.rootURL.path,
@@ -133,7 +133,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
                     for: project, packageURL: packageURL)
                 saved.cachedFolderPath = cacheFolder.path
                 if let data = try? JSONEncoder().encode(saved) {
-                    UserDefaults.standard.set(data, forKey: Self.lastProjectDefaultsKey)
+                    await UserDefaults.standard.set(data, forKey: Self.lastProjectDefaultsKey)
                 }
             } catch {
                 // Extraction/caching failed; leave saved metadata as-is
@@ -144,13 +144,6 @@ final class WallpaperDesktopPlayer: ObservableObject {
 
     /// Attempt to restore the last-saved desktop wallpaper. No-op on failure.
     func restoreLastActiveProject() async {
-        struct Saved: Codable {
-            let rootPath: String
-            let packagePath: String?
-            let projectFile: String?
-            let cachedFolderPath: String?
-        }
-
         guard let data = UserDefaults.standard.data(forKey: Self.lastProjectDefaultsKey),
             let saved = try? JSONDecoder().decode(Saved.self, from: data)
         else { return }
