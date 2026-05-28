@@ -20,6 +20,7 @@ Scratch/
 .build/
 Packages/
 Package.resolved
+buildServer.json
 
 # CocoaPods
 Pods/

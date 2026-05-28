@@ -492,7 +492,7 @@ private struct WorkshopItemCard: View {
                         showingError = true
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
 
                 if let firstPKG = item.pkgFiles.first {
                     Button(opening ? "Opening…" : "Open") {
@@ -528,21 +528,19 @@ private struct WorkshopItemCard: View {
                             }
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .disabled(opening)
                 } else {
-                    Text("No .pkg found")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                    
                 }
-                Spacer(minLength: 0)
-            }
+            
 
-            HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                Button("Reveal") {
+            
+                Button() {
                     print("[WorkshopManager] Reveal button clicked for: \(item.folderURL.path)")
                     NSWorkspace.shared.activateFileViewerSelecting([item.folderURL])
+                } label: {
+                    Image(systemName: "folder")
                 }
                 Button(role: .destructive) {
                     print(
