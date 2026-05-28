@@ -1,6 +1,10 @@
 import AppKit
 import Combine
 import Foundation
+import WebKit
+import ObjectiveC
+
+private var wkScrapeHandlersKey: UInt8 = 0
 
 @MainActor
 class SteamCMDManager: ObservableObject {
@@ -56,6 +60,8 @@ class SteamCMDManager: ObservableObject {
             objectWillChange.send()
         }
     }
+
+    
 
     // Computed default base path for app installations.
     private var defaultAppInstallRootBase: URL {
@@ -120,6 +126,8 @@ class SteamCMDManager: ObservableObject {
             if FileManager.default.fileExists(atPath: url.path) { selectedAssetRoot = url }
         }
         defaultWallpaperAssetRoot = DefaultWallpaperAssetSettings.selectedRoot
+
+        
 
         checkLoginStatus()
     }
@@ -473,45 +481,116 @@ class SteamCMDManager: ObservableObject {
             username = savedUser
         }
 
-        // Require either an existing login or a username to attempt login.
-        guard isLoggedIn || !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+       if !isLoggedIn, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try await loginWithCachedCredentials(username: username)
+        }
+
+        guard isLoggedIn, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw SteamCMDError.notLoggedIn
         }
 
         isDownloading = true
-        downloadProgress = "Downloading subscribed Wallpaper Engine items..."
+        downloadProgress = "Updating subscribed Wallpaper Engine items (scraper)..."
         defer { isDownloading = false }
 
         try prepareSteamCMD()
 
-        let arguments: [String]
-        if isLoggedIn {
-            arguments = [
-                "+@NoPromptForPassword", "1",
-                "+@sSteamCmdForcePlatformType windows",
-                "+app_update", workshopAppID, "validate",
-                "+quit",
-            ]
+        // Use the embedded WKWebView scraper as the sole method to discover
+        // subscribed workshop item IDs. The scraper requires the user to be
+        // logged into Steam in the embedded web view session.
+        downloadProgress = "Scraping subscribed items from Steam Workshop..."
+        let itemIDs: [String]
+        do {
+            itemIDs = try await scrapeSubscribedWorkshopItemIDsUsingWebView(appID: workshopAppID)
+        } catch {
+            print("[SteamCMDManager] Scraper failed: \(error.localizedDescription)")
+            downloadProgress = "Failed to scrape subscriptions: \(error.localizedDescription)"
+            NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
+            return
+        }
+
+        if itemIDs.isEmpty {
+            downloadProgress = "No subscribed items found via scraper"
+            NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
+            return
+        }
+
+        // Validate IDs and batch them so we only invoke steamcmd a few times
+        let idOnlyPattern = "^\\d{6,20}$"
+        var validIDs: [String] = []
+        for itemID in itemIDs {
+            if itemID.range(of: idOnlyPattern, options: .regularExpression) == nil {
+                print("[SteamCMDManager] Skipping invalid item id: \(itemID)")
+                continue
+            }
+            validIDs.append(itemID)
+        }
+
+        if validIDs.isEmpty {
+            downloadProgress = "No valid subscribed items to download"
+            NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
+            return
+        }
+
+        // Filter out IDs that already exist in the local Steam workshop content
+        let fm = FileManager.default
+        let steamWorkshopBase = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library")
+            .appendingPathComponent("Application Support")
+            .appendingPathComponent("Steam")
+            .appendingPathComponent("steamapps")
+            .appendingPathComponent("workshop")
+            .appendingPathComponent("content")
+            .appendingPathComponent(workshopAppID)
+
+        var idsToDownload: [String] = []
+        var skipped = 0
+        for id in validIDs {
+            let p = steamWorkshopBase.appendingPathComponent(id).path
+            if fm.fileExists(atPath: p) {
+                skipped += 1
+                continue
+            }
+            idsToDownload.append(id)
+        }
+
+        if !idsToDownload.isEmpty {
+            if skipped > 0 {
+                downloadProgress = "Skipping \(skipped) already-downloaded items"
+            }
         } else {
-            arguments = [
-                "+@NoPromptForPassword", "1",
-                "+login", username,
-                "+@sSteamCmdForcePlatformType windows",
-                "+app_update", workshopAppID, "validate",
-                "+quit",
-            ]
+            downloadProgress = skipped > 0 ? "All subscribed items already downloaded" : "No subscribed items to download"
+            NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
+            return
         }
 
-        let output = try runSteamCMD(arguments: arguments)
+        // Chunk size chosen to avoid extremely long command lines; tune if needed
+        let chunkSize = 50
+        for start in stride(from: 0, to: idsToDownload.count, by: chunkSize) {
+            let end = min(start + chunkSize, idsToDownload.count)
+            let chunk = Array(idsToDownload[start..<end])
 
-        if output.indicatesSteamLoginFailure {
-            isLoggedIn = false
-            throw SteamCMDError.loginFailed("Saved Steam login expired. Please sign in again.")
-        }
+            downloadProgress = "Downloading subscribed items \(start+1)-\(end) of \(idsToDownload.count)..."
 
-        if output.range(of: #"Error! App '?\d+'? state is 0x"#, options: .regularExpression) != nil
-        {
-            throw SteamCMDError.downloadFailed(output)
+            var args: [String] = []
+            args.append("+login"); args.append(username)
+            args.append("+@sSteamCmdForcePlatformType"); args.append("windows")
+
+            for id in chunk {
+                args.append("+workshop_download_item"); args.append(workshopAppID); args.append(id); args.append("validate")
+            }
+
+            args.append("+quit")
+
+            let output = try runSteamCMD(arguments: args)
+            if output.indicatesSteamLoginFailure {
+                isLoggedIn = false
+                throw SteamCMDError.loginFailed("Saved Steam login expired. Please sign in again.")
+            }
+
+            if output.range(of: #"Error! App '?\\d+'? state is 0x"#, options: .regularExpression) != nil {
+                throw SteamCMDError.downloadFailed(output)
+            }
         }
 
         downloadProgress = "Subscriptions updated"
@@ -583,6 +662,456 @@ class SteamCMDManager: ObservableObject {
             remoteWorkshopCache[workshopID] = (nil, nil)
             return (nil, nil)
         }
+    }
+
+    func scrapeSubscribedWorkshopItemIDsUsingWebView(appID: String) async throws -> [String] {
+        // Must run on main actor because WKWebView is UI-related
+        let webpagePrefs = WKWebpagePreferences()
+        webpagePrefs.allowsContentJavaScript = true
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences = webpagePrefs
+        config.websiteDataStore = WKWebsiteDataStore.default()
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        // Use a common desktop UA to avoid mobile variants
+        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100 Safari/537.36"
+
+        // Helper to load a URL and wait until finished
+        class NavDelegate: NSObject, WKNavigationDelegate {
+            var finishedContinuation: CheckedContinuation<Void, Error>?
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                finishedContinuation?.resume()
+                finishedContinuation = nil
+            }
+            func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+                finishedContinuation?.resume(throwing: error)
+                finishedContinuation = nil
+            }
+            func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+                finishedContinuation?.resume(throwing: error)
+                finishedContinuation = nil
+            }
+        }
+
+        let delegate = NavDelegate()
+        webView.navigationDelegate = delegate
+
+        func loadURL(_ url: URL) async throws {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                delegate.finishedContinuation = cont
+                webView.load(URLRequest(url: url))
+            }
+        }
+
+        // JS snippet to extract items and last page number from the current DOM
+        // Use a raw Swift multiline string so backslashes (e.g. \1) are preserved verbatim.
+        let extractScript = #"""
+        (function() {
+            function getCurrSubscribed() {
+                const currElements = Array.from(document.querySelectorAll('.workshopItemSubscription, .workshopItem'));
+                const list = [];
+                for (const ele of currElements) {
+                    try {
+                        // Skip unsubscribed or hidden sections
+                        if (!ele.id) continue;
+                        if (/unsubscribed/i.test(ele.id)) continue;
+                        const style = window.getComputedStyle(ele);
+                        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) continue;
+
+                        // Prefer anchors that point to sharedfiles/filedetails
+                        const titleLink = ele.querySelector('a[href*="/sharedfiles/filedetails/"], a[href*="sharedfiles/filedetails"]') || ele.querySelector('a');
+
+                        const titleEle = ele.querySelector('.workshopItemTitle') || (titleLink ? titleLink : null);
+                        const thumbEle = ele.querySelector('.workshopItemPreviewImage img, .workshopItemPreviewImage, .workshopItemPreviewHolder img, img.workshopItemPreviewImage, .backgroundImg');
+
+                        const title = titleEle ? (titleEle.innerText || titleEle.textContent || '').trim() : '';
+                        const link = titleLink ? (titleLink.href || titleLink.getAttribute('href') || '') : '';
+
+                        let thumb = '';
+                        if (thumbEle) {
+                            if (thumbEle.tagName && thumbEle.tagName.toLowerCase() === 'img') {
+                                thumb = thumbEle.getAttribute('src') || thumbEle.src || thumbEle.getAttribute('data-src') || '';
+                            } else {
+                                const srcAttr = thumbEle.getAttribute && (thumbEle.getAttribute('src') || thumbEle.getAttribute('data-src'));
+                                if (srcAttr) thumb = srcAttr;
+                                else {
+                                    const bg = window.getComputedStyle(thumbEle).backgroundImage;
+                                    if (bg && bg !== 'none') {
+                                        const m = /^url\((['\"]?)(.*)\1\)$/.exec(bg);
+                                        if (m) thumb = m[2];
+                                    }
+                                }
+                            }
+                            thumb = thumb.replace(/\?.*/, '');
+                        }
+
+                        list.push({ title: title, link: link, thumb: thumb });
+                    } catch (e) { /* ignore */ }
+                }
+                return list;
+            }
+            function getLastPage() {
+                try {
+                    const paging = document.querySelector('.workshopBrowsePagingControls') || document.querySelector('.workshopBrowsePaging');
+                    if (!paging) return 1;
+                    const links = paging.querySelectorAll('.pagelink');
+                    if (!links || links.length === 0) {
+                        const cur = paging.querySelector('.page_current') || document.querySelector('.page_current');
+                        if (cur) {
+                            const n = parseInt((cur.innerText || cur.textContent || '').trim(), 10);
+                            return isNaN(n) ? 1 : n;
+                        }
+                        return 1;
+                    }
+                    const last = links[links.length - 1].innerText;
+                    const n = parseInt(last, 10);
+                    return isNaN(n) ? 1 : n;
+                } catch (e) { return 1; }
+            }
+            return { items: getCurrSubscribed(), lastPage: getLastPage() };
+        })();
+        """#
+
+        // Candidate URL patterns for the user's subscribed workshop pages
+        let basePatterns = [
+            "https://steamcommunity.com/workshop/myfiles/?appid=%@&p=%d&browsefilter=subscribed",
+            "https://steamcommunity.com/sharedfiles/myfiles/?appid=%@&p=%d",
+            "https://steamcommunity.com/app/%@/myworkshopfiles/?p=%d",
+            "https://steamcommunity.com/app/%@/workshop/?p=%d&browsefilter=subscribed",
+            "https://steamcommunity.com/workshop/browse/?appid=%@&p=%d&browsefilter=subscribed",
+        ]
+
+        // If we can find a SteamID64 for the current username, include profile-based patterns
+        var profilePatterns: [String] = []
+        var steamProfileID: String? = nil
+        if !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            steamProfileID = findSteamID64ForUsername(username)
+        }
+        if let sid = steamProfileID {
+            profilePatterns = [
+                "https://steamcommunity.com/profiles/%@/myworkshopfiles/?appid=%@&p=%d&browsefilter=mysubscriptions",
+                "https://steamcommunity.com/profiles/%@/myworkshopfiles?appid=%@&p=%d&browsefilter=mysubscriptions",
+                "https://steamcommunity.com/profiles/%@/myworkshopfiles/?appid=%@&p=%d",
+                "https://steamcommunity.com/profiles/%@/myworkshopfiles?appid=%@&p=%d",
+            ]
+        }
+
+        // Try patterns until one yields subscription items. We track whether the
+        // chosen pattern needs the profile ID as the first format parameter.
+        var chosenPatternTemplate: String? = nil
+        var chosenPatternIsProfile = false
+        var page1Result: (items: [[String: Any]], lastPage: Int)? = nil
+
+        func evaluateExtraction() async throws -> ([String: Any], Int)? {
+            // Wrap the extractor execution in a JS try/catch so evaluateJavaScript
+            // never raises a JS exception; instead we always return a JSON string
+            // with an optional __error field.
+            let jsToRun = "(function(){ try{ var r = " + extractScript + "; return JSON.stringify({ items: r.items, lastPage: r.lastPage, __error: null }); } catch(e) { return JSON.stringify({ items: [], lastPage: 1, __error: (e && (e.stack || e.toString())) }); } })();"
+
+            let jsonStr: String = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
+                webView.evaluateJavaScript(jsToRun) { result, error in
+                    if let err = error { cont.resume(throwing: err); return }
+                    if let s = result as? String { cont.resume(returning: s); return }
+                    if let obj = result {
+                        if JSONSerialization.isValidJSONObject(obj) {
+                            if let d = try? JSONSerialization.data(withJSONObject: obj, options: []), let s = String(data: d, encoding: .utf8) {
+                                cont.resume(returning: s); return
+                            }
+                        }
+                    }
+                    cont.resume(throwing: NSError(domain: "SteamCMDManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unexpected JS result"]))
+                }
+            }
+
+            if let data = jsonStr.data(using: .utf8), let obj = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
+                if let errText = obj["__error"] as? String, !errText.isEmpty {
+                    print("[SteamCMDManager] JS extractor error: \(errText)")
+                    throw SteamCMDError.downloadFailed("JavaScript error: \(errText)")
+                }
+                let last: Int
+                if let lp = obj["lastPage"] as? Int { last = lp }
+                else if let lps = obj["lastPage"] as? String, let n = Int(lps) { last = n }
+                else { last = 1 }
+                return (obj, last)
+            }
+            return nil
+        }
+
+        for pat in basePatterns {
+            let urlStr = String(format: pat, appID, 1)
+            guard let url = URL(string: urlStr) else { continue }
+            do {
+                try await loadURL(url)
+                if let (obj, last) = try await evaluateExtraction(), let items = obj["items"] as? [[String: Any]], !items.isEmpty {
+                    chosenPatternTemplate = pat
+                    chosenPatternIsProfile = false
+                    page1Result = (items: items, lastPage: last)
+                    break
+                }
+            } catch {
+                continue
+            }
+        }
+
+        if chosenPatternTemplate == nil {
+            for pat in profilePatterns {
+                guard let sid = steamProfileID else { break }
+                let urlStr = String(format: pat, sid, appID, 1)
+                guard let url = URL(string: urlStr) else { continue }
+                do {
+                    try await loadURL(url)
+                    if let (obj, last) = try await evaluateExtraction(), let items = obj["items"] as? [[String: Any]], !items.isEmpty {
+                        chosenPatternTemplate = pat
+                        chosenPatternIsProfile = true
+                        page1Result = (items: items, lastPage: last)
+                        break
+                    }
+                } catch {
+                    continue
+                }
+            }
+        }
+
+        var foundIDs: [String] = []
+
+        if let usedTemplate = chosenPatternTemplate {
+            // If we have page1Result, use it and iterate remaining pages
+            let lastPage = page1Result?.lastPage ?? 1
+            if let firstItems = page1Result?.items {
+                for item in firstItems {
+                    if let link = item["link"] as? String {
+                        if let id = try? parseWorkshopURL(link) { foundIDs.append(id) }
+                    }
+                }
+            }
+
+            if lastPage > 1 {
+                for p in 2...lastPage {
+                    let urlStr: String
+                    if chosenPatternIsProfile {
+                        guard let sid = steamProfileID else { continue }
+                        urlStr = String(format: usedTemplate, sid, appID, p)
+                    } else {
+                        urlStr = String(format: usedTemplate, appID, p)
+                    }
+
+                    guard let url = URL(string: urlStr) else { continue }
+                    do {
+                        try await loadURL(url)
+                        if let (obj, _) = try await evaluateExtraction(), let items = obj["items"] as? [[String: Any]] {
+                            for item in items {
+                                if let link = item["link"] as? String {
+                                    if let id = try? parseWorkshopURL(link) { foundIDs.append(id) }
+                                }
+                            }
+                        }
+                    } catch {
+                        print("[SteamCMDManager] Failed to load page \(p): \(error.localizedDescription)")
+                    }
+                }
+            }
+        } else {
+            // Could not automatically detect the subscriptions page in the embedded web view.
+            // Present an interactive window so the user can login/ensure the session is available
+            // to this WKWebView instance, then click "Scrape" to extract the items.
+            let itemsFromUser: [[String: Any]] = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[[String: Any]], Error>) in
+                var didResume = false
+                var cleanup: (() -> Void)? = nil
+                func resumeSuccess(_ v: [[String: Any]]) {
+                    if !didResume {
+                        didResume = true
+                        cleanup?()
+                        cont.resume(returning: v)
+                    }
+                }
+                func resumeError(_ err: Error) {
+                    if !didResume {
+                        didResume = true
+                        cleanup?()
+                        cont.resume(throwing: err)
+                    }
+                }
+
+                // Build a simple window containing the WKWebView and action buttons
+                let win = NSWindow(
+                    contentRect: NSRect(x: 0, y: 0, width: 980, height: 720),
+                    styleMask: [.titled, .closable, .resizable],
+                    backing: .buffered, defer: false)
+                win.title = "Sign in to Steam — Scrape Subscriptions"
+
+                guard let content = win.contentView else {
+                    resumeError(SteamCMDError.downloadFailed("Unable to create login window"))
+                    return
+                }
+
+                webView.frame = NSRect(x: 0, y: 40, width: content.bounds.width, height: content.bounds.height - 40)
+                webView.autoresizingMask = [.width, .height]
+                content.addSubview(webView)
+
+                let bar = NSView(frame: NSRect(x: 0, y: 0, width: content.bounds.width, height: 40))
+                bar.autoresizingMask = [.width, .minYMargin]
+                content.addSubview(bar)
+
+                let scrapeButton = NSButton(title: "Scrape", target: nil, action: nil)
+                scrapeButton.bezelStyle = .rounded
+                scrapeButton.frame = NSRect(x: content.bounds.width - 200, y: 5, width: 90, height: 30)
+                scrapeButton.autoresizingMask = [.minXMargin]
+
+                let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+                cancelButton.bezelStyle = .rounded
+                cancelButton.frame = NSRect(x: content.bounds.width - 100, y: 5, width: 90, height: 30)
+                cancelButton.autoresizingMask = [.minXMargin]
+
+                bar.addSubview(scrapeButton)
+                bar.addSubview(cancelButton)
+
+                // Load a sensible starting URL so the user can sign in if needed
+                let startURLString: String
+                if let sid = steamProfileID {
+                    startURLString = "https://steamcommunity.com/profiles/\(sid)/myworkshopfiles?appid=\(appID)&browsefilter=mysubscriptions"
+                } else {
+                    startURLString = String(format: basePatterns.first ?? "https://steamcommunity.com/workshop/myfiles/?appid=%@&p=%d&browsefilter=subscribed", appID, 1)
+                }
+                if let startURL = URL(string: startURLString) {
+                    webView.load(URLRequest(url: startURL))
+                }
+
+                class ButtonHandler: NSObject {
+                    let action: () -> Void
+                    init(_ action: @escaping () -> Void) { self.action = action }
+                    @objc func invoke(_ sender: Any?) { action() }
+                }
+
+                var strongRefs: [AnyObject] = []
+
+                let scrapeHandler = ButtonHandler {
+                    let jsToRun = "(function(){ try{ var r = " + extractScript + "; return JSON.stringify({ items: r.items, lastPage: r.lastPage, __error: null }); } catch(e) { return JSON.stringify({ items: [], lastPage: 1, __error: (e && (e.stack || e.toString())) }); } })();"
+                    webView.evaluateJavaScript(jsToRun) { result, error in
+                        if let err = error {
+                            resumeError(err)
+                            Task { @MainActor in win.close() }
+                            return
+                        }
+
+                        var jsonStr: String? = nil
+                        if let s = result as? String { jsonStr = s }
+                        else if let obj = result {
+                            if JSONSerialization.isValidJSONObject(obj) {
+                                if let d = try? JSONSerialization.data(withJSONObject: obj, options: []), let s = String(data: d, encoding: .utf8) {
+                                    jsonStr = s
+                                }
+                            }
+                        }
+
+                        guard let j = jsonStr, let data = j.data(using: .utf8) else {
+                            resumeError(SteamCMDError.downloadFailed("Failed to stringify scraped DOM"))
+                            Task { @MainActor in win.close() }
+                            return
+                        }
+
+                        if let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
+                            if let errText = obj["__error"] as? String, !errText.isEmpty {
+                                resumeError(SteamCMDError.downloadFailed("JavaScript error: \(errText)"))
+                                Task { @MainActor in win.close() }
+                                return
+                            }
+                            if let items = obj["items"] as? [[String: Any]] {
+                                resumeSuccess(items)
+                                Task { @MainActor in win.close() }
+                                return
+                            } else if let arr = obj["items"] as? [Any], let itemsArr = arr as? [[String: Any]] {
+                                resumeSuccess(itemsArr)
+                                Task { @MainActor in win.close() }
+                                return
+                            }
+                        }
+
+                        resumeError(SteamCMDError.downloadFailed("Unexpected scraped structure"))
+                        Task { @MainActor in win.close() }
+                    }
+                }
+
+                let cancelHandler = ButtonHandler {
+                    resumeError(SteamCMDError.downloadFailed("User cancelled login"))
+                    Task { @MainActor in win.close() }
+                }
+
+                strongRefs.append(scrapeHandler)
+                strongRefs.append(cancelHandler)
+
+                scrapeButton.target = scrapeHandler
+                scrapeButton.action = #selector(ButtonHandler.invoke(_:))
+                cancelButton.target = cancelHandler
+                cancelButton.action = #selector(ButtonHandler.invoke(_:))
+
+                class WinDelegate: NSObject, NSWindowDelegate {
+                    let onClose: () -> Void
+                    init(onClose: @escaping () -> Void) { self.onClose = onClose }
+                    func windowWillClose(_ notification: Notification) { onClose() }
+                }
+
+                let winDelegate = WinDelegate {
+                    resumeError(SteamCMDError.downloadFailed("Window closed"))
+                }
+                strongRefs.append(winDelegate)
+                win.delegate = winDelegate
+
+                // Retain handlers and delegate by associating them with the window
+                objc_setAssociatedObject(win, &wkScrapeHandlersKey, strongRefs as NSArray, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+                cleanup = {
+                    objc_setAssociatedObject(win, &wkScrapeHandlersKey, nil, .OBJC_ASSOCIATION_ASSIGN)
+                }
+
+                win.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+
+            // Convert extracted items into publishedfileids
+            for item in itemsFromUser {
+                if let link = item["link"] as? String {
+                    if let id = try? parseWorkshopURL(link) { foundIDs.append(id) }
+                }
+            }
+        }
+
+        // Deduplicate and return
+        let unique = Array(NSOrderedSet(array: foundIDs)) as? [String] ?? Array(Set(foundIDs))
+        return unique
+    }
+
+    func findSteamID64ForUsername(_ username: String) -> String? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let loginUsers = home
+            .appendingPathComponent("Library")
+            .appendingPathComponent("Application Support")
+            .appendingPathComponent("Steam")
+            .appendingPathComponent("config")
+            .appendingPathComponent("loginusers.vdf")
+
+        guard fm.fileExists(atPath: loginUsers.path), let data = try? Data(contentsOf: loginUsers), let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+
+        do {
+            let pattern = "\"(\\d{17,})\"\\s*\\{[^}]*?\"AccountName\"\\s*\"([^\"]+)\""
+            let re = try NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive])
+            let ns = text as NSString
+            let matches = re.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+            for m in matches {
+                if m.numberOfRanges >= 3 {
+                    let id = ns.substring(with: m.range(at: 1))
+                    let acct = ns.substring(with: m.range(at: 2))
+                    if acct.caseInsensitiveCompare(username) == .orderedSame || acct == username {
+                        return id
+                    }
+                }
+            }
+        } catch {
+            // ignore
+        }
+
+        return nil
     }
 
     func findPKGFiles(in directory: URL) throws -> [URL] {
@@ -700,18 +1229,16 @@ class SteamCMDManager: ObservableObject {
         try process.run()
 
         let handle = pipe.fileHandleForReading
-        var output = ""
+        let outputBuilder = NSMutableString()
         handle.readabilityHandler = { fileHandle in
             let data = fileHandle.availableData
             guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-            output += chunk
+            outputBuilder.append(chunk)
             print("[SteamCMD] \(chunk)", terminator: "")
 
             // Parse chunk lines and present friendlier progress messages to the UI
             Task { @MainActor in
-                let lines = chunk.components(separatedBy: "\n").map {
-                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                }.filter { !$0.isEmpty }
+                let lines = chunk.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 var lastFriendly: String? = nil
                 for line in lines {
                     let l = line.lowercased()
@@ -727,45 +1254,27 @@ class SteamCMDManager: ObservableObject {
                         friendly = "🔍 Verifying installation..."
                     } else if l.contains("loading steam api") {
                         friendly = "🔌 Loading Steam API..."
-                    } else if l.contains("logging in using cached credentials")
-                        || l.contains("using cached login")
-                    {
+                    } else if l.contains("logging in using cached credentials") || l.contains("using cached login") {
                         friendly = "🔐 Using saved Steam login..."
                     } else if l.contains("logging in user") {
                         friendly = "🔄 Authenticating with Steam..."
-                    } else if l.contains("waiting for client config") || l.contains("client config")
-                    {
+                    } else if l.contains("waiting for client config") || l.contains("client config") {
                         friendly = "⏳ Loading Steam configuration..."
                     } else if l.contains("waiting for user info") || l.contains("user info") {
                         friendly = "⏳ Retrieving user information..."
                     } else if l.contains("waiting for confirmation") {
                         friendly = "🔐 Waiting for Steam Guard confirmation..."
-                    } else if l.contains("update state") || l.contains("updating workshop items")
-                        || l.contains("preallocating") || l.contains("progress:")
-                    {
+                    } else if l.contains("update state") || l.contains("updating workshop items") || l.contains("preallocating") || l.contains("progress:") {
                         // Try to extract a numeric progress value
-                        if let regex = try? NSRegularExpression(
-                            pattern: "progress:\\s*([0-9]+(?:\\.[0-9]+)?)",
-                            options: [.caseInsensitive])
-                        {
+                        if let regex = try? NSRegularExpression(pattern: "progress:\\s*([0-9]+(?:\\.[0-9]+)?)", options: [.caseInsensitive]) {
                             let nsLine = line as NSString
-                            if let m = regex.firstMatch(
-                                in: line, options: [],
-                                range: NSRange(location: 0, length: nsLine.length)),
-                                m.numberOfRanges >= 2
-                            {
+                            if let m = regex.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)), m.numberOfRanges >= 2 {
                                 let p = nsLine.substring(with: m.range(at: 1))
                                 friendly = "⬇️ Updating Workshop items: \(p)%"
                             } else {
                                 // Fallback: try to find a bare percent number
-                                if let regex2 = try? NSRegularExpression(
-                                    pattern: "([0-9]{1,3}(?:\\.[0-9]+)?)\\s*%",
-                                    options: [.caseInsensitive]),
-                                    let m2 = regex2.firstMatch(
-                                        in: line, options: [],
-                                        range: NSRange(location: 0, length: nsLine.length)),
-                                    m2.numberOfRanges >= 2
-                                {
+                                if let regex2 = try? NSRegularExpression(pattern: "([0-9]{1,3}(?:\\.[0-9]+)?)\\s*%", options: [.caseInsensitive]),
+                                   let m2 = regex2.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)), m2.numberOfRanges >= 2 {
                                     let p2 = nsLine.substring(with: m2.range(at: 1))
                                     friendly = "⬇️ Updating Workshop items: \(p2)%"
                                 } else {
@@ -775,17 +1284,13 @@ class SteamCMDManager: ObservableObject {
                         } else {
                             friendly = "⬇️ Updating Workshop items..."
                         }
-                    } else if l.contains("success!") || l.contains("subscriptions updated")
-                        || l.contains("download complete") || l.contains("fully installed")
-                    {
+                    } else if l.contains("success!") || l.contains("subscriptions updated") || l.contains("download complete") || l.contains("fully installed") {
                         friendly = "✅ Subscriptions updated"
                     } else if l.contains("timed out") && l.contains("update") {
                         friendly = "⚠️ Update timed out waiting for update to start"
                     } else if l.contains("operation not permitted") {
                         friendly = "❌ Permission denied while running SteamCMD"
-                    } else if l.range(
-                        of: "error! app '?\\d+'? state is 0x", options: .regularExpression) != nil
-                    {
+                    } else if l.range(of: "error! app '?\\d+'? state is 0x", options: .regularExpression) != nil {
                         friendly = "❌ SteamCMD reported an app update error"
                     } else if !line.isEmpty {
                         // Default: show the raw line (trimmed)
@@ -806,9 +1311,11 @@ class SteamCMDManager: ObservableObject {
 
         let remainingData = handle.readDataToEndOfFile()
         if let remaining = String(data: remainingData, encoding: .utf8), !remaining.isEmpty {
-            output += remaining
+            outputBuilder.append(remaining)
             print("[SteamCMD] \(remaining)", terminator: "")
         }
+
+        let output = outputBuilder as String
 
         if process.terminationStatus != 0 {
             if output.contains("operation not permitted") {
@@ -884,8 +1391,7 @@ class SteamCMDManager: ObservableObject {
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
 
         // Use steamcmd's force platform setting to request Windows build.
-        // Build command: cd to steam directory, run steamcmd with force platform and force_install_dir
-        let escapedInstall = base.path.replacingOccurrences(of: "'", with: "'\\''")
+        // Build command: cd to steam directory and run steamcmd with force platform
         var cmd = "cd '\(steamDirectoryURL.path)' && ./\(steamCMDURL.lastPathComponent) "
         cmd += "+@sSteamCmdForcePlatformType \(forcePlatform) "
         // Use existing login state if possible; otherwise anonymous
