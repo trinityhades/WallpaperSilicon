@@ -31,24 +31,38 @@ struct ContentView: View {
     // Command palette items for quick keyboard-driven access
     private var commandItems: [CommandBar.CommandItem] {
         [
-            .init(title: "Open PKG…", subtitle: "Open a package (.pkg) to inspect", accelerator: "⌘O") {
+            .init(
+                title: "Open PKG…", subtitle: "Open a package (.pkg) to inspect", accelerator: "⌘O"
+            ) {
                 openPKGPicker()
             },
-            .init(title: "Play Wallpaper", subtitle: "Open current package in the player", accelerator: "Space") {
+            .init(
+                title: "Play Wallpaper", subtitle: "Open current package in the player",
+                accelerator: "Space"
+            ) {
                 playLoadedWallpaper()
             },
-            .init(title: "Set as Wallpaper", subtitle: "Apply the loaded wallpaper to the desktop", accelerator: "⌘S") {
+            .init(
+                title: "Set as Wallpaper", subtitle: "Apply the loaded wallpaper to the desktop",
+                accelerator: "⌘S"
+            ) {
                 setLoadedWallpaper()
             },
-            .init(title: "Export Package…", subtitle: "Export the loaded package contents", accelerator: "⌘E") {
+            .init(
+                title: "Export Package…", subtitle: "Export the loaded package contents",
+                accelerator: "⌘E"
+            ) {
                 showingExportPanel = true
             },
-            .init(title: "Wallpaper Settings…", subtitle: "Open desktop wallpaper controls", accelerator: "⌥⌘W") {
+            .init(
+                title: "Wallpaper Settings…", subtitle: "Open desktop wallpaper controls",
+                accelerator: "⌥⌘W"
+            ) {
                 showingWallpaperSettings = true
             },
             .init(title: "About", subtitle: "Open About window", accelerator: "⌘,") {
                 showingAbout = true
-            }
+            },
         ]
     }
 
@@ -75,8 +89,12 @@ struct ContentView: View {
                 .frame(width: 0, height: 0)
 
                 Color.brandSurface(colorScheme)
-                RadialGradient(gradient: Gradient(colors: [Color.brandAccent.opacity(0.05), Color.clear]), center: .topLeading, startRadius: 20, endRadius: 420)
-                RadialGradient(gradient: Gradient(colors: [Color.brandPrimary.opacity(0.03), Color.clear]), center: .bottomTrailing, startRadius: 30, endRadius: 700)
+                RadialGradient(
+                    gradient: Gradient(colors: [Color.brandAccent.opacity(0.05), Color.clear]),
+                    center: .topLeading, startRadius: 20, endRadius: 420)
+                RadialGradient(
+                    gradient: Gradient(colors: [Color.brandPrimary.opacity(0.03), Color.clear]),
+                    center: .bottomTrailing, startRadius: 30, endRadius: 700)
             }
         )
         .overlay {
@@ -456,7 +474,7 @@ private struct AppSidebar: View {
     private let items: [SidebarItem] = [
         SidebarItem(tab: .workshop, title: "Workshop", systemImage: "rectangle.grid.2x2"),
         SidebarItem(tab: .download, title: "Download", systemImage: "arrow.down.circle"),
-        SidebarItem(tab: .extractor, title: "Extractor", systemImage: "doc.zipper")
+        SidebarItem(tab: .extractor, title: "Extractor", systemImage: "doc.zipper"),
     ]
 
     var body: some View {
@@ -504,7 +522,10 @@ private struct CommandBar: View {
         let accelerator: String?
         let action: () -> Void
 
-        init(title: String, subtitle: String? = nil, accelerator: String? = nil, action: @escaping () -> Void) {
+        init(
+            title: String, subtitle: String? = nil, accelerator: String? = nil,
+            action: @escaping () -> Void
+        ) {
             self.title = title
             self.subtitle = subtitle
             self.accelerator = accelerator
@@ -517,7 +538,10 @@ private struct CommandBar: View {
     private var filtered: [CommandItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return items }
-        return items.filter { $0.title.localizedCaseInsensitiveContains(q) || ($0.subtitle?.localizedCaseInsensitiveContains(q) ?? false) }
+        return items.filter {
+            $0.title.localizedCaseInsensitiveContains(q)
+                || ($0.subtitle?.localizedCaseInsensitiveContains(q) ?? false)
+        }
     }
 
     var body: some View {
@@ -547,10 +571,14 @@ private struct CommandBar: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.title).font(.body)
-                                    if let s = item.subtitle { Text(s).font(.caption).foregroundColor(.secondary) }
+                                    if let s = item.subtitle {
+                                        Text(s).font(.caption).foregroundColor(.secondary)
+                                    }
                                 }
                                 Spacer()
-                                if let acc = item.accelerator { Text(acc).font(.caption).foregroundColor(.secondary) }
+                                if let acc = item.accelerator {
+                                    Text(acc).font(.caption).foregroundColor(.secondary)
+                                }
                             }
                             .padding(10)
                         }
@@ -565,7 +593,9 @@ private struct CommandBar: View {
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color.brandSurface(colorScheme).opacity(0.98))
-                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.5 : 0.06), radius: 12, x: 0, y: 6)
+                .shadow(
+                    color: Color.black.opacity(colorScheme == .dark ? 0.5 : 0.06), radius: 12, x: 0,
+                    y: 6)
         )
         .onAppear { focused = true }
     }
@@ -1403,7 +1433,8 @@ extension WorkshopDownloadView {
         appDownloadError = nil
         Task {
             do {
-                let dest = steamManager.effectiveAppInstallBase.appendingPathComponent("Wallpaper-Engine-Assets")
+                let dest = steamManager.effectiveAppInstallBase.appendingPathComponent(
+                    "Wallpaper-Engine-Assets")
                 try await steamManager.downloadAppAndExtractAssets(
                     appID: steamManager.workshopAppID, destination: dest)
                 NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)

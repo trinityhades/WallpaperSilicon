@@ -48,6 +48,6 @@ struct WallpaperExtractorApp: App {
                     ? "display" : "display.trianglebadge.exclamationmark")
         }
         .menuBarExtraStyle(.window)
-        
+
     }
 }

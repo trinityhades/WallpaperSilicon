@@ -1,5 +1,5 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
 /// Small helper view that exposes the hosting NSWindow to SwiftUI so we can customize
 /// the title bar and other window properties.
