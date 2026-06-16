@@ -63,13 +63,51 @@ final class WallpaperDesktopPlayer: ObservableObject {
         activeProject = project
         closeAllWindows()
 
-        // Match phosphene's per-display context strategy: one renderer per screen.
+        // Build per-screen project assignments. If the user has assigned a specific
+        // project path to a display, attempt to load it; otherwise fall back to
+        // the provided `project` for that screen.
+        var assignments: [(screen: NSScreen, project: WallpaperProject)] = []
         for screen in NSScreen.screens {
+            let screenID = WallpaperDisplayAssignments.shared.id(for: screen)
+            if let path = WallpaperDisplayAssignments.shared.projectPath(for: screen) {
+                let url = URL(fileURLWithPath: path)
+                do {
+                    let assignedProject: WallpaperProject
+                    if url.pathExtension.lowercased() == "pkg" {
+                        assignedProject = try WallpaperProjectLoader.loadProject(forPackage: url)
+                    } else {
+                        assignedProject = try WallpaperProjectLoader.loadProject(at: url)
+                    }
+                    assignments.append((screen: screen, project: assignedProject))
+                    print("[WallpaperDesktopPlayer] Loaded assigned project for screen id=\(screenID): \(path) -> projectID=\(assignedProject.id)")
+                    continue
+                } catch {
+                    // Fall through to use the default project on error
+                    print("[WallpaperDesktopPlayer] Failed to load assigned project for screen id=\(screenID): \(error)")
+                }
+            }
+            assignments.append((screen: screen, project: project))
+            print("[WallpaperDesktopPlayer] No assignment for screen id=\(screenID); using default project id=\(project.id)")
+        }
+
+        // Ensure audio is only played once for identical projects shown on
+        // multiple displays: mute subsequent instances of the same project.
+        var seenProjectIDs = Set<String>()
+        for (screen, assignedProject) in assignments {
+            let shouldMute = seenProjectIDs.contains(assignedProject.id)
+            if !seenProjectIDs.contains(assignedProject.id) {
+                seenProjectIDs.insert(assignedProject.id)
+            }
+
+            let screenID = WallpaperDisplayAssignments.shared.id(for: screen)
+            print("[WallpaperDesktopPlayer] Creating window for screen id=\(screenID) projectID=\(assignedProject.id) muted=\(shouldMute)")
+
             let contentView = WallpaperProjectPlayerView(
-                project: project,
+                project: assignedProject,
                 showChrome: false,
-                forceMuted: false,
-                scriptRuntime: sceneScriptRuntime
+                forceMuted: shouldMute,
+                scriptRuntime: sceneScriptRuntime,
+                displayID: WallpaperDisplayAssignments.shared.id(for: screen)
             )
             let hostingView = NSHostingView(rootView: contentView)
             let window = NSWindow(

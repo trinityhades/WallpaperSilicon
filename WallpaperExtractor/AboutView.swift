@@ -8,7 +8,7 @@ struct AboutView: View {
             // App Icon and Title
             Image(systemName: "photo.stack")
                 .font(.system(size: 60))
-                .foregroundColor(.blue)
+                .foregroundColor(.brandAccent)
 
             Text("Wallpaper Extractor")
                 .font(.title)
@@ -75,8 +75,8 @@ struct AboutView: View {
                     .font(.body)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 10)
-                    .background(Color.yellow)
-                    .foregroundColor(.black)
+                    .background(Color.brandHighlight)
+                    .foregroundColor(.primary)
                     .cornerRadius(8)
                 }
                 .buttonStyle(.plain)
@@ -103,7 +103,7 @@ struct FeatureRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
-                .foregroundColor(.blue)
+                .foregroundColor(.brandAccent)
                 .frame(width: 20)
             Text(text)
                 .font(.body)

@@ -3,6 +3,13 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum AppTab: Int, CaseIterable, Identifiable, Hashable {
+    case workshop = 0
+    case download = 1
+    case extractor = 2
+    var id: Int { rawValue }
+}
+
 struct ContentView: View {
     @EnvironmentObject private var extractor: PackageExtractor
     @StateObject private var steamManager = SteamCMDManager()
@@ -13,37 +20,56 @@ struct ContentView: View {
     @State private var showingAbout = false
     @State private var showingWallpaperSettings = false
 
-    private enum Tab: Int, CaseIterable, Identifiable {
-        case workshop = 0, download = 1, extractor = 2
-        var id: Int { rawValue }
-    }
-    @State private var selectedTab: Tab = .workshop
+    @State private var selectedTab: AppTab = .workshop
 
     @State private var selectedNode: FileNode?
+    @State private var showCommandPalette: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var nsWindow: NSWindow? = nil
+    // If we can, we'll host the custom titlebar directly inside the native
+    // titlebar view (as an overlay NSHostingView) so it sits in the chrome
+    // without changing the window content layout.
+    @State private var titlebarHostingView: NSHostingView<CustomTitleBar>? = nil
+
+    // Command palette items for quick keyboard-driven access
+    private var commandItems: [CommandBar.CommandItem] {
+        [
+            .init(title: "Open PKG…", subtitle: "Open a package (.pkg) to inspect", accelerator: "⌘O") {
+                openPKGPicker()
+            },
+            .init(title: "Play Wallpaper", subtitle: "Open current package in the player", accelerator: "Space") {
+                playLoadedWallpaper()
+            },
+            .init(title: "Set as Wallpaper", subtitle: "Apply the loaded wallpaper to the desktop", accelerator: "⌘S") {
+                setLoadedWallpaper()
+            },
+            .init(title: "Export Package…", subtitle: "Export the loaded package contents", accelerator: "⌘E") {
+                showingExportPanel = true
+            },
+            .init(title: "Wallpaper Settings…", subtitle: "Open desktop wallpaper controls", accelerator: "⌥⌘W") {
+                showingWallpaperSettings = true
+            },
+            .init(title: "About", subtitle: "Open About window", accelerator: "⌘,") {
+                showingAbout = true
+            }
+        ]
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top tabs
-            HStack {
-                Picker("", selection: $selectedTab) {
-                    Text("Workshop").tag(Tab.workshop)
-                    Text("Download").tag(Tab.download)
-                    Text("Extractor").tag(Tab.extractor)
-                }
-                .pickerStyle(.segmented)
-                .frame(minWidth: 280, idealWidth: 360)
-
-                Spacer()
-            }
-            .padding(8)
-            Divider()
+            // The custom titlebar is hosted directly in the native titlebar
+            // container. Render only a divider inside SwiftUI to separate
+            // chrome from content.
+            Divider().opacity(0.6)
 
             Group {
                 switch selectedTab {
                 case .workshop:
-                    WorkshopManagerView(steamManager: steamManager, onClose: { selectedTab = .extractor })
-                        .environmentObject(extractor)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    WorkshopManagerView(
+                        steamManager: steamManager, onClose: { selectedTab = .extractor }
+                    )
+                    .environmentObject(extractor)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 case .download:
                     WorkshopDownloadView(steamManager: steamManager) { error in
@@ -67,11 +93,13 @@ struct ContentView: View {
                                 Label("Play", systemImage: "play.rectangle")
                             }
                             .disabled(!extractor.canPlayLoadedWallpaper)
+                            .keyboardShortcut("p", modifiers: [.command])
 
                             Button(action: { setLoadedWallpaper() }) {
                                 Label("Set Wallpaper", systemImage: "display")
                             }
                             .disabled(!extractor.canPlayLoadedWallpaper)
+                            .keyboardShortcut("S", modifiers: [.command, .shift])
 
                             Spacer()
                         }
@@ -79,7 +107,7 @@ struct ContentView: View {
                         Divider()
 
                         HSplitView {
-                            // Sidebar: package contents tree
+                            // Left Sidebar: package contents tree (dense, keyboard-friendly)
                             VStack(alignment: .leading, spacing: 0) {
                                 ScrollView {
                                     if extractor.fileTree.isEmpty {
@@ -89,66 +117,155 @@ struct ContentView: View {
                                     } else {
                                         VStack(alignment: .leading, spacing: 2) {
                                             ForEach(extractor.fileTree) { root in
-                                                FileTreeView(node: root, selectedPath: $selectedNode, depth: 0)
+                                                FileTreeView(
+                                                    node: root, selectedPath: $selectedNode,
+                                                    depth: 0)
                                             }
                                         }
                                         .padding(.vertical, 4)
                                     }
                                 }
                             }
-                            .frame(minWidth: 580, idealWidth: 620)
+                            .frame(minWidth: 260, idealWidth: 320, maxWidth: 380)
                             .layoutPriority(1)
 
-                            // Detail: preview and file info
-                            if extractor.fileTree.isEmpty {
-                            } else {
-                                VStack(alignment: .leading) {
-                                    if extractor.isExtracting {
-                                        HStack(spacing: 12) {
-                                            ProgressView(value: extractor.extractionProgress)
-                                                .frame(width: 200)
-                                            Text(extractor.extractionMessage)
-                                                .foregroundColor(.secondary)
-                                        }
-                                        .padding([.top, .horizontal])
+                            // Center Canvas: preview and file info
+                            VStack(alignment: .leading) {
+                                if extractor.isExtracting {
+                                    HStack(spacing: 12) {
+                                        ProgressView(value: extractor.extractionProgress)
+                                            .frame(width: 200)
+                                        Text(extractor.extractionMessage)
+                                            .foregroundColor(.secondary)
                                     }
-                                    if let node = selectedNode {
-                                        HStack {
-                                            Text(node.path)
-                                                .padding()
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
+                                    .padding([.top, .horizontal])
+                                }
+
+                                if let node = selectedNode {
+                                    HStack {
+                                        Text(node.path)
+                                            .padding()
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .padding([.top, .horizontal])
+                                    Divider()
+                                    if !node.isDirectory {
+                                        PackageFilePreview(path: node.path)
+                                            .environmentObject(extractor)
+                                    } else {
+                                        Text("Folder contains \(node.children.count) item(s)")
+                                            .foregroundColor(.secondary)
+                                            .padding()
+                                    }
+                                    Spacer()
+                                } else {
+                                    VStack(spacing: 12) {
+                                        Text("Select a file or folder on the left")
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
+                            }
+                            .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
+
+                            // Right Inspector: contextual metadata and quick actions
+                            VStack(alignment: .leading, spacing: 12) {
+                                if let node = selectedNode {
+                                    HStack(alignment: .top) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(node.name)
+                                                .font(.headline)
+                                            Text(node.isDirectory ? "Folder" : "File")
+                                                .font(.caption)
                                                 .foregroundColor(.secondary)
-                                        }
-                                        .padding([.top, .horizontal])
-                                        Divider()
-                                        if !node.isDirectory {
-                                            PackageFilePreview(path: node.path)
-                                                .environmentObject(extractor)
-                                        } else {
-                                            Text("Folder contains \(node.children.count) item(s)")
-                                                .foregroundColor(.secondary)
-                                                .padding()
                                         }
                                         Spacer()
-                                    } else {
-                                        VStack(spacing: 12) {
-                                            Text("Select a file or folder on the left")
-                                                .foregroundColor(.secondary)
-                                        }
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                                     }
+
+                                    Divider()
+
+                                    GroupBox(label: Text("Metadata")) {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            if !node.isDirectory {
+                                                Text("Size: \(byteCount(node.size))")
+                                                    .font(.subheadline)
+                                            }
+                                            Text("Path")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                            Text(node.path)
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                                .lineLimit(3)
+                                                .truncationMode(.middle)
+                                        }
+                                        .padding(.vertical, 4)
+                                    }
+
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            // Reveal in Finder
+                                            if let url = try? extractor.temporaryRawFileURL(for: node.path) {
+                                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                                            }
+                                        } label: {
+                                            Label("Reveal", systemImage: "finder")
+                                        }
+                                        .controlSize(.small)
+
+                                        Button {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString(node.path, forType: .string)
+                                        } label: {
+                                            Label("Copy Path", systemImage: "doc.on.doc")
+                                        }
+                                        .controlSize(.small)
+
+                                        Spacer()
+                                    }
+
+                                    Spacer()
+                                } else {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("Inspector")
+                                            .font(.headline)
+                                        Text("Select an item to see metadata and quick actions.")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .padding()
+                                    Spacer()
                                 }
-                                .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
                             }
+                            .frame(minWidth: 260, idealWidth: 300, maxWidth: 360)
+                            .padding(.horizontal)
                         }
                     }
                 }
             }
         }
+        .ignoresSafeArea(.container, edges: .top)
+        .background(
+            ZStack {
+                // invisible zero-size accessor so we capture the NSWindow
+                // without inserting an NSView into the SwiftUI layout.
+                WindowAccessor { win in
+                    if nsWindow !== win {
+                        nsWindow = win
+                    }
+                }
+                .frame(width: 0, height: 0)
 
-        .sheet(isPresented: $showingExportPanel) {
+                Color.brandSurface(colorScheme)
+                RadialGradient(gradient: Gradient(colors: [Color.brandAccent.opacity(0.05), Color.clear]), center: .topLeading, startRadius: 20, endRadius: 420)
+                RadialGradient(gradient: Gradient(colors: [Color.brandPrimary.opacity(0.03), Color.clear]), center: .bottomTrailing, startRadius: 30, endRadius: 700)
+            }
+        )
+        .padding(.top, 8)
+            .sheet(isPresented: $showingExportPanel) {
             ExportOptionsSheet { destination, options in
                 do {
                     try extractor.export(to: destination, options: options)
@@ -170,6 +287,40 @@ struct ContentView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(alertMessage)
+        }
+        .onChange(of: nsWindow) { win in
+            // If we have a native NSWindow, try to insert a hosting view inside
+            // the titlebar area so our custom titlebar appears in the chrome
+            // without affecting content layout.
+            guard let win = win else { return }
+            if titlebarHostingView != nil { return }
+
+            // Locate the titlebar container (the close button's superview is
+            // the traffic light container; its superview is the titlebar area).
+            if let closeSuper = win.standardWindowButton(.closeButton)?.superview,
+               let titlebarContainer = closeSuper.superview {
+                let hosting = NSHostingView(rootView: CustomTitleBar(selectedTab: $selectedTab, inTitlebar: true))
+                hosting.translatesAutoresizingMaskIntoConstraints = false
+                // Insert above the traffic light container so our titlebar
+                // is visible and receives mouse events.
+                titlebarContainer.addSubview(hosting, positioned: .above, relativeTo: closeSuper)
+                // Constrain to the titlebar container so it sits in the chrome
+                // Avoid overlapping the traffic lights by anchoring to their
+                // trailing edge instead of the container leading edge.
+                hosting.leadingAnchor.constraint(equalTo: closeSuper.trailingAnchor, constant: 8).isActive = true
+                hosting.trailingAnchor.constraint(equalTo: titlebarContainer.trailingAnchor, constant: -12).isActive = true
+                hosting.centerYAnchor.constraint(equalTo: titlebarContainer.centerYAnchor).isActive = true
+                // Match native titlebar height
+                hosting.heightAnchor.constraint(equalToConstant: 32).isActive = true
+                titlebarHostingView = hosting
+                print("[Debug] installed titlebar hosting view in native chrome")
+                // Debug: list titlebarContainer subviews
+                for sub in titlebarContainer.subviews {
+                    print("[Debug] titlebarContainer subview: \(type(of: sub)) frame=\(sub.frame)")
+                }
+            } else {
+                print("[Debug] couldn't find titlebar container to host the titlebar")
+            }
         }
     }
 
@@ -267,8 +418,89 @@ struct ContentView: View {
     private func exportAll() {}
 }
 
+// Compact command palette used for keyboard-first global actions.
+private struct CommandBar: View {
+    @Binding var isPresented: Bool
+    @State private var query: String = ""
+    @FocusState private var focused: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    struct CommandItem: Identifiable {
+        let id = UUID()
+        let title: String
+        let subtitle: String?
+        let accelerator: String?
+        let action: () -> Void
+
+        init(title: String, subtitle: String? = nil, accelerator: String? = nil, action: @escaping () -> Void) {
+            self.title = title
+            self.subtitle = subtitle
+            self.accelerator = accelerator
+            self.action = action
+        }
+    }
+
+    let items: [CommandItem]
+
+    private var filtered: [CommandItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return items }
+        return items.filter { $0.title.localizedCaseInsensitiveContains(q) || ($0.subtitle?.localizedCaseInsensitiveContains(q) ?? false) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(.secondary)
+                TextField("Type a command or action", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14))
+                    .focused($focused)
+                Spacer()
+                Button("Esc") { isPresented = false }
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .controlSize(.small)
+            }
+            .padding(12)
+            Divider()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(filtered) { item in
+                        Button(action: {
+                            isPresented = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { item.action() }
+                        }) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title).font(.body)
+                                    if let s = item.subtitle { Text(s).font(.caption).foregroundColor(.secondary) }
+                                }
+                                Spacer()
+                                if let acc = item.accelerator { Text(acc).font(.caption).foregroundColor(.secondary) }
+                            }
+                            .padding(10)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+        }
+        .frame(width: 700, height: 320)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(Color.brandSurface(colorScheme).opacity(0.98))
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.5 : 0.06), radius: 12, x: 0, y: 6)
+        )
+        .padding(.horizontal, 36)
+        .onAppear { focused = true }
+    }
+}
+
 // Basic JSON syntax highlighter returning an AttributedString.
-fileprivate func highlightJSON(_ json: String) throws -> AttributedString {
+private func highlightJSON(_ json: String) throws -> AttributedString {
     let ns = json as NSString
     let fullRange = NSRange(location: 0, length: ns.length)
 
@@ -279,11 +511,11 @@ fileprivate func highlightJSON(_ json: String) throws -> AttributedString {
 
     // Patterns: strings, numbers, booleans/null, punctuation
     let patterns: [(String, NSColor)] = [
-        ("\\\"(\\\\\\.|[^\\\\\\\"])*\\\"(?=\\s*:)", NSColor.systemBlue), // keys
-        ("\\\"(\\\\\\.|[^\\\\\\\"])*\\\"", NSColor.systemRed), // strings
+        ("\\\"(\\\\\\.|[^\\\\\\\"])*\\\"(?=\\s*:)", NSColor.systemBlue),  // keys
+        ("\\\"(\\\\\\.|[^\\\\\\\"])*\\\"", NSColor.systemRed),  // strings
         ("\\b(true|false|null)\\b", NSColor.systemPurple),
         ("-?\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b", NSColor.systemOrange),
-        ("[\\{\\}\\[\\],:]", NSColor.secondaryLabelColor)
+        ("[\\{\\}\\[\\],:]", NSColor.secondaryLabelColor),
     ]
 
     for (pat, color) in patterns {
@@ -411,7 +643,7 @@ private struct ExportOptionsSheet: View {
             HStack {
                 Image(systemName: "square.and.arrow.down")
                     .font(.system(size: 34))
-                    .foregroundColor(.accentColor)
+                    .foregroundColor(.brandAccent)
                 Text("Export Options")
                     .font(.title2).bold()
             }
@@ -589,7 +821,7 @@ private struct FileRow: View {
         .padding(.vertical, 2)
         .padding(.horizontal, 4)
         .padding(.leading, CGFloat(depth * 16))
-        .background((selectedPath?.id == node.id) ? Color.accentColor.opacity(0.15) : Color.clear)
+        .background((selectedPath?.id == node.id) ? Color.brandPrimary.opacity(0.12) : Color.clear)
         .cornerRadius(6)
         .onDrag {
             guard !node.isDirectory else { return NSItemProvider() }
@@ -690,7 +922,7 @@ struct WorkshopDownloadView: View {
             HStack {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 40))
-                    .foregroundColor(.blue)
+                    .foregroundColor(.brandAccent)
                 Text("Steam Workshop Downloader")
                     .font(.title)
             }
@@ -722,7 +954,7 @@ struct WorkshopDownloadView: View {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 50))
-                        .foregroundColor(.orange)
+                        .foregroundColor(.brandHighlight)
                     Text("SteamCMD Not Found")
                         .font(.headline)
                     Text("Install SteamCMD or choose an existing steamcmd executable")
@@ -805,20 +1037,24 @@ struct WorkshopDownloadView: View {
                             if attemptedCachedLogin || loginError != nil {
                                 Toggle("Remember Me", isOn: $rememberMe)
                                     .toggleStyle(.checkbox)
-                                    .help("Stores credentials securely in Keychain on successful login")
+                                    .help(
+                                        "Stores credentials securely in Keychain on successful login"
+                                    )
                             }
-                            Button(attemptedCachedLogin || loginError != nil ? "Login" : "Continue") {
+                            Button(attemptedCachedLogin || loginError != nil ? "Login" : "Continue")
+                            {
                                 if attemptedCachedLogin || loginError != nil {
                                     submitLogin()
                                 } else {
                                     submitCachedLogin()
                                 }
                             }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(
-                                    username.isEmpty
-                                        || ((attemptedCachedLogin || loginError != nil)
-                                            && password.isEmpty))
+                            .buttonStyle(.borderedProminent)
+                            .disabled(
+                                username.isEmpty
+                                    || ((attemptedCachedLogin || loginError != nil)
+                                        && password.isEmpty)
+                            )
                         }
                     } else {
                         VStack(spacing: 12) {
@@ -861,7 +1097,7 @@ struct WorkshopDownloadView: View {
                             ForEach(foundPKGFiles, id: \.self) { pkgURL in
                                 HStack {
                                     Image(systemName: "doc.zipper")
-                                        .foregroundColor(.blue)
+                                        .foregroundColor(.brandAccent)
                                     Text(pkgURL.lastPathComponent)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
@@ -1082,32 +1318,26 @@ extension WorkshopDownloadView {
     }
 
     fileprivate func downloadWallpaperEngineAssets() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Choose Destination"
-        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Wallpaper-Engine-Assets")
+        // Don't prompt for a destination: steamcmd downloads to the configured
+        // app install base. Use a sane default destination for extracted assets
+        // if extraction is later enabled.
+        guard confirmOwnsWallpaperEngine else {
+            appDownloadError = "Please confirm you own Wallpaper Engine before downloading."
+            return
+        }
 
-        panel.begin { response in
-            guard response == .OK, let dest = panel.url else { return }
-            guard confirmOwnsWallpaperEngine else {
-                appDownloadError = "Please confirm you own Wallpaper Engine before downloading."
-                return
+        isDownloadingApp = true
+        appDownloadError = nil
+        Task {
+            do {
+                let dest = steamManager.effectiveAppInstallBase.appendingPathComponent("Wallpaper-Engine-Assets")
+                try await steamManager.downloadAppAndExtractAssets(
+                    appID: steamManager.workshopAppID, destination: dest)
+                NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
+            } catch {
+                appDownloadError = error.localizedDescription
             }
-            isDownloadingApp = true
-            appDownloadError = nil
-            Task {
-                do {
-                    try await steamManager.downloadAppAndExtractAssets(
-                        appID: steamManager.workshopAppID, destination: dest)
-                    NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
-                } catch {
-                    appDownloadError = error.localizedDescription
-                }
-                await MainActor.run { isDownloadingApp = false }
-            }
+            await MainActor.run { isDownloadingApp = false }
         }
     }
 }

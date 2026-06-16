@@ -4,10 +4,12 @@ import WebKit
 
 struct WorkshopManagerView: View {
     @ObservedObject var steamManager: SteamCMDManager
+    var compact: Bool = false
     @EnvironmentObject private var extractor: PackageExtractor
     @Environment(\.dismiss) private var dismiss
     @State private var items: [WorkshopItem] = []
     var onClose: (() -> Void)? = nil
+    var assignScreen: NSScreen? = nil
     @State private var search: String = ""
     @State private var sortMode: SortMode = .downloadNewest
     @State private var typeFilter: TypeFilter = .all
@@ -18,6 +20,7 @@ struct WorkshopManagerView: View {
     @State private var browserShowingError: Bool = false
     @State private var isUpdatingSubscriptions: Bool = false
     @State private var showFolderSettings: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
 
     enum SortMode: String, CaseIterable, Identifiable {
         case downloadNewest = "Download Date (Newest)"
@@ -47,7 +50,7 @@ struct WorkshopManagerView: View {
             HStack {
                 Image(systemName: "rectangle.grid.2x2.fill")
                     .font(.system(size: 28))
-                    .foregroundColor(.accentColor)
+                    .foregroundColor(.brandAccent)
                 Text("Workshop Items")
                     .font(.title2).bold()
                 Picker("", selection: $panelMode) {
@@ -58,12 +61,29 @@ struct WorkshopManagerView: View {
                 .pickerStyle(.segmented)
                 Spacer()
                 Button("Close") { requestClose() }
+                    .buttonStyle(.bordered)
+                    .tint(Color.brandPrimary.opacity(0.18))
             }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.brandSurface(colorScheme).opacity(0.98))
+                    .overlay(
+                        LinearGradient(
+                            gradient: Gradient(colors: [Color.brandAccent.opacity(0.04), Color.clear]),
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    )
+            )
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.brandPrimary.opacity(0.04)))
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.55 : 0.02), radius: 6, x: 0, y: 3)
 
             panelContent()
         }
-        .padding()
-        .frame(width: 1200, height: .infinity)
+        .padding(.horizontal)
+        .frame(width: compact ? 760 : 1200)
+        .frame(maxHeight: .infinity)
         .onAppear { loadItems() }
         .onReceive(NotificationCenter.default.publisher(for: .workshopItemsChanged)) { _ in
             loadItems()
@@ -272,17 +292,11 @@ struct WorkshopManagerView: View {
             } else {
                 ScrollView {
                     let filtered = applyFiltersAndSorting()
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.flexible(minimum: 0), spacing: 16),
-                            GridItem(.flexible(minimum: 0), spacing: 16),
-                            GridItem(.flexible(minimum: 0), spacing: 16),
-                            GridItem(.flexible(minimum: 0), spacing: 16)
-                        ],
-                        spacing: 16
-                    ) {
+                    let columnCount = compact ? 2 : 4
+                    let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 16), count: columnCount)
+                    LazyVGrid(columns: columns, spacing: 16) {
                         ForEach(filtered) { item in
-                            WorkshopItemCard(item: item, steamManager: steamManager, onClose: onClose)
+                            WorkshopItemCard(item: item, steamManager: steamManager, assignScreen: assignScreen, onClose: onClose)
                         }
                     }
                     .padding(.vertical, 8)
@@ -299,11 +313,13 @@ struct WorkshopManagerView: View {
                 browserSelectedURL = selected
             }
             .frame(maxWidth: .infinity, minHeight: 470, maxHeight: .infinity)
-            .background(Color(NSColor.textBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.brandSurface(colorScheme).opacity(0.98))
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.secondary.opacity(0.2))
+                    .stroke(Color.brandPrimary.opacity(0.04))
             )
 
             HStack {
@@ -423,6 +439,9 @@ struct WorkshopManagerView: View {
 private struct WorkshopItemCard: View {
     let item: WorkshopItem
     @ObservedObject var steamManager: SteamCMDManager
+    /// If non-nil, the card is shown in "assign" mode and will assign the
+    /// selected workshop item to this screen when the user taps Set/Assign.
+    var assignScreen: NSScreen? = nil
     @EnvironmentObject private var extractor: PackageExtractor
     @Environment(\.dismiss) private var dismiss
     /// Optional closure to call to request closing the parent manager when embedded
@@ -431,6 +450,7 @@ private struct WorkshopItemCard: View {
     @State private var opening: Bool = false
     @State private var errorMessage: String?
     @State private var showingError: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
 
     private func requestCloseLocal() {
         if let onClose = onClose {
@@ -454,17 +474,11 @@ private struct WorkshopItemCard: View {
                 HStack(spacing: 6) {
                     Text(item.typeTag)
                         .font(.caption)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.20))
-                        .cornerRadius(6)
+                        .tagStyle(.brandPrimary)
                     ForEach(extraTags, id: \.self) { tag in
                         Text(tag)
                             .font(.caption)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.15))
-                            .cornerRadius(6)
+                            .tagStyle(.brandAccent)
                     }
                 }
             }
@@ -483,13 +497,28 @@ private struct WorkshopItemCard: View {
                 }
                 .buttonStyle(.bordered)
 
-                Button("Set") {
-                    do {
-                        let project = try WallpaperProjectLoader.loadProject(at: item.folderURL)
-                        WallpaperDesktopPlayer.shared.start(project: project)
-                    } catch {
-                        errorMessage = error.localizedDescription
-                        showingError = true
+                Button(assignScreen != nil ? "Assign" : "Set") {
+                    if let screen = assignScreen {
+                        // Assign this workshop item to the given screen (persist path)
+                        let id = WallpaperDisplayAssignments.shared.id(for: screen)
+                        print("[WorkshopManager] Assigning workshop item to screen id=\(id) -> \(item.folderURL.path)")
+                        WallpaperDisplayAssignments.shared.setProjectPath(item.folderURL.path, for: screen)
+                        print("[WorkshopManager] Current assignments: \(WallpaperDisplayAssignments.shared.allAssignments())")
+                        // If wallpaper is active, restart to apply assignment
+                        if WallpaperDesktopPlayer.shared.isActive, let active = WallpaperDesktopPlayer.shared.activeProject {
+                            print("[WorkshopManager] Restarting desktop player to apply assignments")
+                            WallpaperDesktopPlayer.shared.start(project: active)
+                        }
+                        // Close the manager if embedded
+                        requestCloseLocal()
+                    } else {
+                        do {
+                            let project = try WallpaperProjectLoader.loadProject(at: item.folderURL)
+                            WallpaperDesktopPlayer.shared.start(project: project)
+                        } catch {
+                            errorMessage = error.localizedDescription
+                            showingError = true
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -572,9 +601,8 @@ private struct WorkshopItemCard: View {
             .contentShape(Rectangle())
             .zIndex(1)
         }
-        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.2)))
+        .cardStyle()
         .alert("Wallpaper Error", isPresented: $showingError) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -596,10 +624,10 @@ private struct WorkshopItemCard: View {
                         .frame(width: proxy.size.width, height: 140)
                 } else {
                     RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.secondary.opacity(0.1))
+                        .fill(Color.brandSurface(colorScheme).opacity(0.35))
                     Image(systemName: "photo")
                         .font(.system(size: 40))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(.brandPrimary)
                 }
             }
             .frame(width: proxy.size.width, height: 140)

@@ -1516,6 +1516,7 @@ struct SceneWallpaperPlayerView: View {
     let muted: Bool
     let showDebugUI: Bool
     let providedScriptRuntime: SceneScriptRuntime?
+    let displayID: String?
 
     @StateObject private var model = SceneWallpaperModel()
     @StateObject private var ownedScriptRuntime = SceneScriptRuntime()
@@ -1552,14 +1553,87 @@ struct SceneWallpaperPlayerView: View {
         SceneTextureSelectionMode.automatic.rawValue
     @State private var audioSettings = SceneAudioSettings()
 
+    private func intBinding(_ key: String, global: Binding<Int>) -> Binding<Int> {
+        Binding(
+            get: {
+                if let id = displayID,
+                   let raw = WallpaperDisplaySettings.shared.double(forKey: key, displayID: id) {
+                    return Int(raw)
+                }
+                return global.wrappedValue
+            },
+            set: { new in
+                if let id = displayID {
+                    WallpaperDisplaySettings.shared.setDouble(Double(new), forKey: key, displayID: id)
+                } else {
+                    global.wrappedValue = new
+                }
+            })
+    }
+
     init(
         project: WallpaperProject, muted: Bool, showDebugUI: Bool = true,
-        scriptRuntime: SceneScriptRuntime? = nil
+        scriptRuntime: SceneScriptRuntime? = nil,
+        displayID: String? = nil
     ) {
         self.project = project
         self.muted = muted
         self.showDebugUI = showDebugUI
         self.providedScriptRuntime = scriptRuntime
+        self.displayID = displayID
+    }
+
+    // Per-display value helpers — prefer per-display storage when available,
+    // otherwise fall back to the global AppStorage-backed value.
+    private func boolValue(_ key: String, global: Bool) -> Bool {
+        if let id = displayID, let v = WallpaperDisplaySettings.shared.bool(forKey: key, displayID: id) { return v }
+        return global
+    }
+
+    private func doubleValue(_ key: String, global: Double) -> Double {
+        if let id = displayID, let v = WallpaperDisplaySettings.shared.double(forKey: key, displayID: id) { return v }
+        return global
+    }
+
+    private func stringValue(_ key: String, global: String) -> String {
+        if let id = displayID, let v = WallpaperDisplaySettings.shared.string(forKey: key, displayID: id) { return v }
+        return global
+    }
+
+    private func boolBinding(_ key: String, global: Binding<Bool>) -> Binding<Bool> {
+        Binding(
+            get: { self.boolValue(key, global: global.wrappedValue) },
+            set: { new in
+                if let id = self.displayID {
+                    WallpaperDisplaySettings.shared.setBool(new, forKey: key, displayID: id)
+                } else {
+                    global.wrappedValue = new
+                }
+            })
+    }
+
+    private func doubleBinding(_ key: String, global: Binding<Double>) -> Binding<Double> {
+        Binding(
+            get: { self.doubleValue(key, global: global.wrappedValue) },
+            set: { new in
+                if let id = self.displayID {
+                    WallpaperDisplaySettings.shared.setDouble(new, forKey: key, displayID: id)
+                } else {
+                    global.wrappedValue = new
+                }
+            })
+    }
+
+    private func stringBinding(_ key: String, global: Binding<String>) -> Binding<String> {
+        Binding(
+            get: { self.stringValue(key, global: global.wrappedValue) },
+            set: { new in
+                if let id = self.displayID {
+                    WallpaperDisplaySettings.shared.setString(new, forKey: key, displayID: id)
+                } else {
+                    global.wrappedValue = new
+                }
+            })
     }
 
     var body: some View {
@@ -1583,28 +1657,28 @@ struct SceneWallpaperPlayerView: View {
             if showDebugUI {
                 SceneRenderDebugPanel(
                     isExpanded: $showingDebugPanel,
-                    showBaseContent: $showBaseContent,
-                    showEffectOverlays: $showEffectOverlays,
-                    showParticles: $showParticles,
-                    showHoverInspector: $showHoverInspector,
-                    showLayerLab: $showLayerLab,
-                    layerLabTargetID: $layerLabTargetID,
-                    layerLabEffectIndex: $layerLabEffectIndex,
-                    forceNormalBlend: $forceNormalBlend,
-                    overlayStrength: $overlayStrength,
-                    rayBlur: $rayBlur,
-                    cursorParallaxStrength: $cursorParallaxStrength,
-                    colorAdjustmentStrength: $colorAdjustmentStrength,
-                    textScale: $textScale,
-                    playbackSpeed: $playbackSpeed,
+                    showBaseContent: boolBinding("sceneRenderShowBaseContent", global: $showBaseContent),
+                    showEffectOverlays: boolBinding("sceneRenderShowEffectOverlays", global: $showEffectOverlays),
+                    showParticles: boolBinding("sceneRenderShowParticles", global: $showParticles),
+                    showHoverInspector: boolBinding("sceneRenderShowHoverInspector", global: $showHoverInspector),
+                    showLayerLab: boolBinding("sceneRenderShowLayerLab", global: $showLayerLab),
+                    layerLabTargetID: stringBinding("sceneRenderLayerLabTargetID", global: $layerLabTargetID),
+                    layerLabEffectIndex: intBinding("sceneRenderLayerLabEffectIndex", global: $layerLabEffectIndex),
+                    forceNormalBlend: boolBinding("sceneRenderForceNormalBlend", global: $forceNormalBlend),
+                    overlayStrength: doubleBinding("sceneRenderOverlayStrength", global: $overlayStrength),
+                    rayBlur: doubleBinding("sceneRenderRayBlur", global: $rayBlur),
+                    cursorParallaxStrength: doubleBinding("sceneRenderCursorParallaxStrength", global: $cursorParallaxStrength),
+                    colorAdjustmentStrength: doubleBinding("sceneRenderColorAdjustmentStrength", global: $colorAdjustmentStrength),
+                    textScale: doubleBinding("sceneRenderTextScale", global: $textScale),
+                    playbackSpeed: doubleBinding("sceneRenderPlaybackSpeed", global: $playbackSpeed),
                     wallpaperSchemeColor: wallpaperSchemeColorBinding,
                     wallpaperScaleMode: wallpaperScaleModeBinding,
-                    wallpaperPosition: $wallpaperPosition,
-                    wallpaperFlipHorizontally: $wallpaperFlipHorizontally,
+                    wallpaperPosition: doubleBinding("sceneRenderWallpaperPosition", global: $wallpaperPosition),
+                    wallpaperFlipHorizontally: boolBinding("sceneRenderWallpaperFlipHorizontally", global: $wallpaperFlipHorizontally),
                     wallpaperImageFilter: wallpaperImageFilterBinding,
-                    wallpaperShowColorOptions: $wallpaperShowColorOptions,
-                    enableDirectMetalShake: $enableDirectMetalShake,
-                    directMetalAnimationRate: $directMetalAnimationRate,
+                    wallpaperShowColorOptions: boolBinding("sceneRenderWallpaperShowColorOptions", global: $wallpaperShowColorOptions),
+                    enableDirectMetalShake: boolBinding("sceneRenderEnableDirectMetalShake", global: $enableDirectMetalShake),
+                    directMetalAnimationRate: doubleBinding("sceneRenderDirectMetalAnimationRate", global: $directMetalAnimationRate),
                     textureSelectionMode: textureSelectionModeBinding,
                     labLayerTargets: labLayerTargets,
                     audioSettings: $audioSettings,
@@ -1665,7 +1739,7 @@ struct SceneWallpaperPlayerView: View {
         if showDebugUI {
             return 30
         }
-        let requestedFrameRate = min(60, max(12, wallpaperFPS))
+        let requestedFrameRate = min(60, max(12, doubleValue("sceneRenderWallpaperFPS", global: wallpaperFPS)))
         return min(requestedFrameRate, normalPlaybackFrameCap)
     }
 
@@ -1693,24 +1767,41 @@ struct SceneWallpaperPlayerView: View {
 
     private var debugSettings: SceneRenderDebugSettings {
         let debugPanelExpanded = showDebugUI && showingDebugPanel
+        let showBase = boolValue("sceneRenderShowBaseContent", global: showBaseContent)
+        let showEffects = boolValue("sceneRenderShowEffectOverlays", global: showEffectOverlays)
+        let showParts = boolValue("sceneRenderShowParticles", global: showParticles)
+        let hover = debugPanelExpanded ? boolValue("sceneRenderShowHoverInspector", global: showHoverInspector) : false
+        let layerLab = debugPanelExpanded ? boolValue("sceneRenderShowLayerLab", global: showLayerLab) : false
+        let layerTarget = stringValue("sceneRenderLayerLabTargetID", global: layerLabTargetID)
+        let layerIndex = Int(doubleValue("sceneRenderLayerLabEffectIndex", global: Double(layerLabEffectIndex)))
+        let forceBlend = boolValue("sceneRenderForceNormalBlend", global: forceNormalBlend)
+        let overlay = doubleValue("sceneRenderOverlayStrength", global: overlayStrength)
+        let rBlur = doubleValue("sceneRenderRayBlur", global: rayBlur)
+        let parallax = doubleValue("sceneRenderCursorParallaxStrength", global: cursorParallaxStrength)
+        let colorAdj = doubleValue("sceneRenderColorAdjustmentStrength", global: colorAdjustmentStrength)
+        let tSize = doubleValue("sceneRenderTextScale", global: textScale)
+        let pSpeed = max(0, doubleValue("sceneRenderPlaybackSpeed", global: playbackSpeed))
+        let enableShake = boolValue("sceneRenderEnableDirectMetalShake", global: enableDirectMetalShake)
+        let shakeRate = clamp(doubleValue("sceneRenderDirectMetalAnimationRate", global: directMetalAnimationRate), 0.1, 2.0)
+
         return SceneRenderDebugSettings(
-            showBaseContent: showBaseContent,
-            showEffectOverlays: showEffectOverlays,
-            showParticles: showParticles,
-            showHoverInspector: debugPanelExpanded ? showHoverInspector : false,
-            showLayerLab: debugPanelExpanded ? showLayerLab : false,
-            layerLabTargetID: layerLabTargetID,
-            layerLabEffectIndex: layerLabEffectIndex,
-            forceNormalBlend: forceNormalBlend,
-            overlayStrength: overlayStrength,
-            rayBlur: rayBlur,
-            cursorParallaxStrength: cursorParallaxStrength,
-            colorAdjustmentStrength: colorAdjustmentStrength,
-            textScale: textScale,
-            playbackSpeed: max(0, playbackSpeed),
+            showBaseContent: showBase,
+            showEffectOverlays: showEffects,
+            showParticles: showParts,
+            showHoverInspector: hover,
+            showLayerLab: layerLab,
+            layerLabTargetID: layerTarget,
+            layerLabEffectIndex: layerIndex,
+            forceNormalBlend: forceBlend,
+            overlayStrength: overlay,
+            rayBlur: rBlur,
+            cursorParallaxStrength: parallax,
+            colorAdjustmentStrength: colorAdj,
+            textScale: tSize,
+            playbackSpeed: pSpeed,
             wallpaperProperties: wallpaperPropertySettings,
-            enableDirectMetalShake: enableDirectMetalShake,
-            directMetalAnimationRate: clamp(directMetalAnimationRate, 0.1, 2.0),
+            enableDirectMetalShake: enableShake,
+            directMetalAnimationRate: shakeRate,
             scriptRuntime: providedScriptRuntime ?? ownedScriptRuntime,
             effectTimingProfiler: effectTimingProfiler,
             frameTimingProfiler: frameTimingProfiler)
@@ -1727,13 +1818,20 @@ struct SceneWallpaperPlayerView: View {
     }
 
     private var textureSelectionMode: SceneTextureSelectionMode {
-        SceneTextureSelectionMode(rawValue: textureSelectionModeRaw) ?? .automatic
+        let raw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderTextureSelectionMode", displayID: $0) } ?? textureSelectionModeRaw
+        return SceneTextureSelectionMode(rawValue: raw) ?? .automatic
     }
 
     private var textureSelectionModeBinding: Binding<SceneTextureSelectionMode> {
         Binding(
             get: { textureSelectionMode },
-            set: { textureSelectionModeRaw = $0.rawValue })
+            set: { new in
+                if let id = displayID {
+                    WallpaperDisplaySettings.shared.setString(new.rawValue, forKey: "sceneRenderTextureSelectionMode", displayID: id)
+                } else {
+                    textureSelectionModeRaw = new.rawValue
+                }
+            })
     }
 
     private var wallpaperScaleMode: SceneWallpaperScaleMode {
@@ -1743,7 +1841,13 @@ struct SceneWallpaperPlayerView: View {
     private var wallpaperScaleModeBinding: Binding<SceneWallpaperScaleMode> {
         Binding(
             get: { wallpaperScaleMode },
-            set: { wallpaperScaleModeRaw = $0.rawValue })
+            set: { new in
+                if let id = displayID {
+                    WallpaperDisplaySettings.shared.setString(new.rawValue, forKey: "sceneRenderWallpaperScaleMode", displayID: id)
+                } else {
+                    wallpaperScaleModeRaw = new.rawValue
+                }
+            })
     }
 
     private var wallpaperImageFilter: SceneWallpaperImageFilter {
@@ -1753,23 +1857,45 @@ struct SceneWallpaperPlayerView: View {
     private var wallpaperImageFilterBinding: Binding<SceneWallpaperImageFilter> {
         Binding(
             get: { wallpaperImageFilter },
-            set: { wallpaperImageFilterRaw = $0.rawValue })
+            set: { new in
+                if let id = displayID {
+                    WallpaperDisplaySettings.shared.setString(new.rawValue, forKey: "sceneRenderWallpaperImageFilter", displayID: id)
+                } else {
+                    wallpaperImageFilterRaw = new.rawValue
+                }
+            })
     }
 
     private var wallpaperSchemeColorBinding: Binding<Color> {
         Binding(
-            get: { sceneColor(from: wallpaperSchemeColorRaw) },
-            set: { wallpaperSchemeColorRaw = sceneColorString(from: $0) })
+            get: {
+                let raw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperSchemeColor", displayID: $0) } ?? wallpaperSchemeColorRaw
+                return sceneColor(from: raw)
+            },
+            set: { new in
+                if let id = displayID {
+                    WallpaperDisplaySettings.shared.setString(sceneColorString(from: new), forKey: "sceneRenderWallpaperSchemeColor", displayID: id)
+                } else {
+                    wallpaperSchemeColorRaw = sceneColorString(from: new)
+                }
+            })
     }
 
     private var wallpaperPropertySettings: SceneWallpaperPropertySettings {
-        SceneWallpaperPropertySettings(
-            schemeColor: sceneColor(from: wallpaperSchemeColorRaw),
-            scaleMode: wallpaperScaleMode,
-            position: wallpaperPosition,
-            flipHorizontally: wallpaperFlipHorizontally,
-            imageFilter: wallpaperImageFilter,
-            showColorOptions: wallpaperShowColorOptions)
+        let schemeRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperSchemeColor", displayID: $0) } ?? wallpaperSchemeColorRaw
+        let scaleRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperScaleMode", displayID: $0) } ?? wallpaperScaleModeRaw
+        let positionVal = displayID.flatMap { WallpaperDisplaySettings.shared.double(forKey: "sceneRenderWallpaperPosition", displayID: $0) } ?? wallpaperPosition
+        let flipVal = displayID.flatMap { WallpaperDisplaySettings.shared.bool(forKey: "sceneRenderWallpaperFlipHorizontally", displayID: $0) } ?? wallpaperFlipHorizontally
+        let imageFilterRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperImageFilter", displayID: $0) } ?? wallpaperImageFilterRaw
+        let showColor = displayID.flatMap { WallpaperDisplaySettings.shared.bool(forKey: "sceneRenderWallpaperShowColorOptions", displayID: $0) } ?? wallpaperShowColorOptions
+
+        return SceneWallpaperPropertySettings(
+            schemeColor: sceneColor(from: schemeRaw),
+            scaleMode: (SceneWallpaperScaleMode(rawValue: scaleRaw) ?? .cover).normalizedForDisplay,
+            position: positionVal,
+            flipHorizontally: flipVal,
+            imageFilter: SceneWallpaperImageFilter(rawValue: imageFilterRaw) ?? .none,
+            showColorOptions: showColor)
     }
 
     private var reloadKey: String {
@@ -1799,29 +1925,33 @@ struct SceneWallpaperPlayerView: View {
     }
 
     private func resetDebugSettings() {
-        showBaseContent = true
-        showEffectOverlays = true
-        showParticles = true
-        showHoverInspector = false
-        showLayerLab = false
-        layerLabTargetID = ""
-        layerLabEffectIndex = 0
-        forceNormalBlend = false
-        overlayStrength = 0.4
-        rayBlur = 0.5
-        cursorParallaxStrength = 1.0
-        colorAdjustmentStrength = 0.35
-        textScale = 1.0
-        playbackSpeed = 1.0
-        wallpaperSchemeColorRaw = "0.12 0.08 1.0"
-        wallpaperScaleModeRaw = SceneWallpaperScaleMode.cover.rawValue
-        wallpaperPosition = 50
-        wallpaperFlipHorizontally = false
-        wallpaperImageFilterRaw = SceneWallpaperImageFilter.none.rawValue
-        wallpaperShowColorOptions = false
-        enableDirectMetalShake = true
-        directMetalAnimationRate = 0.45
-        textureSelectionModeRaw = SceneTextureSelectionMode.automatic.rawValue
+        if let id = displayID {
+            WallpaperDisplaySettings.shared.removeAll(for: id)
+        } else {
+            showBaseContent = true
+            showEffectOverlays = true
+            showParticles = true
+            showHoverInspector = false
+            showLayerLab = false
+            layerLabTargetID = ""
+            layerLabEffectIndex = 0
+            forceNormalBlend = false
+            overlayStrength = 0.4
+            rayBlur = 0.5
+            cursorParallaxStrength = 1.0
+            colorAdjustmentStrength = 0.35
+            textScale = 1.0
+            playbackSpeed = 1.0
+            wallpaperSchemeColorRaw = "0.12 0.08 1.0"
+            wallpaperScaleModeRaw = SceneWallpaperScaleMode.cover.rawValue
+            wallpaperPosition = 50
+            wallpaperFlipHorizontally = false
+            wallpaperImageFilterRaw = SceneWallpaperImageFilter.none.rawValue
+            wallpaperShowColorOptions = false
+            enableDirectMetalShake = true
+            directMetalAnimationRate = 0.45
+            textureSelectionModeRaw = SceneTextureSelectionMode.automatic.rawValue
+        }
         let runtime = providedScriptRuntime ?? ownedScriptRuntime
         runtime.enabled = true
         runtime.resetControlValues()

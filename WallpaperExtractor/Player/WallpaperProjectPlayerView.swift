@@ -11,6 +11,7 @@ struct WallpaperProjectPlayerView: View {
     let showChrome: Bool
     let forceMuted: Bool?
     let scriptRuntime: SceneScriptRuntime?
+    let displayID: String?
     @AppStorage("wallpaperPlayerMuted") private var muted = false
     @AppStorage("sceneRenderWallpaperSchemeColor") private var wallpaperSchemeColorRaw = "0.12 0.08 1.0"
     @AppStorage("sceneRenderWallpaperScaleMode") private var wallpaperScaleModeRaw =
@@ -25,12 +26,14 @@ struct WallpaperProjectPlayerView: View {
         project: WallpaperProject,
         showChrome: Bool = true,
         forceMuted: Bool? = nil,
-        scriptRuntime: SceneScriptRuntime? = nil
+        scriptRuntime: SceneScriptRuntime? = nil,
+        displayID: String? = nil
     ) {
         self.project = project
         self.showChrome = showChrome
         self.forceMuted = forceMuted
         self.scriptRuntime = scriptRuntime
+        self.displayID = displayID
     }
 
     var body: some View {
@@ -114,7 +117,8 @@ struct WallpaperProjectPlayerView: View {
                         project: project,
                         muted: effectiveMuted,
                         showDebugUI: showChrome,
-                        scriptRuntime: scriptRuntime
+                        scriptRuntime: scriptRuntime,
+                        displayID: displayID
                     )
                 case .preset:
                     WallpaperAlignedContent(
@@ -143,18 +147,29 @@ struct WallpaperProjectPlayerView: View {
     }
 
     private var effectiveMuted: Bool {
-        forceMuted ?? muted
+        if let forced = forceMuted { return forced }
+        if let id = displayID,
+           let per = WallpaperDisplaySettings.shared.bool(forKey: "wallpaperPlayerMuted", displayID: id) {
+            return per
+        }
+        return muted
     }
 
     private var wallpaperPropertySettings: SceneWallpaperPropertySettings {
-        SceneWallpaperPropertySettings(
-            schemeColor: wallpaperColor(from: wallpaperSchemeColorRaw),
-            scaleMode: (SceneWallpaperScaleMode(rawValue: wallpaperScaleModeRaw) ?? .cover)
-                .normalizedForDisplay,
-            position: wallpaperPosition,
-            flipHorizontally: wallpaperFlipHorizontally,
-            imageFilter: SceneWallpaperImageFilter(rawValue: wallpaperImageFilterRaw) ?? .none,
-            showColorOptions: wallpaperShowColorOptions)
+        let schemeRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperSchemeColor", displayID: $0) } ?? wallpaperSchemeColorRaw
+        let scaleRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperScaleMode", displayID: $0) } ?? wallpaperScaleModeRaw
+        let positionVal = displayID.flatMap { WallpaperDisplaySettings.shared.double(forKey: "sceneRenderWallpaperPosition", displayID: $0) } ?? wallpaperPosition
+        let flipVal = displayID.flatMap { WallpaperDisplaySettings.shared.bool(forKey: "sceneRenderWallpaperFlipHorizontally", displayID: $0) } ?? wallpaperFlipHorizontally
+        let imageFilterRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperImageFilter", displayID: $0) } ?? wallpaperImageFilterRaw
+        let showColor = displayID.flatMap { WallpaperDisplaySettings.shared.bool(forKey: "sceneRenderWallpaperShowColorOptions", displayID: $0) } ?? wallpaperShowColorOptions
+
+        return SceneWallpaperPropertySettings(
+            schemeColor: wallpaperColor(from: schemeRaw),
+            scaleMode: (SceneWallpaperScaleMode(rawValue: scaleRaw) ?? .cover).normalizedForDisplay,
+            position: positionVal,
+            flipHorizontally: flipVal,
+            imageFilter: SceneWallpaperImageFilter(rawValue: imageFilterRaw) ?? .none,
+            showColorOptions: showColor)
     }
 
     private func videoContentSize(for url: URL) -> CGSize {
