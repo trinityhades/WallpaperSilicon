@@ -17,20 +17,7 @@ struct WallpaperExtractorApp: App {
             ContentView()
                 .environmentObject(extractor)
                 .accentColor(.brandPrimary)
-                .frame(minWidth: 900, minHeight: 600)
-                // Insert an invisible accessor view to configure the NSWindow
-                .background(
-                    WindowAccessor { window in
-                        guard let window = window else { return }
-                        // Hide the window title text and make the titlebar transparent so
-                        // the content can provide its own chrome.
-                        window.titleVisibility = .hidden
-                        window.titlebarAppearsTransparent = true
-                        window.styleMask.insert(.fullSizeContentView)
-                        // Allow dragging by background so the user can move window from our custom header
-                        window.isMovableByWindowBackground = true
-                    }
-                )
+                .frame(minWidth: 680, minHeight: 480)
                 .onAppear {
                     // Cleanup temp directory once at launch
                     extractor.cleanupTemporaryRawDirectory()
@@ -45,6 +32,8 @@ struct WallpaperExtractorApp: App {
                     }
                 }
         }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1180, height: 760)
         .commands {
             AppCommands()
         }

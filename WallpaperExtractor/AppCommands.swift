@@ -7,6 +7,8 @@ extension Notification.Name {
 
 struct AppCommands: Commands {
     var body: some Commands {
+        SidebarCommands()
+
         CommandGroup(after: .appInfo) {
             Button("Command Palette…") {
                 NotificationCenter.default.post(name: .showCommandPalette, object: nil)

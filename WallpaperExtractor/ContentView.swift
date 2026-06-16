@@ -24,12 +24,9 @@ struct ContentView: View {
 
     @State private var selectedNode: FileNode?
     @State private var showCommandPalette: Bool = false
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @Environment(\.colorScheme) private var colorScheme
     @State private var nsWindow: NSWindow? = nil
-    // If we can, we'll host the custom titlebar directly inside the native
-    // titlebar view (as an overlay NSHostingView) so it sits in the chrome
-    // without changing the window content layout.
-    @State private var titlebarHostingView: NSHostingView<CustomTitleBar>? = nil
 
     // Command palette items for quick keyboard-driven access
     private var commandItems: [CommandBar.CommandItem] {
@@ -56,203 +53,21 @@ struct ContentView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // The custom titlebar is hosted directly in the native titlebar
-            // container. Render only a divider inside SwiftUI to separate
-            // chrome from content.
-            Divider().opacity(0.6)
-
-            Group {
-                switch selectedTab {
-                case .workshop:
-                    WorkshopManagerView(
-                        steamManager: steamManager, onClose: { selectedTab = .extractor }
-                    )
-                    .environmentObject(extractor)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                case .download:
-                    WorkshopDownloadView(steamManager: steamManager) { error in
-                        if let error = error {
-                            alertMessage = error.localizedDescription
-                            showingAlert = true
-                        }
-                    }
-                    .environmentObject(extractor)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                case .extractor:
-                    VStack(spacing: 0) {
-                        HStack {
-                            Button(action: { openPKGPicker() }) {
-                                Label("Open PKG…", systemImage: "folder")
-                            }
-                            .keyboardShortcut("o")
-
-                            Button(action: { playLoadedWallpaper() }) {
-                                Label("Play", systemImage: "play.rectangle")
-                            }
-                            .disabled(!extractor.canPlayLoadedWallpaper)
-                            .keyboardShortcut("p", modifiers: [.command])
-
-                            Button(action: { setLoadedWallpaper() }) {
-                                Label("Set Wallpaper", systemImage: "display")
-                            }
-                            .disabled(!extractor.canPlayLoadedWallpaper)
-                            .keyboardShortcut("S", modifiers: [.command, .shift])
-
-                            Spacer()
-                        }
-                        .padding(8)
-                        Divider()
-
-                        HSplitView {
-                            // Left Sidebar: package contents tree (dense, keyboard-friendly)
-                            VStack(alignment: .leading, spacing: 0) {
-                                ScrollView {
-                                    if extractor.fileTree.isEmpty {
-                                        Text("No package loaded")
-                                            .foregroundColor(.secondary)
-                                            .padding()
-                                    } else {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            ForEach(extractor.fileTree) { root in
-                                                FileTreeView(
-                                                    node: root, selectedPath: $selectedNode,
-                                                    depth: 0)
-                                            }
-                                        }
-                                        .padding(.vertical, 4)
-                                    }
-                                }
-                            }
-                            .frame(minWidth: 260, idealWidth: 320, maxWidth: 380)
-                            .layoutPriority(1)
-
-                            // Center Canvas: preview and file info
-                            VStack(alignment: .leading) {
-                                if extractor.isExtracting {
-                                    HStack(spacing: 12) {
-                                        ProgressView(value: extractor.extractionProgress)
-                                            .frame(width: 200)
-                                        Text(extractor.extractionMessage)
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .padding([.top, .horizontal])
-                                }
-
-                                if let node = selectedNode {
-                                    HStack {
-                                        Text(node.path)
-                                            .padding()
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .padding([.top, .horizontal])
-                                    Divider()
-                                    if !node.isDirectory {
-                                        PackageFilePreview(path: node.path)
-                                            .environmentObject(extractor)
-                                    } else {
-                                        Text("Folder contains \(node.children.count) item(s)")
-                                            .foregroundColor(.secondary)
-                                            .padding()
-                                    }
-                                    Spacer()
-                                } else {
-                                    VStack(spacing: 12) {
-                                        Text("Select a file or folder on the left")
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                }
-                            }
-                            .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
-
-                            // Right Inspector: contextual metadata and quick actions
-                            VStack(alignment: .leading, spacing: 12) {
-                                if let node = selectedNode {
-                                    HStack(alignment: .top) {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(node.name)
-                                                .font(.headline)
-                                            Text(node.isDirectory ? "Folder" : "File")
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                        }
-                                        Spacer()
-                                    }
-
-                                    Divider()
-
-                                    GroupBox(label: Text("Metadata")) {
-                                        VStack(alignment: .leading, spacing: 8) {
-                                            if !node.isDirectory {
-                                                Text("Size: \(byteCount(node.size))")
-                                                    .font(.subheadline)
-                                            }
-                                            Text("Path")
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                            Text(node.path)
-                                                .font(.caption)
-                                                .foregroundColor(.secondary)
-                                                .lineLimit(3)
-                                                .truncationMode(.middle)
-                                        }
-                                        .padding(.vertical, 4)
-                                    }
-
-                                    HStack(spacing: 8) {
-                                        Button {
-                                            // Reveal in Finder
-                                            if let url = try? extractor.temporaryRawFileURL(for: node.path) {
-                                                NSWorkspace.shared.activateFileViewerSelecting([url])
-                                            }
-                                        } label: {
-                                            Label("Reveal", systemImage: "finder")
-                                        }
-                                        .controlSize(.small)
-
-                                        Button {
-                                            NSPasteboard.general.clearContents()
-                                            NSPasteboard.general.setString(node.path, forType: .string)
-                                        } label: {
-                                            Label("Copy Path", systemImage: "doc.on.doc")
-                                        }
-                                        .controlSize(.small)
-
-                                        Spacer()
-                                    }
-
-                                    Spacer()
-                                } else {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text("Inspector")
-                                            .font(.headline)
-                                        Text("Select an item to see metadata and quick actions.")
-                                            .font(.caption)
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .padding()
-                                    Spacer()
-                                }
-                            }
-                            .frame(minWidth: 260, idealWidth: 300, maxWidth: 360)
-                            .padding(.horizontal)
-                        }
-                    }
-                }
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            AppSidebar(selectedTab: $selectedTab) {
+                showCommandPalette = true
             }
+            .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 280)
+        } detail: {
+            selectedTabContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .ignoresSafeArea(.container, edges: .top)
         .background(
             ZStack {
-                // invisible zero-size accessor so we capture the NSWindow
-                // without inserting an NSView into the SwiftUI layout.
                 WindowAccessor { win in
+                    if let win {
+                        WindowChrome.configure(win)
+                    }
                     if nsWindow !== win {
                         nsWindow = win
                     }
@@ -264,8 +79,24 @@ struct ContentView: View {
                 RadialGradient(gradient: Gradient(colors: [Color.brandPrimary.opacity(0.03), Color.clear]), center: .bottomTrailing, startRadius: 30, endRadius: 700)
             }
         )
-        .padding(.top, 8)
-            .sheet(isPresented: $showingExportPanel) {
+        .overlay {
+            if showCommandPalette {
+                ZStack {
+                    Color.black.opacity(colorScheme == .dark ? 0.28 : 0.12)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            showCommandPalette = false
+                        }
+
+                    CommandBar(isPresented: $showCommandPalette, items: commandItems)
+                        .frame(maxWidth: 700)
+                        .padding(.horizontal, 24)
+                        .transition(.scale(scale: 0.98).combined(with: .opacity))
+                }
+            }
+        }
+        .animation(.snappy(duration: 0.16), value: showCommandPalette)
+        .sheet(isPresented: $showingExportPanel) {
             ExportOptionsSheet { destination, options in
                 do {
                     try extractor.export(to: destination, options: options)
@@ -288,38 +119,230 @@ struct ContentView: View {
         } message: {
             Text(alertMessage)
         }
-        .onChange(of: nsWindow) { win in
-            // If we have a native NSWindow, try to insert a hosting view inside
-            // the titlebar area so our custom titlebar appears in the chrome
-            // without affecting content layout.
-            guard let win = win else { return }
-            if titlebarHostingView != nil { return }
+        .onReceive(NotificationCenter.default.publisher(for: .showCommandPalette)) { _ in
+            showCommandPalette = true
+        }
+    }
 
-            // Locate the titlebar container (the close button's superview is
-            // the traffic light container; its superview is the titlebar area).
-            if let closeSuper = win.standardWindowButton(.closeButton)?.superview,
-               let titlebarContainer = closeSuper.superview {
-                let hosting = NSHostingView(rootView: CustomTitleBar(selectedTab: $selectedTab, inTitlebar: true))
-                hosting.translatesAutoresizingMaskIntoConstraints = false
-                // Insert above the traffic light container so our titlebar
-                // is visible and receives mouse events.
-                titlebarContainer.addSubview(hosting, positioned: .above, relativeTo: closeSuper)
-                // Constrain to the titlebar container so it sits in the chrome
-                // Avoid overlapping the traffic lights by anchoring to their
-                // trailing edge instead of the container leading edge.
-                hosting.leadingAnchor.constraint(equalTo: closeSuper.trailingAnchor, constant: 8).isActive = true
-                hosting.trailingAnchor.constraint(equalTo: titlebarContainer.trailingAnchor, constant: -12).isActive = true
-                hosting.centerYAnchor.constraint(equalTo: titlebarContainer.centerYAnchor).isActive = true
-                // Match native titlebar height
-                hosting.heightAnchor.constraint(equalToConstant: 32).isActive = true
-                titlebarHostingView = hosting
-                print("[Debug] installed titlebar hosting view in native chrome")
-                // Debug: list titlebarContainer subviews
-                for sub in titlebarContainer.subviews {
-                    print("[Debug] titlebarContainer subview: \(type(of: sub)) frame=\(sub.frame)")
+    @ViewBuilder
+    private var selectedTabContent: some View {
+        switch selectedTab {
+        case .workshop:
+            WorkshopManagerView(
+                steamManager: steamManager,
+                onClose: { selectedTab = .extractor }
+            )
+            .environmentObject(extractor)
+
+        case .download:
+            WorkshopDownloadView(steamManager: steamManager) { error in
+                if let error = error {
+                    alertMessage = error.localizedDescription
+                    showingAlert = true
                 }
+            }
+            .environmentObject(extractor)
+
+        case .extractor:
+            extractorView
+        }
+    }
+
+    private var extractorView: some View {
+        GeometryReader { proxy in
+            VStack(spacing: 0) {
+                extractorToolbar
+                Divider()
+                extractorWorkspace(width: proxy.size.width)
+            }
+        }
+    }
+
+    private var extractorToolbar: some View {
+        HStack(spacing: 8) {
+            Button(action: { openPKGPicker() }) {
+                Label("Open PKG…", systemImage: "folder")
+            }
+            .keyboardShortcut("o")
+
+            Button(action: { playLoadedWallpaper() }) {
+                Label("Play", systemImage: "play.rectangle")
+            }
+            .disabled(!extractor.canPlayLoadedWallpaper)
+            .keyboardShortcut("p", modifiers: [.command])
+
+            Button(action: { setLoadedWallpaper() }) {
+                Label("Set Wallpaper", systemImage: "display")
+            }
+            .disabled(!extractor.canPlayLoadedWallpaper)
+            .keyboardShortcut("S", modifiers: [.command, .shift])
+
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private func extractorWorkspace(width: CGFloat) -> some View {
+        if width < 760 {
+            VStack(spacing: 0) {
+                fileTreePane
+                    .frame(height: max(160, min(260, width * 0.34)))
+                Divider()
+                previewPane
+            }
+        } else {
+            HSplitView {
+                fileTreePane
+                    .frame(minWidth: 180, idealWidth: 240, maxWidth: 320)
+                    .layoutPriority(1)
+
+                previewPane
+                    .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+
+                if width >= 980 {
+                    inspectorPane
+                        .frame(minWidth: 220, idealWidth: 260, maxWidth: 320)
+                        .padding(.horizontal)
+                }
+            }
+        }
+    }
+
+    private var fileTreePane: some View {
+        ScrollView {
+            if extractor.fileTree.isEmpty {
+                Text("No package loaded")
+                    .foregroundColor(.secondary)
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                print("[Debug] couldn't find titlebar container to host the titlebar")
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(extractor.fileTree) { root in
+                        FileTreeView(
+                            node: root,
+                            selectedPath: $selectedNode,
+                            depth: 0
+                        )
+                    }
+                }
+                .padding(8)
+            }
+        }
+    }
+
+    private var previewPane: some View {
+        VStack(alignment: .leading) {
+            if extractor.isExtracting {
+                HStack(spacing: 12) {
+                    ProgressView(value: extractor.extractionProgress)
+                        .frame(maxWidth: 200)
+                    Text(extractor.extractionMessage)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding([.top, .horizontal])
+            }
+
+            if let node = selectedNode {
+                HStack {
+                    Text(node.path)
+                        .padding()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .foregroundColor(.secondary)
+                }
+                .padding([.top, .horizontal])
+                Divider()
+                if !node.isDirectory {
+                    PackageFilePreview(path: node.path)
+                        .environmentObject(extractor)
+                } else {
+                    Text("Folder contains \(node.children.count) item(s)")
+                        .foregroundColor(.secondary)
+                        .padding()
+                }
+                Spacer()
+            } else {
+                VStack(spacing: 12) {
+                    Text("Select a file or folder on the left")
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var inspectorPane: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let node = selectedNode {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(node.name)
+                            .font(.headline)
+                        Text(node.isDirectory ? "Folder" : "File")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                }
+
+                Divider()
+
+                GroupBox(label: Text("Metadata")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !node.isDirectory {
+                            Text("Size: \(byteCount(node.size))")
+                                .font(.subheadline)
+                        }
+                        Text("Path")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Text(node.path)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(3)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        if let url = try? extractor.temporaryRawFileURL(for: node.path) {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                        }
+                    } label: {
+                        Label("Reveal", systemImage: "finder")
+                    }
+                    .controlSize(.small)
+
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(node.path, forType: .string)
+                    } label: {
+                        Label("Copy Path", systemImage: "doc.on.doc")
+                    }
+                    .controlSize(.small)
+
+                    Spacer()
+                }
+
+                Spacer()
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Inspector")
+                        .font(.headline)
+                    Text("Select an item to see metadata and quick actions.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding()
+                Spacer()
             }
         }
     }
@@ -418,6 +441,55 @@ struct ContentView: View {
     private func exportAll() {}
 }
 
+private struct AppSidebar: View {
+    @Binding var selectedTab: AppTab
+    let showCommandPalette: () -> Void
+
+    private struct SidebarItem: Identifiable {
+        let tab: AppTab
+        let title: String
+        let systemImage: String
+
+        var id: AppTab { tab }
+    }
+
+    private let items: [SidebarItem] = [
+        SidebarItem(tab: .workshop, title: "Workshop", systemImage: "rectangle.grid.2x2"),
+        SidebarItem(tab: .download, title: "Download", systemImage: "arrow.down.circle"),
+        SidebarItem(tab: .extractor, title: "Extractor", systemImage: "doc.zipper")
+    ]
+
+    var body: some View {
+        List(selection: $selectedTab) {
+            Section {
+                ForEach(items) { item in
+                    Label(item.title, systemImage: item.systemImage)
+                        .tag(item.tab)
+                }
+            }
+
+            Section {
+                Button(action: showCommandPalette) {
+                    Label("Quick Actions", systemImage: "command")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            HStack {
+                Text("Wallpaper Extractor")
+                    .font(.headline)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+            .padding(.top, 8)
+            .background(.clear)
+        }
+    }
+}
+
 // Compact command palette used for keyboard-first global actions.
 private struct CommandBar: View {
     @Binding var isPresented: Bool
@@ -488,13 +560,13 @@ private struct CommandBar: View {
                 .padding(.vertical, 6)
             }
         }
-        .frame(width: 700, height: 320)
+        .frame(maxWidth: .infinity)
+        .frame(height: 320)
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color.brandSurface(colorScheme).opacity(0.98))
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.5 : 0.06), radius: 12, x: 0, y: 6)
         )
-        .padding(.horizontal, 36)
         .onAppear { focused = true }
     }
 }
@@ -1086,7 +1158,7 @@ struct WorkshopDownloadView: View {
                     submitCachedLoginIfPossible()
                 }
                 .padding()
-                .frame(width: 450)
+                .frame(maxWidth: 520)
             } else if showingPKGPicker {
                 // PKG file picker (multiple PKG files found in workshop item)
                 VStack(alignment: .leading, spacing: 16) {
@@ -1127,7 +1199,7 @@ struct WorkshopDownloadView: View {
                     }
                 }
                 .padding()
-                .frame(width: 500)
+                .frame(maxWidth: 560)
             } else {
                 // Workshop URL input
                 VStack(alignment: .leading, spacing: 16) {
@@ -1232,12 +1304,13 @@ struct WorkshopDownloadView: View {
                     }
                 }
                 .padding()
-                .frame(width: 500)
+                .frame(maxWidth: 560)
             }
 
             Spacer()
         }
-        .frame(minWidth: 500, minHeight: 400)
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .fileImporter(
             isPresented: $showingSteamCMDPicker, allowedContentTypes: [.item],
             allowsMultipleSelection: false

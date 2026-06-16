@@ -8,6 +8,38 @@ private struct Saved: Codable {
     let packagePath: String?
     let projectFile: String?
     var cachedFolderPath: String?
+    var wasActive: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case rootPath
+        case packagePath
+        case projectFile
+        case cachedFolderPath
+        case wasActive
+    }
+
+    init(
+        rootPath: String,
+        packagePath: String?,
+        projectFile: String?,
+        cachedFolderPath: String?,
+        wasActive: Bool
+    ) {
+        self.rootPath = rootPath
+        self.packagePath = packagePath
+        self.projectFile = projectFile
+        self.cachedFolderPath = cachedFolderPath
+        self.wasActive = wasActive
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        rootPath = try container.decode(String.self, forKey: .rootPath)
+        packagePath = try container.decodeIfPresent(String.self, forKey: .packagePath)
+        projectFile = try container.decodeIfPresent(String.self, forKey: .projectFile)
+        cachedFolderPath = try container.decodeIfPresent(String.self, forKey: .cachedFolderPath)
+        wasActive = try container.decodeIfPresent(Bool.self, forKey: .wasActive) ?? true
+    }
 }
 
 @MainActor
@@ -59,6 +91,10 @@ final class WallpaperDesktopPlayer: ObservableObject {
     }
 
     func start(project: WallpaperProject) {
+        start(project: project, restoreState: nil)
+    }
+
+    private func start(project: WallpaperProject, restoreState: Saved?) {
         SceneMouseTracker.shared.start()
         activeProject = project
         closeAllWindows()
@@ -72,12 +108,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
             if let path = WallpaperDisplayAssignments.shared.projectPath(for: screen) {
                 let url = URL(fileURLWithPath: path)
                 do {
-                    let assignedProject: WallpaperProject
-                    if url.pathExtension.lowercased() == "pkg" {
-                        assignedProject = try WallpaperProjectLoader.loadProject(forPackage: url)
-                    } else {
-                        assignedProject = try WallpaperProjectLoader.loadProject(at: url)
-                    }
+                    let assignedProject = try loadProjectPreferringPersistentCache(at: url)
                     assignments.append((screen: screen, project: assignedProject))
                     print("[WallpaperDesktopPlayer] Loaded assigned project for screen id=\(screenID): \(path) -> projectID=\(assignedProject.id)")
                     continue
@@ -139,13 +170,18 @@ final class WallpaperDesktopPlayer: ObservableObject {
 
         isActive = !controllers.isEmpty
 
-        persistLastProject(project)
+        if let restoreState {
+            persistSavedProject(restoreState)
+        } else {
+            persistLastProject(project)
+        }
     }
 
     func stop() {
         activeProject = nil
         closeAllWindows()
         isActive = false
+        clearLastProject()
     }
 
     /// Persist the last-started desktop wallpaper so the app can restore it on next launch.
@@ -155,11 +191,10 @@ final class WallpaperDesktopPlayer: ObservableObject {
             rootPath: project.rootURL.path,
             packagePath: project.packageURL?.path,
             projectFile: project.projectFile,
-            cachedFolderPath: nil
+            cachedFolderPath: nil,
+            wasActive: true
         )
-        if let data = try? JSONEncoder().encode(saved) {
-            UserDefaults.standard.set(data, forKey: Self.lastProjectDefaultsKey)
-        }
+        persistSavedProject(saved)
 
         // If this project references a package, ensure a persistent extracted cache exists
         guard let packageURL = project.packageURL else { return }
@@ -170,9 +205,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
                 let cacheFolder = try await self.ensurePersistentCache(
                     for: project, packageURL: packageURL)
                 saved.cachedFolderPath = cacheFolder.path
-                if let data = try? JSONEncoder().encode(saved) {
-                    await UserDefaults.standard.set(data, forKey: Self.lastProjectDefaultsKey)
-                }
+                await self.persistSavedProject(saved)
             } catch {
                 // Extraction/caching failed; leave saved metadata as-is
                 print("[WallpaperDesktopPlayer] persistent cache creation failed: \(error)")
@@ -185,6 +218,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
         guard let data = UserDefaults.standard.data(forKey: Self.lastProjectDefaultsKey),
             let saved = try? JSONDecoder().decode(Saved.self, from: data)
         else { return }
+        guard saved.wasActive else { return }
 
         // Prefer a persistent cache folder if one exists (extracted copy from last run)
         if let cached = saved.cachedFolderPath,
@@ -193,7 +227,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
             let cachedURL = URL(fileURLWithPath: cached)
             do {
                 let project = try WallpaperProjectLoader.loadProject(at: cachedURL)
-                start(project: project)
+                start(project: project, restoreState: saved)
                 return
             } catch {
                 // fallthrough to other restore strategies
@@ -205,8 +239,8 @@ final class WallpaperDesktopPlayer: ObservableObject {
         {
             let pkgURL = URL(fileURLWithPath: packagePath)
             do {
-                let project = try WallpaperProjectLoader.loadProject(forPackage: pkgURL)
-                start(project: project)
+                let project = try loadProjectPreferringPersistentCache(at: pkgURL)
+                start(project: project, restoreState: saved)
                 return
             } catch {
                 // fallthrough to attempt folder-based restore
@@ -216,8 +250,8 @@ final class WallpaperDesktopPlayer: ObservableObject {
         if FileManager.default.fileExists(atPath: saved.rootPath) {
             let folderURL = URL(fileURLWithPath: saved.rootPath)
             do {
-                let project = try WallpaperProjectLoader.loadProject(at: folderURL)
-                start(project: project)
+                let project = try loadProjectPreferringPersistentCache(at: folderURL)
+                start(project: project, restoreState: saved)
                 return
             } catch {
                 return
@@ -298,6 +332,34 @@ final class WallpaperDesktopPlayer: ObservableObject {
         }
 
         return dest
+    }
+
+    private func loadProjectPreferringPersistentCache(at url: URL) throws -> WallpaperProject {
+        let project = try WallpaperProjectLoader.loadProject(at: url)
+        guard let packageURL = project.packageURL else {
+            return project
+        }
+
+        let cachedFolder = try cacheFolder(for: project)
+        guard FileManager.default.fileExists(atPath: cachedFolder.path) else {
+            return project
+        }
+
+        do {
+            return try WallpaperProjectLoader.loadProject(at: cachedFolder)
+        } catch {
+            print("[WallpaperDesktopPlayer] Failed to load persistent cache for \(packageURL.path): \(error)")
+            return project
+        }
+    }
+
+    private func persistSavedProject(_ saved: Saved) {
+        guard let data = try? JSONEncoder().encode(saved) else { return }
+        UserDefaults.standard.set(data, forKey: Self.lastProjectDefaultsKey)
+    }
+
+    private func clearLastProject() {
+        UserDefaults.standard.removeObject(forKey: Self.lastProjectDefaultsKey)
     }
 
     private func rebuildForActiveProject() {

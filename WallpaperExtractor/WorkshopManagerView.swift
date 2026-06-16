@@ -47,43 +47,13 @@ struct WorkshopManagerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Image(systemName: "rectangle.grid.2x2.fill")
-                    .font(.system(size: 28))
-                    .foregroundColor(.brandAccent)
-                Text("Workshop Items")
-                    .font(.title2).bold()
-                Picker("", selection: $panelMode) {
-                    ForEach(PanelMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                Spacer()
-                Button("Close") { requestClose() }
-                    .buttonStyle(.bordered)
-                    .tint(Color.brandPrimary.opacity(0.18))
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.brandSurface(colorScheme).opacity(0.98))
-                    .overlay(
-                        LinearGradient(
-                            gradient: Gradient(colors: [Color.brandAccent.opacity(0.04), Color.clear]),
-                            startPoint: .topLeading, endPoint: .bottomTrailing
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    )
-            )
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.brandPrimary.opacity(0.04)))
-            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.55 : 0.02), radius: 6, x: 0, y: 3)
+            header
 
             panelContent()
         }
-        .padding(.horizontal)
-        .frame(width: compact ? 760 : 1200)
-        .frame(maxHeight: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear { loadItems() }
         .onReceive(NotificationCenter.default.publisher(for: .workshopItemsChanged)) { _ in
             loadItems()
@@ -93,6 +63,50 @@ struct WorkshopManagerView: View {
         } message: {
             Text(browserErrorMessage ?? "Unknown error")
         }
+    }
+
+    private var header: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                title
+                panelModePicker
+                Spacer()
+                closeButton
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    title
+                    Spacer()
+                    closeButton
+                }
+                panelModePicker
+            }
+        }
+        .padding(.bottom, 4)
+    }
+
+    private var title: some View {
+        Label("Workshop Items", systemImage: "rectangle.grid.2x2.fill")
+            .font(.title2.weight(.semibold))
+            .foregroundStyle(.primary)
+    }
+
+    private var panelModePicker: some View {
+        Picker("", selection: $panelMode) {
+            ForEach(PanelMode.allCases) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .frame(maxWidth: 280)
+    }
+
+    private var closeButton: some View {
+        Button("Close") { requestClose() }
+            .buttonStyle(.bordered)
+            .tint(Color.brandPrimary.opacity(0.18))
     }
 
     private var workshopBaseURL: URL {
@@ -246,27 +260,7 @@ struct WorkshopManagerView: View {
                 .padding(.top, 4)
             }
 
-            HStack(spacing: 12) {
-                TextField("Search title or tag", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                Picker("Type", selection: $typeFilter) {
-                    ForEach(TypeFilter.allCases) { t in
-                        Text(t.rawValue).tag(t)
-                    }
-                }
-                .pickerStyle(.menu)
-                Picker("Sort", selection: $sortMode) {
-                    ForEach(SortMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
-                .pickerStyle(.menu)
-                Button("Refresh") { loadItems() }
-                Button(isUpdatingSubscriptions ? "Downloading..." : "Download Subscriptions") {
-                    syncSubscriptions()
-                }
-                .disabled(isUpdatingSubscriptions)
-            }
+            localFilterBar
 
             // Show SteamCMD progress while updating subscriptions
             if steamManager.isDownloading || isUpdatingSubscriptions {
@@ -292,8 +286,9 @@ struct WorkshopManagerView: View {
             } else {
                 ScrollView {
                     let filtered = applyFiltersAndSorting()
-                    let columnCount = compact ? 2 : 4
-                    let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 16), count: columnCount)
+                    let columns = [
+                        GridItem(.adaptive(minimum: compact ? 220 : 250, maximum: 380), spacing: 16)
+                    ]
                     LazyVGrid(columns: columns, spacing: 16) {
                         ForEach(filtered) { item in
                             WorkshopItemCard(item: item, steamManager: steamManager, assignScreen: assignScreen, onClose: onClose)
@@ -304,6 +299,65 @@ struct WorkshopManagerView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var localFilterBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                filterControls
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Search title or tag", text: $search)
+                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 8) {
+                    typePicker
+                    sortPicker
+                    refreshButton
+                    subscriptionsButton
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var filterControls: some View {
+        TextField("Search title or tag", text: $search)
+            .textFieldStyle(.roundedBorder)
+            .frame(minWidth: 180)
+        typePicker
+        sortPicker
+        refreshButton
+        subscriptionsButton
+    }
+
+    private var typePicker: some View {
+        Picker("Type", selection: $typeFilter) {
+            ForEach(TypeFilter.allCases) { t in
+                Text(t.rawValue).tag(t)
+            }
+        }
+        .pickerStyle(.menu)
+    }
+
+    private var sortPicker: some View {
+        Picker("Sort", selection: $sortMode) {
+            ForEach(SortMode.allCases) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .pickerStyle(.menu)
+    }
+
+    private var refreshButton: some View {
+        Button("Refresh") { loadItems() }
+    }
+
+    private var subscriptionsButton: some View {
+        Button(isUpdatingSubscriptions ? "Downloading..." : "Download Subscriptions") {
+            syncSubscriptions()
+        }
+        .disabled(isUpdatingSubscriptions)
     }
 
     @ViewBuilder
@@ -485,119 +539,7 @@ private struct WorkshopItemCard: View {
             .frame(height: 24)
             .allowsHitTesting(false)
 
-            HStack(spacing: 8) {
-                Button("Play") {
-                    do {
-                        let project = try WallpaperProjectLoader.loadProject(at: item.folderURL)
-                        WallpaperPlayerWindow.open(project: project)
-                    } catch {
-                        errorMessage = error.localizedDescription
-                        showingError = true
-                    }
-                }
-                .buttonStyle(.bordered)
-
-                Button(assignScreen != nil ? "Assign" : "Set") {
-                    if let screen = assignScreen {
-                        // Assign this workshop item to the given screen (persist path)
-                        let id = WallpaperDisplayAssignments.shared.id(for: screen)
-                        print("[WorkshopManager] Assigning workshop item to screen id=\(id) -> \(item.folderURL.path)")
-                        WallpaperDisplayAssignments.shared.setProjectPath(item.folderURL.path, for: screen)
-                        print("[WorkshopManager] Current assignments: \(WallpaperDisplayAssignments.shared.allAssignments())")
-                        // If wallpaper is active, restart to apply assignment
-                        if WallpaperDesktopPlayer.shared.isActive, let active = WallpaperDesktopPlayer.shared.activeProject {
-                            print("[WorkshopManager] Restarting desktop player to apply assignments")
-                            WallpaperDesktopPlayer.shared.start(project: active)
-                        }
-                        // Close the manager if embedded
-                        requestCloseLocal()
-                    } else {
-                        do {
-                            let project = try WallpaperProjectLoader.loadProject(at: item.folderURL)
-                            WallpaperDesktopPlayer.shared.start(project: project)
-                        } catch {
-                            errorMessage = error.localizedDescription
-                            showingError = true
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-
-                if let firstPKG = item.pkgFiles.first {
-                    Button(opening ? "Opening…" : "Open") {
-                        print("[WorkshopManager] Button clicked! opening=\(opening)")
-                        guard !opening else {
-                            print("[WorkshopManager] Already opening, ignoring click")
-                            return
-                        }
-                        opening = true
-                        print("[WorkshopManager] Set opening=true, PKG path: \(firstPKG.path)")
-                        print(
-                            "[WorkshopManager] PKG exists: \(FileManager.default.fileExists(atPath: firstPKG.path))"
-                        )
-                        Task {
-                            print("[WorkshopManager] Task started")
-                            do {
-                                print("[WorkshopManager] Calling extractPackage...")
-                                try await extractor.extractPackage(from: firstPKG)
-                                print("[WorkshopManager] Successfully extracted package")
-                                await MainActor.run {
-                                    print("[WorkshopManager] Dismissing view")
-                                    requestCloseLocal()
-                                }
-                            } catch {
-                                print(
-                                    "[WorkshopManager] Extraction failed: \(error.localizedDescription)"
-                                )
-                                await MainActor.run {
-                                    opening = false
-                                    errorMessage = error.localizedDescription
-                                    showingError = true
-                                }
-                            }
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(opening)
-                } else {
-                    
-                }
-
-                Button() {
-                    print("[WorkshopManager] Reveal button clicked for: \(item.folderURL.path)")
-                    NSWorkspace.shared.activateFileViewerSelecting([item.folderURL])
-                } label: {
-                    Image(systemName: "folder")
-                }
-                Button(role: .destructive) {
-                    print(
-                        "[WorkshopManager] Delete button clicked for: \(item.folderURL.lastPathComponent)"
-                    )
-                    confirmingDelete = true
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .help("Delete this workshop item (moves to Trash if possible)")
-                .alert("Delete Workshop Item?", isPresented: $confirmingDelete) {
-                    Button("Cancel", role: .cancel) {}
-                    Button("Delete", role: .destructive) {
-                        do {
-                            print("[WorkshopManager] Deleting item: \(item.folderURL.path)")
-                            try steamManager.deleteWorkshopItem(at: item.folderURL)
-                            NotificationCenter.default.post(
-                                name: .workshopItemsChanged, object: nil)
-                            print("[WorkshopManager] Successfully deleted item")
-                        } catch {
-                            print("[WorkshopManager] Delete failed: \(error.localizedDescription)")
-                            NSSound.beep()
-                        }
-                    }
-                } message: {
-                    Text(
-                        "This will remove the folder \(item.folderURL.lastPathComponent) and its contents."
-                    )
-                }
-            }
+            actionRow
             .contentShape(Rectangle())
             .zIndex(1)
         }
@@ -607,6 +549,143 @@ private struct WorkshopItemCard: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(errorMessage ?? "Unknown error")
+        }
+    }
+
+    private var actionRow: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                actionButtons
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    primaryButtons
+                }
+                HStack(spacing: 8) {
+                    secondaryButtons
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        primaryButtons
+        secondaryButtons
+    }
+
+    @ViewBuilder
+    private var primaryButtons: some View {
+        Button("Play") {
+            do {
+                let project = try WallpaperProjectLoader.loadProject(at: item.folderURL)
+                WallpaperPlayerWindow.open(project: project)
+            } catch {
+                errorMessage = error.localizedDescription
+                showingError = true
+            }
+        }
+        .buttonStyle(.bordered)
+
+        Button(assignScreen != nil ? "Assign" : "Set") {
+            if let screen = assignScreen {
+                let id = WallpaperDisplayAssignments.shared.id(for: screen)
+                print("[WorkshopManager] Assigning workshop item to screen id=\(id) -> \(item.folderURL.path)")
+                WallpaperDisplayAssignments.shared.setProjectPath(item.folderURL.path, for: screen)
+                print("[WorkshopManager] Current assignments: \(WallpaperDisplayAssignments.shared.allAssignments())")
+                if WallpaperDesktopPlayer.shared.isActive, let active = WallpaperDesktopPlayer.shared.activeProject {
+                    print("[WorkshopManager] Restarting desktop player to apply assignments")
+                    WallpaperDesktopPlayer.shared.start(project: active)
+                }
+                requestCloseLocal()
+            } else {
+                do {
+                    let project = try WallpaperProjectLoader.loadProject(at: item.folderURL)
+                    WallpaperDesktopPlayer.shared.start(project: project)
+                } catch {
+                    errorMessage = error.localizedDescription
+                    showingError = true
+                }
+            }
+        }
+        .buttonStyle(.borderedProminent)
+
+        if let firstPKG = item.pkgFiles.first {
+            Button(opening ? "Opening…" : "Open") {
+                print("[WorkshopManager] Button clicked! opening=\(opening)")
+                guard !opening else {
+                    print("[WorkshopManager] Already opening, ignoring click")
+                    return
+                }
+                opening = true
+                print("[WorkshopManager] Set opening=true, PKG path: \(firstPKG.path)")
+                print(
+                    "[WorkshopManager] PKG exists: \(FileManager.default.fileExists(atPath: firstPKG.path))"
+                )
+                Task {
+                    print("[WorkshopManager] Task started")
+                    do {
+                        print("[WorkshopManager] Calling extractPackage...")
+                        try await extractor.extractPackage(from: firstPKG)
+                        print("[WorkshopManager] Successfully extracted package")
+                        await MainActor.run {
+                            print("[WorkshopManager] Dismissing view")
+                            requestCloseLocal()
+                        }
+                    } catch {
+                        print(
+                            "[WorkshopManager] Extraction failed: \(error.localizedDescription)"
+                        )
+                        await MainActor.run {
+                            opening = false
+                            errorMessage = error.localizedDescription
+                            showingError = true
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.bordered)
+            .disabled(opening)
+        }
+    }
+
+    @ViewBuilder
+    private var secondaryButtons: some View {
+        Button {
+            print("[WorkshopManager] Reveal button clicked for: \(item.folderURL.path)")
+            NSWorkspace.shared.activateFileViewerSelecting([item.folderURL])
+        } label: {
+            Image(systemName: "folder")
+        }
+
+        Button(role: .destructive) {
+            print(
+                "[WorkshopManager] Delete button clicked for: \(item.folderURL.lastPathComponent)"
+            )
+            confirmingDelete = true
+        } label: {
+            Image(systemName: "trash")
+        }
+        .help("Delete this workshop item (moves to Trash if possible)")
+        .alert("Delete Workshop Item?", isPresented: $confirmingDelete) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) {
+                do {
+                    print("[WorkshopManager] Deleting item: \(item.folderURL.path)")
+                    try steamManager.deleteWorkshopItem(at: item.folderURL)
+                    NotificationCenter.default.post(
+                        name: .workshopItemsChanged, object: nil)
+                    print("[WorkshopManager] Successfully deleted item")
+                } catch {
+                    print("[WorkshopManager] Delete failed: \(error.localizedDescription)")
+                    NSSound.beep()
+                }
+            }
+        } message: {
+            Text(
+                "This will remove the folder \(item.folderURL.lastPathComponent) and its contents."
+            )
         }
     }
 
