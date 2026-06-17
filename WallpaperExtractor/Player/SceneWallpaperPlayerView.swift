@@ -818,6 +818,296 @@ struct SceneShaderPreprocessResult {
     let diagnostics: [String]
 }
 
+enum SceneShaderFamily: String, CaseIterable, Hashable {
+    case genericImage
+    case blend
+    case waterFlow
+    case water
+    case waterWaves
+    case waterRipple
+    case blur
+    case blurPrecise
+    case blurRadial
+    case motionBlur
+    case opacity
+    case shake
+    case vhs
+    case filmGrain
+    case foliage
+    case iris
+    case refraction
+    case xray
+    case godRays
+    case lightShafts
+    case caustics
+    case shimmer
+    case audioBar
+    case depthParallax
+    case localContrast
+    case tint
+    case fluidSimulation
+    case shine
+    case chromaticAberration
+    case scroll
+    case blendGradient
+    case colorKey
+    case fishEye
+    case edgeDetection
+    case cursorRipple
+    case skew
+    case rotate2D
+    case clouds
+    case fire
+    case glitter
+    case nitro
+    case perspective
+    case reflection
+    case swing
+    case transform
+    case twirl
+    case unsupported
+
+    var supportStatus: SceneShaderSupportStatus {
+        switch self {
+        case .unsupported:
+            return .unsupported(reason: "no native Metal mapping for shader family")
+        default:
+            return .nativeMapped(effectType: nativeEffectTypeName ?? rawValue)
+        }
+    }
+
+    var nativeEffectTypeName: String? {
+        switch self {
+        case .genericImage: return "genericImage"
+        case .blend: return "blend"
+        case .waterFlow, .water: return "water"
+        case .waterWaves: return "waterWaves"
+        case .waterRipple: return "waterRipple"
+        case .blur: return "blur"
+        case .blurPrecise: return "blurPrecise"
+        case .blurRadial: return "blurRadial"
+        case .motionBlur: return "motionBlur"
+        case .opacity: return "opacity"
+        case .shake: return "shake"
+        case .vhs: return "vhs"
+        case .filmGrain: return "filmGrain"
+        case .foliage: return "foliage"
+        case .iris: return "iris"
+        case .refraction: return "refraction"
+        case .xray: return "xray"
+        case .godRays: return "godRays"
+        case .lightShafts: return "lightShafts"
+        case .caustics: return "caustics"
+        case .shimmer: return "shimmer"
+        case .audioBar: return "audioBar"
+        case .depthParallax: return "depthParallax"
+        case .localContrast: return "contrast"
+        case .tint: return "tint"
+        case .fluidSimulation: return "fluidSimulation"
+        case .shine: return "shine"
+        case .chromaticAberration: return "chromatic"
+        case .scroll: return "scroll"
+        case .blendGradient: return "blendGradient"
+        case .colorKey: return "colorKey"
+        case .fishEye: return "fishEye"
+        case .edgeDetection: return "edgeDetection"
+        case .cursorRipple: return "cursorRipple"
+        case .skew: return "skew"
+        case .rotate2D: return "rotate2D"
+        case .clouds: return "clouds"
+        case .fire: return "fire"
+        case .glitter: return "glitter"
+        case .nitro: return "nitro"
+        case .perspective: return "perspective"
+        case .reflection: return "reflection"
+        case .swing: return "swing"
+        case .transform: return "transform"
+        case .twirl: return "twirl"
+        case .unsupported: return nil
+        }
+    }
+
+    var mslKind: SceneShaderMSLTranslation.Kind {
+        switch self {
+        case .genericImage: return .genericImage
+        case .blend, .blendGradient: return .blend
+        case .waterFlow: return .waterFlow
+        case .water, .waterWaves, .waterRipple: return .water
+        case .blur, .blurPrecise, .blurRadial, .motionBlur: return .blur
+        case .opacity: return .blend
+        case .shake: return .shake
+        case .vhs: return .vhs
+        case .filmGrain: return .vhs
+        case .foliage: return .foliage
+        case .iris: return .iris
+        case .refraction: return .refraction
+        case .xray: return .xray
+        case .godRays, .lightShafts: return .godRays
+        case .caustics: return .caustics
+        case .shimmer: return .shimmer
+        case .audioBar: return .audioBar
+        case .depthParallax: return .depthParallax
+        case .localContrast: return .localContrast
+        case .tint: return .tint
+        case .fluidSimulation: return .fluidSimulation
+        case .shine: return .shine
+        case .chromaticAberration, .colorKey: return .chromaticAberration
+        case .scroll: return .scroll
+        case .clouds: return .blend
+        case .fire, .glitter, .nitro, .perspective, .reflection, .swing, .transform, .twirl,
+            .fishEye, .edgeDetection, .cursorRipple, .skew, .rotate2D:
+            return .unsupported
+        case .unsupported:
+            return .unsupported
+        }
+    }
+
+    static func classify(shaderName: String, vertexGLSL: String, fragmentGLSL: String)
+        -> SceneShaderFamily
+    {
+        classify(
+            name: shaderName,
+            source: "\(vertexGLSL)\n\(fragmentGLSL)",
+            preferGenericImage: SceneShaderMSLTranslator.isGenericImagePair(
+                vertexGLSL: vertexGLSL,
+                fragmentGLSL: fragmentGLSL))
+    }
+
+    static func classify(name: String, source: String = "", preferGenericImage: Bool = false)
+        -> SceneShaderFamily
+    {
+        if preferGenericImage {
+            return .genericImage
+        }
+        let lowerName = name.lowercased()
+        let shaderBase = (lowerName as NSString).deletingPathExtension
+            .replacingOccurrences(of: "shaders/", with: "")
+        if ["generic", "generic2", "generic3", "generic4", "genericimage", "genericimage2",
+            "genericimage3", "genericimage4", "genericparticle", "genericropeparticle"].contains(shaderBase)
+        {
+            return .genericImage
+        }
+        let normalizedSource = source.lowercased()
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "\t", with: "")
+
+        if lowerName.contains("blendgradient") { return .blendGradient }
+        if lowerName.contains("colorkey") { return .colorKey }
+        if lowerName.contains("fisheye") { return .fishEye }
+        if lowerName.contains("edgedetection") || lowerName.contains("edge_detection") {
+            return .edgeDetection
+        }
+        if lowerName.contains("cursorripple") || lowerName.contains("cursor_ripple") {
+            return .cursorRipple
+        }
+        if lowerName.contains("waterwaves") { return .waterWaves }
+        if lowerName.contains("waterripple") { return .waterRipple }
+        if lowerName.contains("cloudmotion") || lowerName.contains("clouds") { return .clouds }
+        if lowerName.contains("fire") || lowerName.contains("ember") || lowerName.contains("flame") {
+            return .fire
+        }
+        if lowerName.contains("glitter") || lowerName.contains("sparkle") { return .glitter }
+        if lowerName.contains("motionblur") || lowerName.contains("motion_blur") {
+            return .motionBlur
+        }
+        if lowerName.contains("filmgrain") || lowerName.contains("film_grain") || lowerName.contains("grain") {
+            return .filmGrain
+        }
+        if lowerName.contains("opacity") || lowerName.contains("empty") { return .opacity }
+        if lowerName.contains("skew") { return .skew }
+        if lowerName.contains("spin") || lowerName.contains("rotate2d") { return .rotate2D }
+        if lowerName.contains("blurprecise") || lowerName.contains("blur_precise") {
+            return .blurPrecise
+        }
+        if lowerName.contains("blurradial") || lowerName.contains("radialblur") {
+            return .blurRadial
+        }
+        if lowerName.contains("nitro") { return .nitro }
+        if lowerName.contains("perspective") { return .perspective }
+        if lowerName.contains("reflection") || lowerName.contains("mirror") { return .reflection }
+        if lowerName.contains("swing") { return .swing }
+        if lowerName.contains("transform") { return .transform }
+        if lowerName.contains("twirl") { return .twirl }
+        if lowerName.contains("blend") { return .blend }
+        if lowerName.contains("scroll") { return .scroll }
+        if lowerName.contains("waterflow") || lowerName.contains("flow")
+            || normalizedSource.contains("flowmap")
+        {
+            return .waterFlow
+        }
+        if lowerName.contains("water") || normalizedSource.contains("ripplestrength") {
+            return .water
+        }
+        if lowerName.contains("caustics") { return .caustics }
+        if lowerName.contains("shimmer") { return .shimmer }
+        if lowerName.contains("audio") { return .audioBar }
+        if lowerName.contains("depthparallax") || lowerName.contains("topographic") {
+            return .depthParallax
+        }
+        if lowerName.contains("localcontrast") { return .localContrast }
+        if lowerName.contains("fluidsimulation") || lowerName.contains("fluid_simulation") {
+            return .fluidSimulation
+        }
+        if lowerName.contains("shine") { return .shine }
+        if lowerName.contains("chromatic") { return .chromaticAberration }
+        if lowerName.hasSuffix("/tint") || lowerName == "effects/tint" || lowerName.contains("/tint/") {
+            return .tint
+        }
+        if lowerName.contains("blur") || normalizedSource.contains("gaussian") { return .blur }
+        if lowerName.contains("sharpen") { return .blur }
+        if lowerName.contains("pulse") { return .blend }
+        if lowerName.contains("shake") { return .shake }
+        if lowerName.contains("vhs") { return .vhs }
+        if lowerName.contains("foliage") || lowerName.contains("leaf")
+            || normalizedSource.contains("foliage")
+        {
+            return .foliage
+        }
+        if lowerName.contains("iris") || normalizedSource.contains("saccade") { return .iris }
+        if lowerName.contains("refract") || lowerName.contains("refraction") {
+            return .refraction
+        }
+        if lowerName.contains("xray") { return .xray }
+        if lowerName.contains("god") || lowerName.contains("shaft") || normalizedSource.contains("ray") {
+            return .godRays
+        }
+        return .unsupported
+    }
+}
+
+enum SceneShaderSupportStatus {
+    case nativeMapped(effectType: String)
+    case sourceTranslated
+    case unsupported(reason: String)
+    case missingStage
+
+    var rawValue: String {
+        switch self {
+        case .nativeMapped:
+            return "native_mapped"
+        case .sourceTranslated:
+            return "source_translated"
+        case .unsupported:
+            return "unsupported"
+        case .missingStage:
+            return "missing_stage"
+        }
+    }
+
+    var diagnostic: String? {
+        switch self {
+        case .nativeMapped, .sourceTranslated:
+            return nil
+        case .unsupported(let reason):
+            return reason
+        case .missingStage:
+            return "missing vertex or fragment shader stage"
+        }
+    }
+}
+
 struct SceneShaderMSLTranslation {
     enum Kind: String {
         case genericImage
@@ -891,13 +1181,13 @@ enum SceneShaderMSLTranslator {
                 diagnostics: [])
         }
 
-        let family = classifyFamily(
+        let family = SceneShaderFamily.classify(
             shaderName: shaderName,
             vertexGLSL: vertexGLSL,
             fragmentGLSL: fragmentGLSL)
-        if family != .unsupported {
+        if family != .unsupported, family.mslKind != .unsupported {
             return SceneShaderMSLTranslation(
-                kind: family,
+                kind: family.mslKind,
                 vertexSource: nil,
                 fragmentSource: nil,
                 diagnostics: [])
@@ -922,7 +1212,7 @@ enum SceneShaderMSLTranslator {
             diagnostics: [])
     }
 
-    private static func isGenericImagePair(vertexGLSL: String, fragmentGLSL: String) -> Bool {
+    static func isGenericImagePair(vertexGLSL: String, fragmentGLSL: String) -> Bool {
         let normalizedVertex = normalize(vertexGLSL)
         let normalizedFragment = normalize(fragmentGLSL)
         let vertexPatternA = normalizedVertex.contains(
@@ -1012,98 +1302,6 @@ enum SceneShaderMSLTranslator {
         return filtered.isEmpty ? "shader_runtime" : filtered
     }
 
-    private static func classifyFamily(
-        shaderName: String,
-        vertexGLSL: String,
-        fragmentGLSL: String
-    ) -> SceneShaderMSLTranslation.Kind {
-        let lowerName = shaderName.lowercased()
-        let normalizedVertex = normalize(vertexGLSL)
-        let normalizedFragment = normalize(fragmentGLSL)
-
-        if lowerName.contains("blend") {
-            return .blend
-        }
-        if lowerName.contains("scroll") {
-            return .scroll
-        }
-        if lowerName.contains("cloud") {
-            return .blend
-        }
-        if lowerName.contains("waterflow") || lowerName.contains("flow")
-            || normalizedFragment.contains("flowmap")
-        {
-            return .waterFlow
-        }
-        if lowerName.contains("water") || normalizedFragment.contains("ripplestrength")
-            || normalizedFragment.contains("waterwaves")
-        {
-            return .water
-        }
-        if lowerName.contains("caustics") {
-            return .caustics
-        }
-        if lowerName.contains("shimmer") {
-            return .shimmer
-        }
-        if lowerName.contains("audio") {
-            return .audioBar
-        }
-        if lowerName.contains("depthparallax") {
-            return .depthParallax
-        }
-        if lowerName.contains("localcontrast") {
-            return .localContrast
-        }
-        if lowerName.contains("fluidsimulation") {
-            return .fluidSimulation
-        }
-        if lowerName.contains("shine") {
-            return .shine
-        }
-        if lowerName.contains("chromatic") {
-            return .chromaticAberration
-        }
-        if lowerName.hasSuffix("/tint") || lowerName == "effects/tint" {
-            return .tint
-        }
-        if lowerName.contains("blur") || normalizedFragment.contains("gaussian") {
-            return .blur
-        }
-        if lowerName.contains("sharpen") {
-            return .blur
-        }
-        if lowerName.contains("pulse") {
-            return .blend
-        }
-        if lowerName.contains("shake") {
-            return .shake
-        }
-        if lowerName.contains("vhs") {
-            return .vhs
-        }
-        if lowerName.contains("foliage") || lowerName.contains("leaf")
-            || normalizedFragment.contains("foliage")
-        {
-            return .foliage
-        }
-        if lowerName.contains("iris") || normalizedVertex.contains("saccade") {
-            return .iris
-        }
-        if lowerName.contains("refract") || lowerName.contains("refraction") {
-            return .refraction
-        }
-        if lowerName.contains("xray") {
-            return .xray
-        }
-        if lowerName.contains("god") || lowerName.contains("shaft")
-            || normalizedFragment.contains("ray")
-        {
-            return .godRays
-        }
-
-        return .unsupported
-    }
 }
 
 enum SceneShaderPreprocessor {
@@ -1399,7 +1597,32 @@ struct SceneShaderRuntimePass {
             && preprocessedSources[.fragment] != nil
     }
 
-    var diagnostics: [String] {
+    var shaderFamily: SceneShaderFamily {
+        guard let vertexSource = preprocessedSources[.vertex],
+            let fragmentSource = preprocessedSources[.fragment]
+        else {
+            return .unsupported
+        }
+        return SceneShaderFamily.classify(
+            shaderName: shaderName,
+            vertexGLSL: vertexSource,
+            fragmentGLSL: fragmentSource)
+    }
+
+    var supportStatus: SceneShaderSupportStatus {
+        if !isExecutableCandidate {
+            return .missingStage
+        }
+        if mslTranslation.vertexSource != nil && mslTranslation.fragmentSource != nil {
+            return .sourceTranslated
+        }
+        if let diagnostic = baseDiagnostics.first(where: { $0.localizedCaseInsensitiveContains("missing") }) {
+            return .unsupported(reason: diagnostic)
+        }
+        return shaderFamily.supportStatus
+    }
+
+    private var baseDiagnostics: [String] {
         Array(
             Set(
                 reflection.diagnostics
@@ -1408,6 +1631,16 @@ struct SceneShaderRuntimePass {
                     + mslTranslation.diagnostics)
         )
         .sorted()
+    }
+
+    var diagnostics: [String] {
+        var allDiagnostics = baseDiagnostics
+        if let supportDiagnostic = supportStatus.diagnostic,
+            !allDiagnostics.contains(supportDiagnostic)
+        {
+            allDiagnostics.append(supportDiagnostic)
+        }
+        return allDiagnostics.sorted()
     }
 
     var cacheKey: String {
@@ -4024,6 +4257,7 @@ private final class SceneWallpaperModel: ObservableObject {
         let ownerName = object.debugName(index: index)
         let isBinaryModel = modelPath.lowercased().hasSuffix(".mdl")
         let isUtilityLayer = isBuiltinUtilityLayerPath(modelPath)
+        let utilityAlias = utilityLayerAlias(from: modelPath)
         func utilityLayerFallback() async -> SceneRenderLayer {
             let lowerModelPath = modelPath.lowercased()
             let placeholder: NSImage
@@ -4116,15 +4350,21 @@ private final class SceneWallpaperModel: ObservableObject {
             )
             return nil
         }
-        guard
-            let rawContent = try await makeLayerContent(
-                texturePath: selectedTexture.path, store: store)
-        else {
-            diagnostics.warning(
-                "Texture",
-                "Could not decode texture \(selectedTexture.path) for \(ownerName)"
-            )
-            return nil
+        let rawContent: SceneRenderLayer.Content
+        if utilityAlias == "solidlayer" {
+            rawContent = .image(solidColorImage(size: CGSize(width: 2, height: 2), color: object.textColor))
+        } else {
+            guard
+                let decodedContent = try await makeLayerContent(
+                    texturePath: selectedTexture.path, store: store)
+            else {
+                diagnostics.warning(
+                    "Texture",
+                    "Could not decode texture \(selectedTexture.path) for \(ownerName)"
+                )
+                return nil
+            }
+            rawContent = decodedContent
         }
         let content = layerContentWithDerivedAlphaIfNeeded(
             rawContent,
@@ -7481,9 +7721,17 @@ private final class SceneAssetStore {
     }
 
     private func shaderStage(for path: String) -> SceneShaderStage {
+        let lowerPath = path.lowercased()
         switch (path as NSString).pathExtension.lowercased() {
-        case "vert":
+        case "vert", "vs", "vsh":
             return .vertex
+        case "hlsl", "fx":
+            if lowerPath.contains("vertex") || lowerPath.contains("_vs")
+                || lowerPath.contains(".vs.") || lowerPath.hasSuffix(".vs.hlsl")
+            {
+                return .vertex
+            }
+            return .fragment
         default:
             return .fragment
         }
@@ -7691,6 +7939,7 @@ private final class SceneAssetStore {
             shaderExtensions = ["frag", "vert"]
         }
         let materialDirectory = normalize((materialPath as NSString).deletingLastPathComponent)
+        let materialRoot = shaderSearchRoot(forMaterialDirectory: materialDirectory)
 
         var candidates: [String] = []
         for ext in shaderExtensions {
@@ -7702,7 +7951,20 @@ private final class SceneAssetStore {
 
             if materialDirectory.hasPrefix("materials/") {
                 let relativeDirectory = String(materialDirectory.dropFirst("materials/".count))
-                candidates.append("shaders\(relativeDirectory)/\(shaderBase).\(ext)")
+                candidates.append("shaders/\(relativeDirectory)/\(shaderBase).\(ext)")
+            }
+
+            if let materialRoot {
+                candidates.append("\(materialRoot)/shaders/\(shaderBase).\(ext)")
+                candidates.append("\(materialRoot)/preview/shaders/\(shaderBase).\(ext)")
+                candidates.append("\(materialRoot)/shaders/\((shaderBase as NSString).lastPathComponent).\(ext)")
+                candidates.append("\(materialRoot)/preview/shaders/\((shaderBase as NSString).lastPathComponent).\(ext)")
+            }
+
+            if materialDirectory.contains("/materials") {
+                let root = String(materialDirectory.prefix(upTo: materialDirectory.range(of: "/materials")!.lowerBound))
+                candidates.append("\(root)/shaders/\(shaderBase).\(ext)")
+                candidates.append("\(root)/shaders/\((shaderBase as NSString).lastPathComponent).\(ext)")
             }
         }
 
@@ -7717,6 +7979,16 @@ private final class SceneAssetStore {
         }
 
         return uniquePaths
+    }
+
+    private func shaderSearchRoot(forMaterialDirectory materialDirectory: String) -> String? {
+        let markers = ["/materials", "/preview/materials"]
+        for marker in markers {
+            if let range = materialDirectory.range(of: marker) {
+                return String(materialDirectory[..<range.lowerBound])
+            }
+        }
+        return nil
     }
 
     private func storedData(forNormalizedPath cleanPath: String) -> Data? {
@@ -9035,6 +9307,13 @@ struct SceneEffectInstance {
         !shaderPasses.isEmpty
     }
 
+    var primaryShaderFamily: SceneShaderFamily? {
+        let families = shaderPasses.map(\.shaderFamily).filter { $0 != .unsupported }
+        guard !families.isEmpty else { return nil }
+        let counts = Dictionary(grouping: families, by: { $0 }).mapValues(\.count)
+        return counts.max { $0.value < $1.value }?.key
+    }
+
     func isVisible(settings: SceneRenderDebugSettings?) -> Bool {
         visibilityBinding?.isVisible(settings: settings) ?? visible
     }
@@ -9144,7 +9423,8 @@ struct SceneEffectInstance {
     }
 
     private func lookup(_ keys: [String]) -> SceneJSONValue? {
-        for key in keys {
+        let expandedKeys = SceneShaderEffectAliasTable.expand(keys: keys, family: primaryShaderFamily)
+        for key in expandedKeys {
             let normalized = key.lowercased()
             if let value = values[normalized] {
                 return value
@@ -9154,6 +9434,120 @@ struct SceneEffectInstance {
             }
         }
         return shaderMetadata?.value(for: keys)
+    }
+}
+
+private enum SceneShaderEffectAliasTable {
+    private static let sharedAliases: [String: [String]] = [
+        "strength": ["g_strength", "amount", "intensity", "power", "amp", "amplitude"],
+        "amount": ["g_amount", "strength", "intensity", "power", "amp", "amplitude"],
+        "intensity": ["g_intensity", "strength", "amount", "power"],
+        "speed": ["g_speed", "animationspeed", "animation_speed", "g_animationspeed", "rate", "frequency"],
+        "direction": ["g_direction", "angle", "rotation"],
+        "scale": ["g_scale", "size", "zoom"],
+        "opacity": ["g_opacity", "alpha", "alphamultiply", "g_alphamultiply"],
+        "alpha": ["g_alpha", "opacity", "alphamultiply", "g_alphamultiply"],
+        "color": ["g_color", "tint", "tintcolor", "g_tint"],
+        "tint": ["g_tint", "color", "g_color", "tintcolor"],
+        "threshold": ["g_threshold", "cutoff", "limit"],
+        "radius": ["g_radius", "size", "range"],
+        "center": ["g_center", "origin", "position"],
+        "phase": ["g_phase", "offset", "timeoffset", "g_timeoffset"],
+        "flowspeed": ["g_flowspeed", "speed", "g_speed"],
+        "flowamp": ["g_flowamp", "strength", "g_strength", "amp"],
+        "phasescale": ["g_flowphasescale", "g_phasescale", "scale"],
+    ]
+
+    private static let familyAliases: [SceneShaderFamily: [String: [String]]] = [
+        .waterFlow: [
+            "strength": ["flowamp", "g_flowamp", "g_strength"],
+            "speed": ["flowspeed", "g_flowspeed", "g_speed"],
+            "scale": ["flowphasescale", "g_flowphasescale", "phasescale"],
+        ],
+        .water: [
+            "strength": ["ripplestrength", "g_ripplestrength", "wave_strength"],
+            "speed": ["ripplespeed", "wavespeed", "animationspeed"],
+        ],
+        .waterWaves: [
+            "strength": ["g_strength", "wave_strength", "amplitude"],
+            "direction": ["g_direction", "wave_direction"],
+            "direction2": ["g_direction2", "wave_direction2"],
+        ],
+        .shine: [
+            "intensity": ["g_intensity", "brightness", "shineamount"],
+            "threshold": ["g_threshold", "highlightthreshold"],
+            "color": ["shinecolor", "g_shinecolor", "tint"],
+        ],
+        .blur: [
+            "radius": ["g_radius", "blursize", "blur_size", "samples"],
+            "strength": ["g_strength", "blurstrength", "amount"],
+        ],
+        .blurPrecise: [
+            "radius": ["g_radius", "blursize", "blur_size", "samples"],
+            "strength": ["g_strength", "blurstrength", "amount"],
+        ],
+        .blurRadial: [
+            "radius": ["g_radius", "blursize", "blur_size", "samples"],
+            "strength": ["g_strength", "blurstrength", "amount"],
+        ],
+        .motionBlur: [
+            "radius": ["g_radius", "blursize", "blur_size", "samples"],
+            "strength": ["g_strength", "blurstrength", "amount"],
+        ],
+        .fire: [
+            "speed": ["flamespeed", "g_flamespeed", "animationspeed"],
+            "scale": ["flamescale", "noisescale", "g_noisescale"],
+            "intensity": ["brightness", "emission", "g_intensity"],
+        ],
+        .glitter: [
+            "density": ["g_density", "sparklecount", "count"],
+            "size": ["g_size", "sparklesize"],
+            "speed": ["twinklespeed", "g_twinklespeed", "animationspeed"],
+        ],
+        .cursorRipple: [
+            "strength": ["ripple_strength", "g_strength"],
+            "radius": ["ripple_radius", "g_radius"],
+            "speed": ["ripple_speed", "g_speed"],
+        ],
+        .depthParallax: [
+            "strength": ["parallaxstrength", "g_parallaxstrength", "depth"],
+            "scale": ["depthscale", "g_depthscale"],
+        ],
+    ]
+
+    static func expand(keys: [String], family: SceneShaderFamily?) -> [String] {
+        var expanded: [String] = []
+        var seen = Set<String>()
+
+        func append(_ key: String) {
+            let normalized = key.lowercased()
+            guard seen.insert(normalized).inserted else { return }
+            expanded.append(normalized)
+        }
+
+        for key in keys {
+            let normalized = key.lowercased()
+            append(normalized)
+            let stripped = strippedUniformPrefix(normalized)
+            append(stripped)
+            append("g_\(stripped)")
+
+            if let aliases = sharedAliases[stripped] {
+                aliases.forEach(append)
+            }
+            if let family, let aliases = familyAliases[family]?[stripped] {
+                aliases.forEach(append)
+            }
+        }
+
+        return expanded
+    }
+
+    private static func strippedUniformPrefix(_ value: String) -> String {
+        if value.hasPrefix("g_") || value.hasPrefix("u_") {
+            return String(value.dropFirst(2))
+        }
+        return value
     }
 }
 

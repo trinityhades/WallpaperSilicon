@@ -1999,11 +1999,13 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 if source.contains("edgedetection") || source.contains("edge_detection") {
                     return .edgeDetection
                 }
-                if source.contains("clouds") || source.contains("cloudmotion") {
-                    return .clouds
-                }
                 if source.contains("skew") {
                     return .skew
+                }
+                if let family = effect.primaryShaderFamily,
+                    let mapped = nativeMetalEffectType(for: family)
+                {
+                    return mapped
                 }
                 if let inferred = nativeMetalEffectTypeFromShaderPasses(for: effect) {
                     return inferred
@@ -2164,6 +2166,8 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                     || shaderName.contains("edge_detection")
                 {
                     type = .edgeDetection
+                } else if let mapped = nativeMetalEffectType(for: runtimePass.shaderFamily) {
+                    type = mapped
                 } else {
                     switch runtimePass.mslTranslation.kind {
                     case .genericImage:
@@ -2218,6 +2222,105 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
             guard !resolvedTypes.isEmpty else { return nil }
             let first = resolvedTypes[0]
             return resolvedTypes.allSatisfy { $0 == first } ? first : nil
+        }
+
+        private func nativeMetalEffectType(for family: SceneShaderFamily)
+            -> SceneMetalEffectStackRenderer.EffectType?
+        {
+            switch family {
+            case .genericImage:
+                return .genericImage
+            case .blend:
+                return .blend
+            case .waterFlow, .water:
+                return .water
+            case .waterWaves:
+                return .waterWaves
+            case .waterRipple:
+                return .waterRipple
+            case .blur:
+                return .blur
+            case .blurPrecise:
+                return .blurPrecise
+            case .blurRadial:
+                return .blurRadial
+            case .motionBlur:
+                return .motionBlur
+            case .opacity:
+                return .opacity
+            case .shake:
+                return .shake
+            case .vhs:
+                return .vhs
+            case .filmGrain:
+                return .filmGrain
+            case .foliage:
+                return .foliage
+            case .iris:
+                return .iris
+            case .refraction:
+                return .refraction
+            case .xray:
+                return .xray
+            case .godRays:
+                return .godRays
+            case .lightShafts:
+                return .lightShafts
+            case .caustics:
+                return .caustics
+            case .shimmer:
+                return .shimmer
+            case .audioBar:
+                return .audioBar
+            case .depthParallax:
+                return .depthParallax
+            case .localContrast:
+                return .contrast
+            case .tint:
+                return .tint
+            case .fluidSimulation:
+                return .fluidSimulation
+            case .shine:
+                return .shine
+            case .chromaticAberration:
+                return .chromatic
+            case .scroll:
+                return .scroll
+            case .blendGradient:
+                return .blendGradient
+            case .colorKey:
+                return .colorKey
+            case .fishEye:
+                return .fishEye
+            case .edgeDetection:
+                return .edgeDetection
+            case .cursorRipple:
+                return .cursorRipple
+            case .skew:
+                return .skew
+            case .rotate2D:
+                return .rotate2D
+            case .clouds:
+                return .clouds
+            case .fire:
+                return .fire
+            case .glitter:
+                return .glitter
+            case .nitro:
+                return .nitro
+            case .perspective:
+                return .perspective
+            case .reflection:
+                return .reflection
+            case .swing:
+                return .swing
+            case .transform:
+                return .transform
+            case .twirl:
+                return .twirl
+            case .unsupported:
+                return nil
+            }
         }
 
         private func nativeMetalSpecificEffectTypeFromShaderNames(for effect: SceneEffectInstance)

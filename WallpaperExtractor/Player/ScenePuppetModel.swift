@@ -241,6 +241,14 @@ struct ScenePuppetModel {
             return nil
         }
 
+        if let markerModel = decodeMarkerBackedMDLV0023(
+            data,
+            materialPath: materialPath,
+            textureSize: textureSize)
+        {
+            return markerModel
+        }
+
         let materialEnd = 21 + materialPath.utf8.count + 1
         let boundsOffset = materialEnd + 4
         let blockHeaderOffset = boundsOffset + 24
@@ -326,6 +334,95 @@ struct ScenePuppetModel {
             vertices: vertices,
             triangles: triangles,
             bones: [],
+            clips: [],
+            bounds: bounds)
+    }
+
+    private static func decodeMarkerBackedMDLV0023(
+        _ data: Data,
+        materialPath: String,
+        textureSize: CGSize
+    ) -> ScenePuppetModel? {
+        guard let markerOffset = data.range(of: Data([0x00, 0x0f, 0x00, 0x80]))?.lowerBound,
+            data.uint32LE(at: markerOffset) == 0x80000F00,
+            let recordBlockSize = data.uint24LE(at: markerOffset + 5).map(Int.init),
+            recordBlockSize > 0,
+            recordBlockSize % 80 == 0,
+            let mdlsOffset = data.range(of: Data("MDLS".utf8))?.lowerBound
+        else {
+            return nil
+        }
+
+        let recordSize = 80
+        let recordCount = recordBlockSize / recordSize
+        let recordStart = markerOffset + 9
+        guard recordCount > 2,
+            recordStart + recordBlockSize <= data.count,
+            recordStart + recordBlockSize < mdlsOffset
+        else {
+            return nil
+        }
+
+        var partialVertices: [PartialVertex] = []
+        partialVertices.reserveCapacity(recordCount)
+        for index in 0..<recordCount {
+            let offset = recordStart + index * recordSize
+            guard let x = data.float32LE(at: offset),
+                let y = data.float32LE(at: offset + 4)
+            else {
+                return nil
+            }
+
+            let uvX = data.float32LE(at: offset + 72).map {
+                CGFloat(clampDouble(Double($0), min: 0, max: 1))
+            }
+            let uvY = data.float32LE(at: offset + 76).map {
+                CGFloat(clampDouble(Double($0), min: 0, max: 1))
+            }
+
+            partialVertices.append(
+                PartialVertex(
+                    index: index,
+                    position: CGPoint(x: CGFloat(x), y: CGFloat(y)),
+                    uvX: uvX,
+                    uvY: uvY,
+                    boneIndices: [],
+                    boneWeights: []))
+        }
+
+        let bounds = partialVertices.bounds
+        let maxReasonableDimension = max(textureSize.width, textureSize.height) * 4
+        guard bounds.width > 1,
+            bounds.height > 1,
+            bounds.width <= maxReasonableDimension,
+            bounds.height <= maxReasonableDimension
+        else {
+            return nil
+        }
+
+        let vertices = partialVertices.map { partial in
+            Vertex(
+                index: partial.index,
+                position: partial.position,
+                uv: partial.resolvedUV(in: bounds, version: .mdlv0023),
+                boneIndices: partial.boneIndices,
+                boneWeights: partial.boneWeights)
+        }
+
+        let triangleStart = recordStart + recordBlockSize + 4
+        let triangles = parseTriangles(
+            data: data,
+            vertexCount: vertices.count,
+            start: triangleStart,
+            end: mdlsOffset)
+        guard !triangles.isEmpty else { return nil }
+
+        return ScenePuppetModel(
+            version: Version.mdlv0023.rawValue,
+            materialPath: materialPath,
+            vertices: vertices,
+            triangles: triangles,
+            bones: parseBones(data: data, mdlsOffset: mdlsOffset),
             clips: [],
             bounds: bounds)
     }

@@ -1,21 +1,25 @@
 import Foundation
 
-struct CoverageRecord: Encodable {
+struct SceneShaderCoverageRecord: Encodable {
     let project: String
     let material: String
     let passIndex: Int
     let shader: String
-    let fragmentPath: String?
-    let vertexPath: String?
+    let sources: [String: String]
+    let family: String
+    let nativeEffectType: String?
     let status: String
     let diagnostics: [String]
+    let textures: [String]
+    let uniforms: [String]
 }
 
 private enum CoverageStatus: String {
     case missingSources = "missing_sources"
     case missingHeader = "missing_header"
     case varyingMismatch = "varying_mismatch"
-    case preprocessOK = "preprocess_ok"
+    case nativeMapped = "native_mapped"
+    case unsupported = "unsupported"
 }
 
 private struct ShaderPair {
@@ -28,9 +32,186 @@ private struct ShaderIndex {
     let basename: [String: ShaderPair]
 }
 
+private enum ShaderFamily: String, Hashable {
+    case genericImage
+    case blend
+    case waterFlow
+    case water
+    case waterWaves
+    case waterRipple
+    case blur
+    case blurPrecise
+    case blurRadial
+    case motionBlur
+    case opacity
+    case shake
+    case vhs
+    case filmGrain
+    case foliage
+    case iris
+    case refraction
+    case xray
+    case godRays
+    case lightShafts
+    case caustics
+    case shimmer
+    case audioBar
+    case depthParallax
+    case localContrast
+    case tint
+    case fluidSimulation
+    case shine
+    case chromaticAberration
+    case scroll
+    case blendGradient
+    case colorKey
+    case fishEye
+    case edgeDetection
+    case cursorRipple
+    case skew
+    case rotate2D
+    case clouds
+    case fire
+    case glitter
+    case nitro
+    case perspective
+    case reflection
+    case swing
+    case transform
+    case twirl
+    case unsupported
+
+    var nativeEffectTypeName: String? {
+        switch self {
+        case .genericImage: return "genericImage"
+        case .blend: return "blend"
+        case .waterFlow, .water: return "water"
+        case .waterWaves: return "waterWaves"
+        case .waterRipple: return "waterRipple"
+        case .blur: return "blur"
+        case .blurPrecise: return "blurPrecise"
+        case .blurRadial: return "blurRadial"
+        case .motionBlur: return "motionBlur"
+        case .opacity: return "opacity"
+        case .shake: return "shake"
+        case .vhs: return "vhs"
+        case .filmGrain: return "filmGrain"
+        case .foliage: return "foliage"
+        case .iris: return "iris"
+        case .refraction: return "refraction"
+        case .xray: return "xray"
+        case .godRays: return "godRays"
+        case .lightShafts: return "lightShafts"
+        case .caustics: return "caustics"
+        case .shimmer: return "shimmer"
+        case .audioBar: return "audioBar"
+        case .depthParallax: return "depthParallax"
+        case .localContrast: return "contrast"
+        case .tint: return "tint"
+        case .fluidSimulation: return "fluidSimulation"
+        case .shine: return "shine"
+        case .chromaticAberration: return "chromatic"
+        case .scroll: return "scroll"
+        case .blendGradient: return "blendGradient"
+        case .colorKey: return "colorKey"
+        case .fishEye: return "fishEye"
+        case .edgeDetection: return "edgeDetection"
+        case .cursorRipple: return "cursorRipple"
+        case .skew: return "skew"
+        case .rotate2D: return "rotate2D"
+        case .clouds: return "clouds"
+        case .fire: return "fire"
+        case .glitter: return "glitter"
+        case .nitro: return "nitro"
+        case .perspective: return "perspective"
+        case .reflection: return "reflection"
+        case .swing: return "swing"
+        case .transform: return "transform"
+        case .twirl: return "twirl"
+        case .unsupported: return nil
+        }
+    }
+
+    static func classify(shaderName: String, vertexGLSL: String, fragmentGLSL: String) -> ShaderFamily {
+        let source = "\(vertexGLSL)\n\(fragmentGLSL)"
+        if isGenericImagePair(vertexGLSL: vertexGLSL, fragmentGLSL: fragmentGLSL) {
+            return .genericImage
+        }
+        return classify(name: shaderName, source: source)
+    }
+
+    private static func classify(name: String, source: String) -> ShaderFamily {
+        let lowerName = name.lowercased()
+        let shaderBase = (lowerName as NSString).deletingPathExtension
+            .replacingOccurrences(of: "shaders/", with: "")
+        if ["generic", "generic2", "generic3", "generic4", "genericimage", "genericimage2",
+            "genericimage3", "genericimage4", "genericparticle", "genericropeparticle"].contains(shaderBase)
+        {
+            return .genericImage
+        }
+        let normalizedSource = normalize(source)
+        if lowerName.contains("blendgradient") { return .blendGradient }
+        if lowerName.contains("colorkey") { return .colorKey }
+        if lowerName.contains("fisheye") { return .fishEye }
+        if lowerName.contains("edgedetection") || lowerName.contains("edge_detection") { return .edgeDetection }
+        if lowerName.contains("cursorripple") || lowerName.contains("cursor_ripple") { return .cursorRipple }
+        if lowerName.contains("waterwaves") { return .waterWaves }
+        if lowerName.contains("waterripple") { return .waterRipple }
+        if lowerName.contains("cloudmotion") || lowerName.contains("clouds") { return .clouds }
+        if lowerName.contains("fire") || lowerName.contains("ember") || lowerName.contains("flame") { return .fire }
+        if lowerName.contains("glitter") || lowerName.contains("sparkle") { return .glitter }
+        if lowerName.contains("motionblur") || lowerName.contains("motion_blur") { return .motionBlur }
+        if lowerName.contains("filmgrain") || lowerName.contains("film_grain") || lowerName.contains("grain") { return .filmGrain }
+        if lowerName.contains("opacity") || lowerName.contains("empty") { return .opacity }
+        if lowerName.contains("skew") { return .skew }
+        if lowerName.contains("spin") || lowerName.contains("rotate2d") { return .rotate2D }
+        if lowerName.contains("blurprecise") || lowerName.contains("blur_precise") { return .blurPrecise }
+        if lowerName.contains("blurradial") || lowerName.contains("radialblur") { return .blurRadial }
+        if lowerName.contains("nitro") { return .nitro }
+        if lowerName.contains("perspective") { return .perspective }
+        if lowerName.contains("reflection") || lowerName.contains("mirror") { return .reflection }
+        if lowerName.contains("swing") { return .swing }
+        if lowerName.contains("transform") { return .transform }
+        if lowerName.contains("twirl") { return .twirl }
+        if lowerName.contains("blend") { return .blend }
+        if lowerName.contains("scroll") { return .scroll }
+        if lowerName.contains("waterflow") || lowerName.contains("flow") || normalizedSource.contains("flowmap") { return .waterFlow }
+        if lowerName.contains("water") || normalizedSource.contains("ripplestrength") { return .water }
+        if lowerName.contains("caustics") { return .caustics }
+        if lowerName.contains("shimmer") { return .shimmer }
+        if lowerName.contains("audio") { return .audioBar }
+        if lowerName.contains("depthparallax") || lowerName.contains("topographic") { return .depthParallax }
+        if lowerName.contains("localcontrast") { return .localContrast }
+        if lowerName.contains("fluidsimulation") || lowerName.contains("fluid_simulation") { return .fluidSimulation }
+        if lowerName.contains("shine") { return .shine }
+        if lowerName.contains("chromatic") { return .chromaticAberration }
+        if lowerName.hasSuffix("/tint") || lowerName == "effects/tint" || lowerName.contains("/tint/") { return .tint }
+        if lowerName.contains("blur") || normalizedSource.contains("gaussian") { return .blur }
+        if lowerName.contains("sharpen") { return .blur }
+        if lowerName.contains("pulse") { return .blend }
+        if lowerName.contains("shake") { return .shake }
+        if lowerName.contains("vhs") { return .vhs }
+        if lowerName.contains("foliage") || lowerName.contains("leaf") || normalizedSource.contains("foliage") { return .foliage }
+        if lowerName.contains("iris") || normalizedSource.contains("saccade") { return .iris }
+        if lowerName.contains("refract") || lowerName.contains("refraction") { return .refraction }
+        if lowerName.contains("xray") { return .xray }
+        if lowerName.contains("god") || lowerName.contains("shaft") || normalizedSource.contains("ray") { return .godRays }
+        return .unsupported
+    }
+
+    private static func isGenericImagePair(vertexGLSL: String, fragmentGLSL: String) -> Bool {
+        let normalizedVertex = normalize(vertexGLSL)
+        let normalizedFragment = normalize(fragmentGLSL)
+        return normalizedVertex.contains("gl_position=g_modelviewprojectionmatrix*vec4(a_position,1.0);")
+            && (normalizedVertex.contains("v_texcoord=a_texcoord;") || normalizedVertex.contains("v_texcoord.xy=a_texcoord;"))
+            && normalizedFragment.contains("gl_fragcolor=texture2d(g_texture0,v_texcoord")
+    }
+}
+
 private let fileManager = FileManager.default
 private let includeRegex = try! NSRegularExpression(pattern: #"(?m)^\s*#include\s+["<]([^">]+)[">]"#)
 private let varyingRegex = try! NSRegularExpression(pattern: #"(?m)^\s*varying\s+(?:(?:lowp|mediump|highp)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[(\d+)\])?\s*;"#)
+private let uniformRegex = try! NSRegularExpression(pattern: #"(?m)^\s*uniform\s+(?:(?:lowp|mediump|highp)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[(\d+)\])?\s*;"#)
 private let builtinHeaderNames: Set<String> = [
     "common",
     "common.h",
@@ -98,7 +279,7 @@ let projectDirectories = (try? fileManager.contentsOfDirectory(
     }
     .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
 
-var records: [CoverageRecord] = []
+var records: [SceneShaderCoverageRecord] = []
 
 for projectURL in projectDirectories {
     let projectName = projectURL.lastPathComponent
@@ -126,10 +307,16 @@ for projectURL in projectDirectories {
             let vertexSource = builtinSources?.vertex
                 ?? pair.vertex.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
             var diagnostics: [String] = []
+            let textures = (pass["textures"] as? [Any])?.compactMap { item -> String? in
+                if item is NSNull { return nil }
+                return item as? String
+            } ?? []
 
             let status: CoverageStatus
+            let family: ShaderFamily
             if fragmentSource == nil || vertexSource == nil {
                 status = .missingSources
+                family = .unsupported
                 if fragmentSource == nil { diagnostics.append("missing fragment source") }
                 if vertexSource == nil { diagnostics.append("missing vertex source") }
             } else {
@@ -141,25 +328,40 @@ for projectURL in projectDirectories {
                 }
                 if !diagnostics.isEmpty {
                     status = .missingHeader
+                    family = ShaderFamily.classify(shaderName: shader, vertexGLSL: vertexSource ?? "", fragmentGLSL: fragmentSource ?? "")
                 } else {
                     let varyingIssues = varyingDiagnostics(vertexSource: vertexSource ?? "", fragmentSource: fragmentSource ?? "")
                     diagnostics.append(contentsOf: varyingIssues)
-                    status = varyingIssues.isEmpty ? .preprocessOK : .varyingMismatch
+                    family = ShaderFamily.classify(shaderName: shader, vertexGLSL: vertexSource ?? "", fragmentGLSL: fragmentSource ?? "")
+                    if !varyingIssues.isEmpty {
+                        status = .varyingMismatch
+                    } else if family.nativeEffectTypeName != nil {
+                        status = .nativeMapped
+                    } else {
+                        status = .unsupported
+                        diagnostics.append("no native Metal mapping for shader family")
+                    }
                 }
             }
 
             records.append(
-                CoverageRecord(
+                SceneShaderCoverageRecord(
                     project: projectName,
                     material: materialRelativePath,
                     passIndex: passIndex,
                     shader: shader,
-                    fragmentPath: pair.fragment.map { relativePath($0, from: projectURL) }
-                        ?? builtinSources?.fragmentPath,
-                    vertexPath: pair.vertex.map { relativePath($0, from: projectURL) }
-                        ?? builtinSources?.vertexPath,
+                    sources: [
+                        "fragment": pair.fragment.map { relativePath($0, from: projectURL) }
+                            ?? builtinSources?.fragmentPath ?? "",
+                        "vertex": pair.vertex.map { relativePath($0, from: projectURL) }
+                            ?? builtinSources?.vertexPath ?? "",
+                    ].filter { !$0.value.isEmpty },
+                    family: family.rawValue,
+                    nativeEffectType: family.nativeEffectTypeName,
                     status: status.rawValue,
-                    diagnostics: diagnostics.sorted()))
+                    diagnostics: diagnostics.sorted(),
+                    textures: textures,
+                    uniforms: Array(Set(parseUniforms(vertexSource ?? "") + parseUniforms(fragmentSource ?? ""))).sorted()))
         }
     }
 }
@@ -180,6 +382,14 @@ for (status, count) in summary {
 private func buildShaderIndex(projectRoot: URL, additionalAssetRoots: [URL]) -> ShaderIndex {
     let shaderRoot = projectRoot.appendingPathComponent("shaders", isDirectory: true)
     var shaderFiles = recursiveFiles(root: shaderRoot, suffixes: [".frag", ".vert"])
+    let effectLocalShaderRoot = projectRoot
+        .deletingLastPathComponent()
+        .appendingPathComponent("shaders", isDirectory: true)
+    shaderFiles.append(contentsOf: recursiveFiles(root: effectLocalShaderRoot, suffixes: [".frag", ".vert"]))
+    let previewShaderRoot = projectRoot
+        .appendingPathComponent("preview", isDirectory: true)
+        .appendingPathComponent("shaders", isDirectory: true)
+    shaderFiles.append(contentsOf: recursiveFiles(root: previewShaderRoot, suffixes: [".frag", ".vert"]))
     for assetRoot in additionalAssetRoots {
         shaderFiles.append(contentsOf: recursiveFiles(root: assetRoot.appendingPathComponent("shaders", isDirectory: true), suffixes: [".frag", ".vert"]))
     }
@@ -275,6 +485,7 @@ private func resolveShaderPair(shader: String, index: ShaderIndex) -> ShaderPair
     let normalizedWithShadersPrefix = normalize(normalized.hasPrefix("shaders/") ? normalized : "shaders/\(normalized)")
     let stripped = normalize((normalizedWithShadersPrefix as NSString).deletingPathExtension)
     let basename = normalize((shader as NSString).lastPathComponent)
+    let basenameWithoutExtension = normalize((basename as NSString).deletingPathExtension)
 
     if let pair = index.exact[stripped] {
         return pair
@@ -283,7 +494,7 @@ private func resolveShaderPair(shader: String, index: ShaderIndex) -> ShaderPair
     if let pair = index.exact[strippedWithoutShadersPrefix] {
         return pair
     }
-    return index.basename[basename] ?? ShaderPair(fragment: nil, vertex: nil)
+    return index.basename[basenameWithoutExtension] ?? index.basename[basename] ?? ShaderPair(fragment: nil, vertex: nil)
 }
 
 private func builtinShaderSources(shader: String) -> (fragment: String, vertex: String, fragmentPath: String, vertexPath: String)? {
@@ -325,12 +536,15 @@ private func isBuiltinInclude(_ includeName: String) -> Bool {
 private func resolveInclude(_ includeName: String, shaderURL: URL, projectRoot: URL) -> URL? {
     let normalizedInclude = normalize(includeName)
     let shaderDirectory = shaderURL.deletingLastPathComponent()
+    let includeBase = (normalizedInclude as NSString).deletingPathExtension
     let candidates = [
         shaderDirectory.appendingPathComponent(normalizedInclude),
         projectRoot.appendingPathComponent(normalizedInclude),
         projectRoot.appendingPathComponent("shaders").appendingPathComponent(normalizedInclude),
         shaderDirectory.appendingPathComponent("\((normalizedInclude as NSString).deletingPathExtension).glsl"),
         projectRoot.appendingPathComponent("shaders").appendingPathComponent("\((normalizedInclude as NSString).deletingPathExtension).glsl"),
+        shaderDirectory.appendingPathComponent("\(includeBase).h"),
+        projectRoot.appendingPathComponent("shaders").appendingPathComponent("\(includeBase).h"),
     ]
     return candidates.first { fileManager.fileExists(atPath: $0.path) }
 }
@@ -378,6 +592,15 @@ private func parseVaryings(_ source: String) -> [String: String] {
         varyings[name] = typeName + arraySuffix
     }
     return varyings
+}
+
+private func parseUniforms(_ source: String) -> [String] {
+    let nsSource = source as NSString
+    let matches = uniformRegex.matches(in: source, range: NSRange(location: 0, length: nsSource.length))
+    return matches.compactMap { match in
+        guard match.numberOfRanges > 2 else { return nil }
+        return nsSource.substring(with: match.range(at: 2))
+    }
 }
 
 private func recursiveFiles(root: URL, suffix: String) -> [URL] {

@@ -131,7 +131,7 @@ ls ~/Steam/steamcmd.sh
 Playback support:
 - Web projects (`type: web`, usually `index.html`) are displayed with WebKit
 - Video projects (`type: video`, MP4/MOV/WebM where macOS supports the codec) are looped with AVPlayer
-- Scene projects (`scene.pkg`) are parsed natively from `scene.json`; image layers, embedded MP4 texture layers, transforms, opacity, blend modes, scene audio, common shader/effect animation, and native particle approximations are supported. Custom workshop shaders fall back to best-effort native effects.
+- Scene projects (`scene.pkg`) are parsed natively from `scene.json`; image layers, embedded MP4 texture layers, transforms, opacity, blend modes, scene audio, source-based shader analysis, common native Metal effect mappings, and native particle approximations are supported. Unsupported custom workshop shaders keep the base layer visible and report actionable diagnostics.
 
 ## 🎯 Supported Formats
 
