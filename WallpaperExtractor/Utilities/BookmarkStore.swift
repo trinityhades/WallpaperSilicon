@@ -1,7 +1,7 @@
 import Foundation
 
-enum BookmarkStore {
-    private static let defaults = UserDefaults.standard
+nonisolated enum BookmarkStore {
+    private static var defaults: UserDefaults { UserDefaults.standard }
 
     static func save(url: URL, forKey key: String) {
         do {

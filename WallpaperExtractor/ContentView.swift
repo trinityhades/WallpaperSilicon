@@ -4,23 +4,34 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum AppTab: Int, CaseIterable, Identifiable, Hashable {
-    case workshop = 0
-    case download = 1
-    case extractor = 2
+    case library = 0
+    case discover = 1
+    case playlists = 2
+    case advanced = 3
     var id: Int { rawValue }
+}
+
+private enum AdvancedTool: String, CaseIterable, Identifiable {
+    case download = "Steam Download"
+    case extractor = "Package Inspector"
+    var id: String { rawValue }
 }
 
 struct ContentView: View {
     @EnvironmentObject private var extractor: PackageExtractor
     @StateObject private var steamManager = SteamCMDManager()
     @StateObject private var desktopPlayer = WallpaperDesktopPlayer.shared
+    @StateObject private var libraryModel = WallpaperLibraryModel.shared
     @State private var showingAlert = false
     @State private var alertMessage = ""
     @State private var showingExportPanel = false
     @State private var showingAbout = false
     @State private var showingWallpaperSettings = false
 
-    @State private var selectedTab: AppTab = .workshop
+    @State private var selectedTab: AppTab = .library
+    @State private var advancedTool: AdvancedTool = .extractor
+    @State private var showingOnboarding = false
+    @AppStorage("WallpaperSilicon.onboardingCompleted") private var onboardingCompleted = false
 
     @State private var selectedNode: FileNode?
     @State private var showCommandPalette: Bool = false
@@ -132,6 +143,14 @@ struct ContentView: View {
         .sheet(isPresented: $showingWallpaperSettings) {
             DesktopWallpaperSettingsView(isPresented: $showingWallpaperSettings)
         }
+        .sheet(isPresented: $showingOnboarding) {
+            WallpaperOnboardingView(
+                steamManager: steamManager,
+                isPresented: $showingOnboarding,
+                completed: $onboardingCompleted)
+                .environmentObject(extractor)
+                .environmentObject(libraryModel)
+        }
         .alert("Error", isPresented: $showingAlert) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -140,29 +159,57 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .showCommandPalette)) { _ in
             showCommandPalette = true
         }
+        .task {
+            libraryModel.load()
+            if !onboardingCompleted {
+                showingOnboarding = true
+            }
+        }
     }
 
     @ViewBuilder
     private var selectedTabContent: some View {
         switch selectedTab {
-        case .workshop:
+        case .library:
+            WallpaperLibraryView()
+                .environmentObject(libraryModel)
+
+        case .discover:
             WorkshopManagerView(
                 steamManager: steamManager,
-                onClose: { selectedTab = .extractor }
+                onClose: { selectedTab = .library }
             )
             .environmentObject(extractor)
 
-        case .download:
-            WorkshopDownloadView(steamManager: steamManager) { error in
-                if let error = error {
-                    alertMessage = error.localizedDescription
-                    showingAlert = true
+        case .playlists:
+            WallpaperPlaylistsView()
+                .environmentObject(libraryModel)
+
+        case .advanced:
+            VStack(spacing: 0) {
+                Picker("Tool", selection: $advancedTool) {
+                    ForEach(AdvancedTool.allCases) { tool in
+                        Text(tool.rawValue).tag(tool)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 420)
+                .padding()
+                Divider()
+
+                switch advancedTool {
+                case .download:
+                    WorkshopDownloadView(steamManager: steamManager) { error in
+                        if let error {
+                            alertMessage = error.localizedDescription
+                            showingAlert = true
+                        }
+                    }
+                    .environmentObject(extractor)
+                case .extractor:
+                    extractorView
                 }
             }
-            .environmentObject(extractor)
-
-        case .extractor:
-            extractorView
         }
     }
 
@@ -472,9 +519,10 @@ private struct AppSidebar: View {
     }
 
     private let items: [SidebarItem] = [
-        SidebarItem(tab: .workshop, title: "Workshop", systemImage: "rectangle.grid.2x2"),
-        SidebarItem(tab: .download, title: "Download", systemImage: "arrow.down.circle"),
-        SidebarItem(tab: .extractor, title: "Extractor", systemImage: "doc.zipper"),
+        SidebarItem(tab: .library, title: "Library", systemImage: "rectangle.grid.2x2.fill"),
+        SidebarItem(tab: .discover, title: "Discover", systemImage: "safari.fill"),
+        SidebarItem(tab: .playlists, title: "Playlists", systemImage: "music.note.list"),
+        SidebarItem(tab: .advanced, title: "Advanced Tools", systemImage: "wrench.and.screwdriver"),
     ]
 
     var body: some View {
@@ -496,7 +544,7 @@ private struct AppSidebar: View {
         .listStyle(.sidebar)
         .safeAreaInset(edge: .top, spacing: 0) {
             HStack {
-                Text("Wallpaper Extractor")
+                Text("Wallpaper Silicon")
                     .font(.headline)
                 Spacer()
             }
@@ -1370,9 +1418,9 @@ extension WorkshopDownloadView {
                     username: username, password: password, steamGuardCode: code)
                 if rememberMe {
                     try? Keychain.saveString(
-                        service: "WallpaperExtractor", account: "steam.username", value: username)
+                        service: "WallpaperSilicon", account: "steam.username", value: username)
                     try? Keychain.saveString(
-                        service: "WallpaperExtractor", account: "steam.password", value: password)
+                        service: "WallpaperSilicon", account: "steam.password", value: password)
                 }
             } catch {
                 await MainActor.run { loginError = error.localizedDescription }
@@ -1396,7 +1444,7 @@ extension WorkshopDownloadView {
             do {
                 try await steamManager.loginWithCachedCredentials(username: username)
                 try? Keychain.saveString(
-                    service: "WallpaperExtractor", account: "steam.username", value: username)
+                    service: "WallpaperSilicon", account: "steam.username", value: username)
             } catch {
                 await MainActor.run {
                     attemptedCachedLogin = true
@@ -1409,12 +1457,12 @@ extension WorkshopDownloadView {
 
     fileprivate func prefillCredentials() {
         if let savedUser = Keychain.loadString(
-            service: "WallpaperExtractor", account: "steam.username")
+            service: "WallpaperSilicon", account: "steam.username")
         {
             username = savedUser
         }
         if let savedPass = Keychain.loadString(
-            service: "WallpaperExtractor", account: "steam.password")
+            service: "WallpaperSilicon", account: "steam.password")
         {
             password = savedPass
         }
@@ -1433,9 +1481,9 @@ extension WorkshopDownloadView {
         appDownloadError = nil
         Task {
             do {
-                let dest = steamManager.effectiveAppInstallBase.appendingPathComponent(
-                    "Wallpaper-Engine-Assets")
-                try await steamManager.downloadAppAndExtractAssets(
+                let support = try WallpaperLibraryStore.applicationSupportRoot()
+                let dest = support.appendingPathComponent("Assets", isDirectory: true)
+                _ = try await steamManager.downloadAppAndExtractAssets(
                     appID: steamManager.workshopAppID, destination: dest)
                 NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
             } catch {

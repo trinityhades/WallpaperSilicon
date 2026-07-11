@@ -20,6 +20,7 @@ struct WorkshopManagerView: View {
     @State private var browserShowingError: Bool = false
     @State private var isUpdatingSubscriptions: Bool = false
     @State private var showFolderSettings: Bool = false
+    @State private var loadTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var colorScheme
 
     enum SortMode: String, CaseIterable, Identifiable {
@@ -435,7 +436,16 @@ struct WorkshopManagerView: View {
     }
 
     private func loadItems() {
-        items = steamManager.scanDownloadedWorkshopItems()
+        loadTask?.cancel()
+        let roots = steamManager.workshopContentRoots
+        loadTask = Task {
+            let scanned = await Task.detached(priority: .userInitiated) {
+                SteamCMDManager.scanDownloadedWorkshopItems(at: roots)
+            }.value
+            guard !Task.isCancelled else { return }
+            items = scanned
+            await WallpaperLibraryModel.shared.synchronize(roots: roots)
+        }
     }
 
     private func syncSubscriptions() {
@@ -696,10 +706,8 @@ private struct WorkshopItemCard: View {
                 if item.isAnimatedPreview, let url = item.previewURL {
                     AnimatedImageView(url: url)
                         .frame(width: proxy.size.width, height: 140)
-                } else if let img = item.previewImage {
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
+                } else if let url = item.previewURL {
+                    WorkshopStaticThumbnail(url: url)
                         .frame(width: proxy.size.width, height: 140)
                 } else {
                     RoundedRectangle(cornerRadius: 8)
@@ -715,6 +723,40 @@ private struct WorkshopItemCard: View {
         }
         .frame(height: 140)
         .allowsHitTesting(false)
+    }
+}
+
+private struct WorkshopStaticThumbnail: View {
+    let url: URL
+    @State private var image: NSImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Rectangle().fill(.quaternary)
+            }
+        }
+        .clipped()
+        .task(id: url) {
+            image = await WorkshopThumbnailCache.shared.image(for: url)
+        }
+    }
+}
+
+private actor WorkshopThumbnailCache {
+    static let shared = WorkshopThumbnailCache()
+    private let cache = NSCache<NSURL, NSImage>()
+
+    func image(for url: URL) -> NSImage? {
+        if let cached = cache.object(forKey: url as NSURL) { return cached }
+        guard let image = NSImage(contentsOf: url) else { return nil }
+        cache.totalCostLimit = 96 * 1_024 * 1_024
+        cache.setObject(image, forKey: url as NSURL)
+        return image
     }
 }
 
@@ -757,7 +799,7 @@ private struct WorkshopBrowserView: NSViewRepresentable {
 
         func webView(
             _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
         ) {
             if navigationAction.navigationType == .linkActivated,
                 let url = navigationAction.request.url

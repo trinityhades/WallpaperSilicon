@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 
 extension Notification.Name {
-    static let showCommandPalette = Notification.Name("WallpaperExtractor.showCommandPalette")
+    static let showCommandPalette = Notification.Name("WallpaperSilicon.showCommandPalette")
 }
 
 struct AppCommands: Commands {

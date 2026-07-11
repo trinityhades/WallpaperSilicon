@@ -17,9 +17,17 @@ final class SceneMouseTracker {
     private var eventTapRunLoopSource: CFRunLoopSource?
     private var isRunning = false
 
-    func start() {
-        guard !isRunning else { return }
+    func start(requireClickInteraction: Bool = false) {
+        if isRunning && (!requireClickInteraction || localMonitor != nil) { return }
         isRunning = true
+
+        // Cursor position can be sampled through NSEvent.mouseLocation without
+        // Input Monitoring. Install system event monitors only for wallpapers
+        // that explicitly require click/drag interaction.
+        guard requireClickInteraction else {
+            handleCurrentMouseLocation()
+            return
+        }
 
         let mask: NSEvent.EventTypeMask = [
             .mouseMoved,

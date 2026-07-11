@@ -1,0 +1,60 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "Wallpaper-Silicon-2.0.0",
+  "documentNamespace": "https://wallpapersilicon.invalid/sbom/2.0.0",
+  "creationInfo": {
+    "created": "2026-07-11T00:00:00Z",
+    "creators": ["Tool: Wallpaper-Silicon-release-pipeline"]
+  },
+  "packages": [
+    {
+      "name": "Wallpaper Silicon",
+      "SPDXID": "SPDXRef-Package-WallpaperSilicon",
+      "versionInfo": "2.0.0",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "GPL-3.0-only",
+      "licenseDeclared": "GPL-3.0-only",
+      "copyrightText": "Copyright 2025 Trinity Hades"
+    },
+    {
+      "name": "Sparkle",
+      "SPDXID": "SPDXRef-Package-Sparkle",
+      "versionInfo": "2.9.2",
+      "downloadLocation": "git+https://github.com/sparkle-project/Sparkle@6276ba2b404829d139c45ff98427cf90e2efc59b",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "Sentry Cocoa",
+      "SPDXID": "SPDXRef-Package-SentryCocoa",
+      "versionInfo": "8.46.0",
+      "downloadLocation": "git+https://github.com/getsentry/sentry-cocoa@e0fa062817b277fd9ab597b54b8e2f92dc65b009",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright Sentry"
+    }
+  ],
+  "relationships": [
+    {
+      "spdxElementId": "SPDXRef-DOCUMENT",
+      "relationshipType": "DESCRIBES",
+      "relatedSpdxElement": "SPDXRef-Package-WallpaperSilicon"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-WallpaperSilicon",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-Sparkle"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-WallpaperSilicon",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-SentryCocoa"
+    }
+  ]
+}

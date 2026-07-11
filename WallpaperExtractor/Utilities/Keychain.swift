@@ -1,12 +1,12 @@
 import Foundation
 import Security
 
-enum KeychainError: Error {
+nonisolated enum KeychainError: Error {
     case unexpectedStatus(OSStatus)
     case stringEncoding
 }
 
-struct Keychain {
+nonisolated struct Keychain {
     static func save(service: String, account: String, data: Data) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

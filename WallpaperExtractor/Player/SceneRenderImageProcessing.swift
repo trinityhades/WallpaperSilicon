@@ -1632,9 +1632,10 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
 
     final class Coordinator: NSObject, MTKViewDelegate {
         private static let maximumMetalTextureDimension = 16_384
-        let device = MTLCreateSystemDefaultDevice()
-        private lazy var commandQueue = device?.makeCommandQueue()
-        private lazy var textureLoader = device.map { MTKTextureLoader(device: $0) }
+        private let renderContext = MetalRenderContext.shared
+        lazy var device = renderContext.device
+        private lazy var commandQueue = renderContext.commandQueue
+        private lazy var textureLoader = renderContext.textureLoader
 
         weak var view: MTKView?
         private var image: NSImage?
@@ -2085,8 +2086,6 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
                 return .nitro
             case .xray:
                 return .xray
-            default:
-                return nil
             }
         }
 

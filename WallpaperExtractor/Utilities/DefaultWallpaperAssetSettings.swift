@@ -1,7 +1,7 @@
 import Foundation
 
 enum DefaultWallpaperAssetSettings {
-    static let defaultsKey = "wallpaperEngine.defaultAssetRoot"
+    static let defaultsKey = "WallpaperSilicon.wallpaperEngine.defaultAssetRoot"
 
     static var selectedRoot: URL? {
         get {

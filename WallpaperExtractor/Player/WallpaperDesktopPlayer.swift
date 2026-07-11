@@ -46,8 +46,8 @@ private struct Saved: Codable {
 final class WallpaperDesktopPlayer: ObservableObject {
     static let shared = WallpaperDesktopPlayer()
 
-    private static let lastProjectDefaultsKey = "WallpaperExtractor.lastDesktopProject"
-    private static let lastProjectCacheFolder = "WallpaperExtractor/LastWallpaperCache"
+    private static let lastProjectDefaultsKey = "WallpaperSilicon.lastDesktopProject"
+    private static let lastProjectCacheFolder = "Wallpaper Silicon/Compiled/LastWallpaper"
 
     @Published private(set) var isActive = false
     @Published private(set) var activeProject: WallpaperProject?
@@ -83,19 +83,12 @@ final class WallpaperDesktopPlayer: ObservableObject {
         )
     }
 
-    deinit {
-        for observer in observers {
-            NotificationCenter.default.removeObserver(observer)
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
-        }
-    }
-
     func start(project: WallpaperProject) {
         start(project: project, restoreState: nil)
     }
 
     private func start(project: WallpaperProject, restoreState: Saved?) {
-        SceneMouseTracker.shared.start()
+        SceneMouseTracker.shared.start(requireClickInteraction: false)
         activeProject = project
         closeAllWindows()
 
@@ -150,7 +143,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
             )
             window.contentView = hostingView
             window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-            window.ignoresMouseEvents = false
+            window.ignoresMouseEvents = true
             window.acceptsMouseMovedEvents = true
             window.isMovable = false
             window.isMovableByWindowBackground = false
@@ -175,6 +168,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
         } else {
             persistLastProject(project)
         }
+        persistLibraryPlayback(project: project, isActive: isActive)
     }
 
     func stop() {
@@ -182,6 +176,15 @@ final class WallpaperDesktopPlayer: ObservableObject {
         closeAllWindows()
         isActive = false
         clearLastProject()
+        Task {
+            try? await WallpaperLibraryStore.shared.savePlaybackSnapshot(
+                PlaybackSnapshot(
+                    isActive: false,
+                    defaultWallpaperID: nil,
+                    displayWallpaperIDs: [:],
+                    displayPlaylistIDs: [:],
+                    savedAt: Date()))
+        }
     }
 
     /// Persist the last-started desktop wallpaper so the app can restore it on next launch.
@@ -215,6 +218,16 @@ final class WallpaperDesktopPlayer: ObservableObject {
 
     /// Attempt to restore the last-saved desktop wallpaper. No-op on failure.
     func restoreLastActiveProject() async {
+        if let snapshot = try? await WallpaperLibraryStore.shared.playbackSnapshot(),
+            snapshot.isActive,
+            let wallpaperID = snapshot.defaultWallpaperID,
+            let record = try? await WallpaperLibraryStore.shared.wallpaper(id: wallpaperID),
+            let project = try? record.loadProject()
+        {
+            start(project: project)
+            return
+        }
+
         guard let data = UserDefaults.standard.data(forKey: Self.lastProjectDefaultsKey),
             let saved = try? JSONDecoder().decode(Saved.self, from: data)
         else { return }
@@ -360,6 +373,25 @@ final class WallpaperDesktopPlayer: ObservableObject {
 
     private func clearLastProject() {
         UserDefaults.standard.removeObject(forKey: Self.lastProjectDefaultsKey)
+    }
+
+    private func persistLibraryPlayback(project: WallpaperProject, isActive: Bool) {
+        Task {
+            let source: WallpaperSourceKind = project.packageURL == nil ? .localProject : .package
+            guard let record = try? await WallpaperLibraryScanner.shared.record(
+                for: project.packageURL ?? project.rootURL,
+                source: source)
+            else { return }
+            try? await WallpaperLibraryStore.shared.upsert(record)
+            try? await WallpaperLibraryStore.shared.savePlaybackSnapshot(
+                PlaybackSnapshot(
+                    isActive: isActive,
+                    defaultWallpaperID: record.id,
+                    displayWallpaperIDs: [:],
+                    displayPlaylistIDs: [:],
+                    savedAt: Date()))
+            await MainActor.run { WallpaperLibraryModel.shared.load() }
+        }
     }
 
     private func rebuildForActiveProject() {

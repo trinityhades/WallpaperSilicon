@@ -6,8 +6,24 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		AA1000010000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = AA1000030000000000000001 /* Sparkle */; };
+		AA1000020000000000000001 /* Sentry in Frameworks */ = {isa = PBXBuildFile; productRef = AA1000040000000000000001 /* Sentry */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		BB2000070000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 76CEE9372EB87CAA0062A37F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 76CEE93E2EB87CAA0062A37F;
+			remoteInfo = WallpaperExtractor;
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
 		76CEE93F2EB87CAA0062A37F /* WallpaperExtractor.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WallpaperExtractor.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB2000010000000000000001 /* WallpaperSiliconTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WallpaperSiliconTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -16,10 +32,24 @@
 			path = WallpaperExtractor;
 			sourceTree = "<group>";
 		};
+		BB2000020000000000000001 /* WallpaperSiliconTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = WallpaperSiliconTests;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		76CEE93C2EB87CAA0062A37F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA1000010000000000000001 /* Sparkle in Frameworks */,
+				AA1000020000000000000001 /* Sentry in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BB2000040000000000000001 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -33,6 +63,7 @@
 			isa = PBXGroup;
 			children = (
 				76CEE9412EB87CAA0062A37F /* WallpaperExtractor */,
+				BB2000020000000000000001 /* WallpaperSiliconTests */,
 				76CEE9402EB87CAA0062A37F /* Products */,
 			);
 			sourceTree = "<group>";
@@ -41,6 +72,7 @@
 			isa = PBXGroup;
 			children = (
 				76CEE93F2EB87CAA0062A37F /* WallpaperExtractor.app */,
+				BB2000010000000000000001 /* WallpaperSiliconTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -64,10 +96,34 @@
 			);
 			name = WallpaperExtractor;
 			packageProductDependencies = (
+				AA1000030000000000000001 /* Sparkle */,
+				AA1000040000000000000001 /* Sentry */,
 			);
 			productName = WallpaperExtractor;
 			productReference = 76CEE93F2EB87CAA0062A37F /* WallpaperExtractor.app */;
 			productType = "com.apple.product-type.application";
+		};
+		BB2000060000000000000001 /* WallpaperSiliconTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BB20000B0000000000000001 /* Build configuration list for PBXNativeTarget "WallpaperSiliconTests" */;
+			buildPhases = (
+				BB2000030000000000000001 /* Sources */,
+				BB2000040000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				BB2000080000000000000001 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				BB2000020000000000000001 /* WallpaperSiliconTests */,
+			);
+			name = WallpaperSiliconTests;
+			packageProductDependencies = (
+			);
+			productName = WallpaperSiliconTests;
+			productReference = BB2000010000000000000001 /* WallpaperSiliconTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
 		};
 /* End PBXNativeTarget section */
 
@@ -82,6 +138,10 @@
 					76CEE93E2EB87CAA0062A37F = {
 						CreatedOnToolsVersion = 26.1;
 					};
+					BB2000060000000000000001 = {
+						CreatedOnToolsVersion = 26.1;
+						TestTargetID = 76CEE93E2EB87CAA0062A37F;
+					};
 				};
 			};
 			buildConfigurationList = 76CEE93A2EB87CAA0062A37F /* Build configuration list for PBXProject "WallpaperExtractor" */;
@@ -95,10 +155,15 @@
 			minimizedProjectReferenceProxies = 1;
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 76CEE9402EB87CAA0062A37F /* Products */;
+			packageReferences = (
+				AA1000050000000000000001 /* XCRemoteSwiftPackageReference "Sparkle" */,
+				AA1000060000000000000001 /* XCRemoteSwiftPackageReference "sentry-cocoa" */,
+			);
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
 				76CEE93E2EB87CAA0062A37F /* WallpaperExtractor */,
+				BB2000060000000000000001 /* WallpaperSiliconTests */,
 			);
 		};
 /* End PBXProject section */
@@ -111,7 +176,54 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		BB2000030000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		BB2000080000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 76CEE93E2EB87CAA0062A37F /* WallpaperExtractor */;
+			targetProxy = BB2000070000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		AA1000050000000000000001 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = exactVersion;
+				version = 2.9.2;
+			};
+		};
+		AA1000060000000000000001 /* XCRemoteSwiftPackageReference "sentry-cocoa" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/getsentry/sentry-cocoa";
+			requirement = {
+				kind = exactVersion;
+				version = 8.46.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AA1000030000000000000001 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA1000050000000000000001 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+		AA1000040000000000000001 /* Sentry */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA1000060000000000000001 /* XCRemoteSwiftPackageReference "sentry-cocoa" */;
+			productName = Sentry;
+		};
+/* End XCSwiftPackageProductDependency section */
 
 /* Begin XCBuildConfiguration section */
 		76CEE9482EB87CAD0062A37F /* Debug */ = {
@@ -238,6 +350,7 @@
 		76CEE94B2EB87CAD0062A37F /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = new_icon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
@@ -250,8 +363,8 @@
 				DEVELOPMENT_TEAM = VW83JRZ9ZL;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
-				ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
-				ENABLE_OUTGOING_NETWORK_CONNECTIONS = NO;
+				ENABLE_INCOMING_NETWORK_CONNECTIONS = NO;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
 				ENABLE_RESOURCE_ACCESS_BLUETOOTH = NO;
@@ -266,30 +379,38 @@
 					"CI_SILENCE_GL_DEPRECATION=1",
 					"$(inherited)",
 				);
-				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = WallpaperExtractor/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Wallpaper Silicon";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.graphics-design";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2025-2026 Trinity Hades. GPLv3.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 15.6;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MARKETING_VERSION = 2.0.0;
-				PRODUCT_BUNDLE_IDENTIFIER = TrinityCodes.WallpaperExtractor;
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = com.trinitycodes.WallpaperSilicon;
+				PRODUCT_MODULE_NAME = WallpaperSilicon;
+				PRODUCT_NAME = "Wallpaper Silicon";
 				REGISTER_APP_GROUPS = YES;
+				SENTRY_DSN = "";
+				SPARKLE_FEED_URL = "";
+				SPARKLE_PUBLIC_ED_KEY = "";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 			};
 			name = Debug;
 		};
 		76CEE94C2EB87CAD0062A37F /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = new_icon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
@@ -302,8 +423,8 @@
 				DEVELOPMENT_TEAM = VW83JRZ9ZL;
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
-				ENABLE_INCOMING_NETWORK_CONNECTIONS = YES;
-				ENABLE_OUTGOING_NETWORK_CONNECTIONS = NO;
+				ENABLE_INCOMING_NETWORK_CONNECTIONS = NO;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
 				ENABLE_RESOURCE_ACCESS_BLUETOOTH = NO;
@@ -314,24 +435,65 @@
 				ENABLE_RESOURCE_ACCESS_PRINTING = NO;
 				ENABLE_RESOURCE_ACCESS_USB = NO;
 				ENABLE_USER_SELECTED_FILES = readwrite;
-				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = WallpaperExtractor/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Wallpaper Silicon";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.graphics-design";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2025-2026 Trinity Hades. GPLv3.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 15.6;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MARKETING_VERSION = 2.0.0;
-				PRODUCT_BUNDLE_IDENTIFIER = TrinityCodes.WallpaperExtractor;
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = com.trinitycodes.WallpaperSilicon;
+				PRODUCT_MODULE_NAME = WallpaperSilicon;
+				PRODUCT_NAME = "Wallpaper Silicon";
 				REGISTER_APP_GROUPS = YES;
+				SENTRY_DSN = "";
+				SPARKLE_FEED_URL = "";
+				SPARKLE_PUBLIC_ED_KEY = "";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		BB2000090000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = VW83JRZ9ZL;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.trinitycodes.WallpaperSiliconTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Wallpaper Silicon.app/Contents/MacOS/Wallpaper Silicon";
+			};
+			name = Debug;
+		};
+		BB20000A0000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = VW83JRZ9ZL;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.trinitycodes.WallpaperSiliconTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Wallpaper Silicon.app/Contents/MacOS/Wallpaper Silicon";
 			};
 			name = Release;
 		};
@@ -352,6 +514,15 @@
 			buildConfigurations = (
 				76CEE94B2EB87CAD0062A37F /* Debug */,
 				76CEE94C2EB87CAD0062A37F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		BB20000B0000000000000001 /* Build configuration list for PBXNativeTarget "WallpaperSiliconTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB2000090000000000000001 /* Debug */,
+				BB20000A0000000000000001 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

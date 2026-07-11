@@ -15,13 +15,67 @@ struct DesktopWallpaperSettingsView: View {
 }
 
 struct DesktopWallpaperMenuBarView: View {
+    @ObservedObject private var desktopPlayer = WallpaperDesktopPlayer.shared
+    @ObservedObject private var playlistPlayback = PlaylistPlaybackCoordinator.shared
+    @AppStorage("wallpaperPlayerMuted") private var muted = false
+
     var body: some View {
-        DesktopWallpaperControlPanel(placement: .menuBar) {
-            NSApp.activate(ignoringOtherApps: true)
-            NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
+        VStack(spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Wallpaper Silicon")
+                        .font(.headline)
+                    Text(desktopPlayer.activeProject?.title ?? "No wallpaper is active")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Circle()
+                    .fill(desktopPlayer.isActive ? Color.green : Color.secondary)
+                    .frame(width: 9, height: 9)
+            }
+
+            HStack(spacing: 8) {
+                Button { playlistPlayback.previous() } label: {
+                    Image(systemName: "backward.fill")
+                }
+                .disabled(playlistPlayback.activePlaylistID == nil)
+                Button { playlistPlayback.next() } label: {
+                    Image(systemName: "forward.fill")
+                }
+                .disabled(playlistPlayback.activePlaylistID == nil)
+                Button { muted.toggle() } label: {
+                    Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                }
+                Spacer()
+                Button(desktopPlayer.isActive ? "Stop" : "Open Library") {
+                    if desktopPlayer.isActive {
+                        desktopPlayer.stop()
+                    } else {
+                        openMainWindow()
+                    }
+                }
+                if desktopPlayer.isActive {
+                    Button("Open Library") { openMainWindow() }
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Divider()
+
+            DesktopWallpaperControlPanel(placement: .menuBar) {
+                openMainWindow()
+            }
         }
         .padding(8)
         .frame(width: 360)
+    }
+
+    private func openMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
     }
 }
 
@@ -94,7 +148,7 @@ private struct DesktopWallpaperControlPanel: View {
     @AppStorage("sceneRenderColorAdjustmentStrength") private var colorAdjustmentStrength = 0.35
     @AppStorage("sceneRenderTextScale") private var textScale = 1.0
     @AppStorage("sceneRenderPlaybackSpeed") private var playbackSpeed = 1.0
-    @AppStorage("sceneRenderWallpaperFPS") private var wallpaperFPS = 20.0
+    @AppStorage("sceneRenderWallpaperFPS") private var wallpaperFPS = 60.0
     @AppStorage("sceneRenderWallpaperSchemeColor") private var wallpaperSchemeColorRaw = "0.12 0.08 1.0"
     @AppStorage("sceneRenderWallpaperScaleMode") private var wallpaperScaleModeRaw =
         SceneWallpaperScaleMode.cover.rawValue
@@ -108,6 +162,7 @@ private struct DesktopWallpaperControlPanel: View {
 
     @ObservedObject private var desktopPlayer = WallpaperDesktopPlayer.shared
     @ObservedObject private var sceneScriptRuntime: SceneScriptRuntime
+    @ObservedObject private var playbackPolicy = WallpaperPlaybackPolicyController.shared
     @StateObject private var steamManager = SteamCMDManager()
     @State private var showAssignPopover = false
     @EnvironmentObject private var extractor: PackageExtractor
@@ -133,13 +188,6 @@ private struct DesktopWallpaperControlPanel: View {
         // Assign popover presented from the Assign button in the header.
     }
 
-    private func applyQualityPreset(overlay: Double, ray: Double, particles: Bool, fps: Double) {
-        doubleBindingForSelected("sceneRenderOverlayStrength", global: $overlayStrength).wrappedValue = overlay
-        doubleBindingForSelected("sceneRenderRayBlur", global: $rayBlur).wrappedValue = ray
-        boolBindingForSelected("sceneRenderShowParticles", global: $showParticles).wrappedValue = particles
-        doubleBindingForSelected("sceneRenderWallpaperFPS", global: $wallpaperFPS).wrappedValue = fps
-    }
-
     private var generalSettings: some View {
         VStack(alignment: .leading, spacing: 14) {
             if placement == .sheet {
@@ -148,30 +196,21 @@ private struct DesktopWallpaperControlPanel: View {
                     .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    applyQualityPreset(overlay: 0.25, ray: 0.25, particles: false, fps: 20)
-                } label: {
-                    Label("Performance", systemImage: "speedometer")
-                        .frame(maxWidth: .infinity)
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Performance", selection: $playbackPolicy.policy) {
+                    ForEach(WallpaperPerformancePolicy.allCases) { policy in
+                        Text(policy.title).tag(policy)
+                    }
                 }
-                .controlSize(.small)
-
-                Button {
-                    applyQualityPreset(overlay: 0.4, ray: 0.5, particles: true, fps: 30)
-                } label: {
-                    Label("Balanced", systemImage: "dial.medium")
-                        .frame(maxWidth: .infinity)
-                }
-                .controlSize(.small)
-
-                Button {
-                    applyQualityPreset(overlay: 0.65, ray: 0.75, particles: true, fps: 45)
-                } label: {
-                    Label("Quality", systemImage: "sparkles")
-                        .frame(maxWidth: .infinity)
-                }
-                .controlSize(.small)
+                .pickerStyle(.segmented)
+                Text(playbackPolicy.policy.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(playbackPolicy.budget.isSuspended
+                    ? "Playback is paused while the display is unavailable."
+                    : "Current target: \(playbackPolicy.budget.framesPerSecond) fps at \(Int(playbackPolicy.budget.resolutionScale * 100))% effect resolution")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             Divider()
@@ -210,25 +249,26 @@ private struct DesktopWallpaperControlPanel: View {
 
             Divider()
 
-            Picker("Texture", selection: Binding(
-                get: {
-                    let raw = selectedDisplayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderTextureSelectionMode", displayID: $0) } ?? textureSelectionModeRaw
-                    return SceneTextureSelectionMode(rawValue: raw) ?? .automatic
-                },
-                set: { (new: SceneTextureSelectionMode) in
-                    if let id = selectedDisplayID {
-                        WallpaperDisplaySettings.shared.setString(new.rawValue, forKey: "sceneRenderTextureSelectionMode", displayID: id)
-                    } else {
-                        textureSelectionModeRaw = new.rawValue
+            DisclosureGroup("Advanced Renderer Controls") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Picker("Texture", selection: Binding(
+                        get: {
+                            let raw = selectedDisplayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderTextureSelectionMode", displayID: $0) } ?? textureSelectionModeRaw
+                            return SceneTextureSelectionMode(rawValue: raw) ?? .automatic
+                        },
+                        set: { (new: SceneTextureSelectionMode) in
+                            if let id = selectedDisplayID {
+                                WallpaperDisplaySettings.shared.setString(new.rawValue, forKey: "sceneRenderTextureSelectionMode", displayID: id)
+                            } else {
+                                textureSelectionModeRaw = new.rawValue
+                            }
+                        })) {
+                        ForEach(SceneTextureSelectionMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
                     }
-                })) {
-                ForEach(SceneTextureSelectionMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            .pickerStyle(.menu)
+                    .pickerStyle(.menu)
 
-            VStack(alignment: .leading, spacing: 12) {
                 SceneDebugSliderRow(
                     title: "Overlay strength",
                     value: doubleBindingForSelected("sceneRenderOverlayStrength", global: $overlayStrength),
@@ -264,6 +304,8 @@ private struct DesktopWallpaperControlPanel: View {
                     value: doubleBindingForSelected("sceneRenderWallpaperFPS", global: $wallpaperFPS),
                     range: 12...60,
                     format: "%.0f")
+                }
+                .padding(.top, 8)
             }
 
             Divider()
@@ -467,7 +509,7 @@ private struct DesktopWallpaperControlPanel: View {
             colorAdjustmentStrength = 0.35
             textScale = 1.0
             playbackSpeed = 1.0
-            wallpaperFPS = 20.0
+            wallpaperFPS = 60.0
             wallpaperSchemeColorRaw = "0.12 0.08 1.0"
             wallpaperScaleModeRaw = SceneWallpaperScaleMode.cover.rawValue
             wallpaperPosition = 50

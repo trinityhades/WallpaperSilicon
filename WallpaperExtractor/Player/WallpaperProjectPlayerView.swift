@@ -4,6 +4,7 @@ import Combine
 import CoreImage
 import CoreText
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 struct WallpaperProjectPlayerView: View {
@@ -87,15 +88,10 @@ struct WallpaperProjectPlayerView: View {
                     }
                 case .video:
                     if let url = project.playableFileURL {
-                        WallpaperAlignedContent(
-                            contentSize: videoContentSize(for: url),
-                            settings: wallpaperPropertySettings
-                        ) {
-                            LoopingVideoView(
-                                url: url, muted: effectiveMuted, videoGravity: .resize
-                            )
-                            .background(Color.black)
-                        }
+                        AlignedVideoWallpaperView(
+                            url: url,
+                            muted: effectiveMuted,
+                            settings: wallpaperPropertySettings)
                     } else {
                         PlayerErrorView(message: "Missing video wallpaper file.")
                     }
@@ -172,17 +168,30 @@ struct WallpaperProjectPlayerView: View {
             showColorOptions: showColor)
     }
 
-    private func videoContentSize(for url: URL) -> CGSize {
-        let asset = AVURLAsset(url: url)
-        guard let track = asset.tracks(withMediaType: .video).first else {
-            return CGSize(width: 16, height: 9)
+}
+
+private struct AlignedVideoWallpaperView: View {
+    let url: URL
+    let muted: Bool
+    let settings: SceneWallpaperPropertySettings
+    @State private var contentSize = CGSize(width: 16, height: 9)
+
+    var body: some View {
+        WallpaperAlignedContent(contentSize: contentSize, settings: settings) {
+            LoopingVideoView(url: url, muted: muted, videoGravity: .resize)
+                .background(Color.black)
         }
-        let transformed = track.naturalSize.applying(track.preferredTransform)
-        let size = CGSize(width: abs(transformed.width), height: abs(transformed.height))
-        guard size.width > 0, size.height > 0 else {
-            return CGSize(width: 16, height: 9)
+        .task(id: url) {
+            let asset = AVURLAsset(url: url)
+            guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+                  let naturalSize = try? await track.load(.naturalSize),
+                  let transform = try? await track.load(.preferredTransform) else { return }
+            let transformed = naturalSize.applying(transform)
+            let resolved = CGSize(width: abs(transformed.width), height: abs(transformed.height))
+            if resolved.width > 0, resolved.height > 0 {
+                contentSize = resolved
+            }
         }
-        return size
     }
 }
 
@@ -308,6 +317,7 @@ private struct WebWallpaperView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> WKWebView {
+        SceneMouseTracker.shared.start(requireClickInteraction: requiresClickInteraction)
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = true
         let userController = WKUserContentController()
@@ -354,6 +364,7 @@ private struct WebWallpaperView: NSViewRepresentable {
         configuration.userContentController = userController
         configuration.allowsAirPlayForMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
+        configuration.setURLSchemeHandler(context.coordinator.schemeHandler, forURLScheme: "wallpapersilicon")
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
@@ -362,47 +373,47 @@ private struct WebWallpaperView: NSViewRepresentable {
         return webView
     }
 
+    private var requiresClickInteraction: Bool {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let source = String(data: data, encoding: .utf8)?.lowercased() else { return false }
+        return [
+            "onclick", "onmousedown", "onpointerdown", "addeventlistener('click",
+            "addeventlistener(\"click", "addeventlistener('mousedown",
+            "addeventlistener(\"mousedown", "pointerdown", "touchstart",
+        ].contains { source.contains($0) }
+    }
+
     func updateNSView(_ webView: WKWebView, context: Context) {
         guard context.coordinator.loadedURL != url else { return }
         context.coordinator.load(url: url, into: webView)
     }
 
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        coordinator.stopPointerForwarding()
+    }
+
     final class Coordinator: NSObject, WKNavigationDelegate {
         private let projectRootURL: URL
-        private var server: LocalHTTPFileServer?
-        private var baseURL: URL?
+        let schemeHandler: WallpaperProjectSchemeHandler
         var loadedURL: URL?
         private weak var webViewRef: WKWebView?
         private var pointerTimer: Timer?
 
         init(projectRootURL: URL) {
             self.projectRootURL = projectRootURL
-        }
-
-        deinit {
-            server?.stop()
-            stopPointerForwarding()
+            schemeHandler = WallpaperProjectSchemeHandler(rootURL: projectRootURL)
         }
 
         func load(url: URL, into webView: WKWebView) {
-            do {
-                if server == nil {
-                    server = LocalHTTPFileServer(rootURL: projectRootURL)
-                    baseURL = try server?.start()
-                }
-                guard let baseURL else {
-                    return
-                }
-
-                let relativePath = Self.relativePath(from: projectRootURL, to: url)
-                let targetURL = baseURL.appendingPathComponent(relativePath)
-                webView.load(URLRequest(url: targetURL))
-                // keep a weak reference and start forwarding pointer state once the page finishes
-                webViewRef = webView
-                loadedURL = url
-            } catch {
-                print("[WallpaperProjectPlayerView] Failed to start local web server: \(error)")
-            }
+            let relativePath = Self.relativePath(from: projectRootURL, to: url)
+            var components = URLComponents()
+            components.scheme = "wallpapersilicon"
+            components.host = "project"
+            components.path = "/" + relativePath
+            guard let targetURL = components.url else { return }
+            webView.load(URLRequest(url: targetURL))
+            webViewRef = webView
+            loadedURL = url
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -412,41 +423,40 @@ private struct WebWallpaperView: NSViewRepresentable {
         private func startPointerForwarding(to webView: WKWebView) {
             stopPointerForwarding()
             webViewRef = webView
-            pointerTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) {
-                [weak self, weak webView] _ in
-                guard let self = self, let webView = webView else { return }
-                guard let window = webView.window else { return }
-                let viewRectInWindow = webView.convert(webView.bounds, to: nil)
-                let screenRect = window.convertToScreen(viewRectInWindow)
-                let state = SceneMouseTracker.shared.pointerState(referenceFrame: screenRect)
-                guard state.count >= 4 else { return }
-                let normalizedX = state[0]
-                let normalizedY = state[1]
-                let down = state[2]
-                let clickPulse = state[3]
-                let localX = (normalizedX + 1) * 0.5 * Double(screenRect.width)
-                // Convert normalized Y (-1..1 where -1 = bottom, +1 = top) to CSS/web coordinates (0 = top)
-                let localY = (1 - normalizedY) * 0.5 * Double(screenRect.height)
-                let jsonObj: [String: Any] = [
-                    "normalized": ["x": normalizedX, "y": normalizedY],
-                    "local": ["x": localX, "y": localY],
-                    "down": down,
-                    "click": clickPulse,
-                ]
-                if let data = try? JSONSerialization.data(withJSONObject: jsonObj, options: []),
-                    let jsonString = String(data: data, encoding: .utf8)
-                {
-                    let js =
-                        "window.__receiveDesktopPointer && window.__receiveDesktopPointer(\(jsonString));"
-                    webView.evaluateJavaScript(js, completionHandler: nil)
-                }
-            }
+            pointerTimer = Timer(
+                timeInterval: 1.0 / 30.0,
+                target: self,
+                selector: #selector(forwardPointerState),
+                userInfo: nil,
+                repeats: true)
             if let timer = pointerTimer {
                 RunLoop.main.add(timer, forMode: .common)
             }
         }
 
-        private func stopPointerForwarding() {
+        @objc private func forwardPointerState() {
+            guard let webView = webViewRef, let window = webView.window else { return }
+            let viewRectInWindow = webView.convert(webView.bounds, to: nil)
+            let screenRect = window.convertToScreen(viewRectInWindow)
+            let state = SceneMouseTracker.shared.pointerState(referenceFrame: screenRect)
+            guard state.count >= 4 else { return }
+            let normalizedX = state[0]
+            let normalizedY = state[1]
+            let localX = (normalizedX + 1) * 0.5 * Double(screenRect.width)
+            let localY = (1 - normalizedY) * 0.5 * Double(screenRect.height)
+            let jsonObject: [String: Any] = [
+                "normalized": ["x": normalizedX, "y": normalizedY],
+                "local": ["x": localX, "y": localY],
+                "down": state[2],
+                "click": state[3],
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: jsonObject),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            webView.evaluateJavaScript(
+                "window.__receiveDesktopPointer && window.__receiveDesktopPointer(\(json));")
+        }
+
+        func stopPointerForwarding() {
             pointerTimer?.invalidate()
             pointerTimer = nil
             webViewRef = nil
@@ -463,6 +473,92 @@ private struct WebWallpaperView: NSViewRepresentable {
                 in: CharacterSet(charactersIn: "/"))
             return relative.isEmpty ? fileURL.lastPathComponent : relative
         }
+    }
+}
+
+private final class WallpaperProjectSchemeHandler: NSObject, WKURLSchemeHandler {
+    private let rootURL: URL
+
+    init(rootURL: URL) {
+        self.rootURL = rootURL.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let requestURL = urlSchemeTask.request.url,
+            let fileURL = resolvedFileURL(for: requestURL),
+            FileManager.default.fileExists(atPath: fileURL.path)
+        else {
+            urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
+            return
+        }
+
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+            let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            let range = byteRange(
+                from: urlSchemeTask.request.value(forHTTPHeaderField: "Range"),
+                fileSize: fileSize)
+            let data: Data
+            let status: Int
+            var headers: [String: String] = [
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "private, max-age=3600",
+                "Content-Type": UTType(filenameExtension: fileURL.pathExtension)?.preferredMIMEType
+                    ?? "application/octet-stream",
+            ]
+
+            if let range {
+                let handle = try FileHandle(forReadingFrom: fileURL)
+                defer { try? handle.close() }
+                try handle.seek(toOffset: UInt64(range.lowerBound))
+                data = try handle.read(upToCount: Int(range.count)) ?? Data()
+                status = 206
+                headers["Content-Range"] = "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(fileSize)"
+            } else {
+                data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
+                status = 200
+            }
+            headers["Content-Length"] = String(data.count)
+
+            guard let response = HTTPURLResponse(
+                url: requestURL,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers)
+            else {
+                throw URLError(.badServerResponse)
+            }
+            urlSchemeTask.didReceive(response)
+            urlSchemeTask.didReceive(data)
+            urlSchemeTask.didFinish()
+        } catch {
+            urlSchemeTask.didFailWithError(error)
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+
+    private func resolvedFileURL(for requestURL: URL) -> URL? {
+        let relative = requestURL.path.removingPercentEncoding?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        let candidate = rootURL.appendingPathComponentsSafe(relative)
+            .resolvingSymlinksInPath().standardizedFileURL
+        guard candidate.path == rootURL.path || candidate.path.hasPrefix(rootURL.path + "/") else {
+            return nil
+        }
+        return candidate
+    }
+
+    private func byteRange(from header: String?, fileSize: Int64) -> Range<Int64>? {
+        guard let header, header.hasPrefix("bytes=") else { return nil }
+        let value = header.dropFirst("bytes=".count)
+        let pieces = value.split(separator: "-", omittingEmptySubsequences: false)
+        guard pieces.count == 2, let start = Int64(pieces[0]), start >= 0, start < fileSize else {
+            return nil
+        }
+        let requestedEnd = Int64(pieces[1]) ?? (fileSize - 1)
+        let end = min(fileSize - 1, max(start, requestedEnd))
+        return start..<(end + 1)
     }
 }
 

@@ -4,7 +4,7 @@ import Foundation
 final class WallpaperDisplayAssignments {
     static let shared = WallpaperDisplayAssignments()
 
-    private let defaultsKey = "WallpaperExtractor.displayAssignments"
+    private let defaultsKey = "WallpaperSilicon.displayAssignments"
 
     private init() {}
 

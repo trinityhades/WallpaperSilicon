@@ -4,7 +4,7 @@ import Compression
 
 class TexDecoder {
     struct Options {
-        enum ChannelMode {
+        nonisolated enum ChannelMode {
             case alphaMaskCompatibility
             case shaderResource
         }

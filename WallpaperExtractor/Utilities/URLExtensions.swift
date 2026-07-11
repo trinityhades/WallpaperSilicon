@@ -1,6 +1,6 @@
 import Foundation
 
-extension URL {
+nonisolated extension URL {
     /// Safely appends a possibly nested relative path like "dir/sub/file.txt"
     /// by splitting on '/' and appending path components one by one.
     /// Marks all intermediate components as directories for correct path creation.

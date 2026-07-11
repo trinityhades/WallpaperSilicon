@@ -33,9 +33,9 @@ class PackageExtractor: ObservableObject {
 
     // Remove stale temporary raw exported files created for drag-and-drop.
     func cleanupTemporaryRawDirectory() {
-        cleanupTemporaryDirectory(named: "WallpaperExtractorRaw")
-        cleanupTemporaryDirectory(named: "WallpaperExtractorPreview")
-        cleanupTemporaryDirectory(named: "WallpaperExtractorPlayer")
+        cleanupTemporaryDirectory(named: "WallpaperSiliconRaw")
+        cleanupTemporaryDirectory(named: "WallpaperSiliconPreview")
+        cleanupTemporaryDirectory(named: "WallpaperSiliconPlayer")
     }
 
     private func cleanupTemporaryDirectory(named directoryName: String) {
@@ -81,7 +81,9 @@ class PackageExtractor: ObservableObject {
         }
         defer { url.stopAccessingSecurityScopedResource() }
 
-        let data = try Data(contentsOf: url)
+        // Map package bytes instead of copying the complete archive into a second
+        // heap allocation. Individual entries are decoded lazily when selected.
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
         let reader = PackageReader(data: data)
         self.lastSourceURL = url
         self.lastPackageData = data
@@ -99,39 +101,8 @@ class PackageExtractor: ObservableObject {
         self.fileTree = buildFileTree(from: entries)
         self.hasLoadedPackage = true
 
-        let total = max(1, entries.count)
-        var processed = 0
-        for entry in entries {
-            let lower = entry.name.lowercased()
-            if lower.hasSuffix(".tex") {
-                do {
-                    let texData = try reader.extractEntry(entry)
-                    if let image = try TexDecoder.decode(texData) {
-                        let imageName = (entry.name as NSString).lastPathComponent
-                        extractedImages.append(ExtractedImage(image: image, name: imageName))
-                    }
-                } catch {
-                    print("Failed to extract \(entry.name): \(error)")
-                }
-            } else {
-                // Try preview non-tex image files directly
-                do {
-                    let bytes = try reader.extractEntry(entry)
-                    if let image = decodeAnyImage(from: bytes) {
-                        let imageName = (entry.name as NSString).lastPathComponent
-                        extractedImages.append(ExtractedImage(image: image, name: imageName))
-                    }
-                } catch {
-                    // ignore preview failure
-                }
-            }
-            processed += 1
-            if processed % 10 == 0 || processed == total {  // reduce UI churn
-                let percent = Double(processed) / Double(total)
-                extractionProgress = percent
-                extractionMessage = "Processing \(processed)/\(total) files…"
-            }
-        }
+        extractionProgress = 1
+        extractionMessage = "Indexed \(entries.count) files"
 
         // Do not throw just because there are no previewable images.
         // Many packages contain videos or other assets; users should still be able to Export All.
@@ -690,7 +661,7 @@ class PackageExtractor: ObservableObject {
         throws -> URL
     {
         let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "WallpaperExtractorPreview", isDirectory: true)
+            "WallpaperSiliconPreview", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
 
         let originalName = (path as NSString).deletingPathExtension
@@ -727,7 +698,7 @@ class PackageExtractor: ObservableObject {
     func temporaryRawFileURL(for path: String) throws -> URL {
         let data = try dataFor(path: path)
         let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
-            "WallpaperExtractorRaw", isDirectory: true)
+            "WallpaperSiliconRaw", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         let fileName = (path as NSString).lastPathComponent
         // Avoid collisions by appending a short UUID if already exists

@@ -1755,6 +1755,7 @@ struct SceneWallpaperPlayerView: View {
     @StateObject private var ownedScriptRuntime = SceneScriptRuntime()
     @StateObject private var effectTimingProfiler = SceneEffectTimingProfiler()
     @StateObject private var frameTimingProfiler = SceneFrameTimingProfiler()
+    @ObservedObject private var playbackPolicy = WallpaperPlaybackPolicyController.shared
     @State private var showingDebugPanel = false
     @AppStorage("sceneRenderShowBaseContent") private var showBaseContent = true
     @AppStorage("sceneRenderShowEffectOverlays") private var showEffectOverlays = true
@@ -1772,7 +1773,7 @@ struct SceneWallpaperPlayerView: View {
     @AppStorage("sceneRenderPlaybackSpeed") private var playbackSpeed = 1.0
     @AppStorage("sceneRenderEnableDirectMetalShake") private var enableDirectMetalShake = true
     @AppStorage("sceneRenderDirectMetalAnimationRate") private var directMetalAnimationRate = 0.45
-    @AppStorage("sceneRenderWallpaperFPS") private var wallpaperFPS = 20.0
+    @AppStorage("sceneRenderWallpaperFPS") private var wallpaperFPS = 60.0
     @AppStorage("sceneRenderWallpaperSchemeColor") private var wallpaperSchemeColorRaw = "0.12 0.08 1.0"
     @AppStorage("sceneRenderWallpaperScaleMode") private var wallpaperScaleModeRaw =
         SceneWallpaperScaleMode.cover.rawValue
@@ -1781,6 +1782,9 @@ struct SceneWallpaperPlayerView: View {
     @AppStorage("sceneRenderWallpaperImageFilter") private var wallpaperImageFilterRaw =
         SceneWallpaperImageFilter.none.rawValue
     @AppStorage("sceneRenderWallpaperShowColorOptions") private var wallpaperShowColorOptions = false
+#if DEBUG
+    @AppStorage("WallpaperSilicon.debug.useLegacySceneRenderer") private var useLegacySceneRenderer = false
+#endif
     @AppStorage(DefaultWallpaperAssetSettings.defaultsKey) private var defaultAssetRootPath = ""
     @AppStorage("sceneRenderTextureSelectionMode") private var textureSelectionModeRaw =
         SceneTextureSelectionMode.automatic.rawValue
@@ -1958,13 +1962,27 @@ struct SceneWallpaperPlayerView: View {
         case .failed(let message):
             SceneMessageView(systemImage: "exclamationmark.triangle", message: message)
         case .loaded(let document):
-            SceneCanvasView(
+#if DEBUG
+            if useLegacySceneRenderer {
+                SceneCanvasView(
+                    document: document,
+                    muted: muted,
+                    debugSettings: debugSettings,
+                    frameRate: effectiveFrameRate,
+                    layerLabTargetID: $layerLabTargetID,
+                    layerLabEffectIndex: $layerLabEffectIndex)
+            } else {
+                MetalSceneCanvasView(
+                    document: document,
+                    debugSettings: debugSettings,
+                    frameRate: effectiveFrameRate)
+            }
+#else
+            MetalSceneCanvasView(
                 document: document,
-                muted: muted,
                 debugSettings: debugSettings,
-                frameRate: effectiveFrameRate,
-                layerLabTargetID: $layerLabTargetID,
-                layerLabEffectIndex: $layerLabEffectIndex)
+                frameRate: effectiveFrameRate)
+#endif
         }
     }
 
@@ -1972,30 +1990,8 @@ struct SceneWallpaperPlayerView: View {
         if showDebugUI {
             return 30
         }
-        let requestedFrameRate = min(60, max(12, doubleValue("sceneRenderWallpaperFPS", global: wallpaperFPS)))
-        return min(requestedFrameRate, normalPlaybackFrameCap)
-    }
-
-    private var normalPlaybackFrameCap: Double {
-        guard case .loaded(let document) = model.state else {
-            return 45
-        }
-        let complexityScore =
-            document.layers.count
-            + (document.effectCount * 2)
-            + (document.videoLayerCount * 4)
-            + (document.particleSystems.count * 3)
-
-        if complexityScore >= 120 {
-            return 24
-        }
-        if complexityScore >= 70 {
-            return 30
-        }
-        if complexityScore >= 35 {
-            return 40
-        }
-        return 50
+        let userCap = min(60, max(12, doubleValue("sceneRenderWallpaperFPS", global: wallpaperFPS)))
+        return max(1, min(userCap, Double(playbackPolicy.budget.framesPerSecond)))
     }
 
     private var debugSettings: SceneRenderDebugSettings {
@@ -2003,6 +1999,7 @@ struct SceneWallpaperPlayerView: View {
         let showBase = boolValue("sceneRenderShowBaseContent", global: showBaseContent)
         let showEffects = boolValue("sceneRenderShowEffectOverlays", global: showEffectOverlays)
         let showParts = boolValue("sceneRenderShowParticles", global: showParticles)
+            && playbackPolicy.budget.particleScale > 0
         let hover = debugPanelExpanded ? boolValue("sceneRenderShowHoverInspector", global: showHoverInspector) : false
         let layerLab = debugPanelExpanded ? boolValue("sceneRenderShowLayerLab", global: showLayerLab) : false
         let layerTarget = stringValue("sceneRenderLayerLabTargetID", global: layerLabTargetID)
@@ -7524,7 +7521,7 @@ private final class SceneAssetStore {
         rootURL = project.rootURL
         assetRootURLs = Self.discoverAssetRootURLs(startingAt: rootURL)
         if let packageURL = project.packageURL {
-            let data = try Data(contentsOf: packageURL)
+            let data = try Data(contentsOf: packageURL, options: .mappedIfSafe)
             let reader = PackageReader(data: data)
             let entries = try reader.readEntries()
             packageData = data
@@ -7899,7 +7896,7 @@ private final class SceneAssetStore {
 
     func temporaryFileURL(for path: String, fileExtension: String, data: Data) throws -> URL {
         let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("WallpaperExtractorPlayer", isDirectory: true)
+            .appendingPathComponent("WallpaperSiliconPlayer", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         let safeName = normalize(path)
             .replacingOccurrences(of: "/", with: "__")
@@ -8160,9 +8157,6 @@ private final class SceneAssetStore {
         if let configuredRoot = DefaultWallpaperAssetSettings.selectedRoot {
             appendIfValidAssetRoot(configuredRoot)
         }
-
-        appendIfValidAssetRoot(
-            URL(fileURLWithPath: "/path/to/WallpaperSilicon/WallpaperExtractor/assets"))
 
         if let bundledRoot = Bundle.main.resourceURL?
             .appendingPathComponent("assets", isDirectory: true)
@@ -9153,11 +9147,11 @@ private func projectUserProperty(
             name: name,
             label: label,
             kind: .checkbox,
-            defaultValue: .bool(boolValue(rawValue) ?? false))
+            defaultValue: .bool(sceneProjectBoolValue(rawValue) ?? false))
     case "slider":
-        let value = doubleValue(rawValue) ?? 0
-        let minValue = doubleValue(definition["min"]) ?? min(0, value)
-        let maxValue = doubleValue(definition["max"]) ?? max(1, value * 2)
+        let value = sceneProjectDoubleValue(rawValue) ?? 0
+        let minValue = sceneProjectDoubleValue(definition["min"]) ?? min(0, value)
+        let maxValue = sceneProjectDoubleValue(definition["max"]) ?? max(1, value * 2)
         return SceneScriptProperty(
             name: name,
             label: label,
@@ -9171,13 +9165,13 @@ private func projectUserProperty(
             name: name,
             label: label,
             kind: .color,
-            defaultValue: .text(stringValue(rawValue) ?? "1 1 1"))
+            defaultValue: .text(sceneProjectStringValue(rawValue) ?? "1 1 1"))
     case "combo":
         return SceneScriptProperty(
             name: name,
             label: label,
             kind: .text,
-            defaultValue: .text(stringValue(rawValue) ?? ""))
+            defaultValue: .text(sceneProjectStringValue(rawValue) ?? ""))
     default:
         guard let value = SceneScriptPropertyValue(projectValue: rawValue) else { return nil }
         return SceneScriptProperty(
@@ -9193,13 +9187,13 @@ private func projectUserProperty(
     }
 }
 
-private func stringValue(_ value: Any?) -> String? {
+private func sceneProjectStringValue(_ value: Any?) -> String? {
     if let string = value as? String { return string }
     if let number = value as? NSNumber { return number.stringValue }
     return nil
 }
 
-private func doubleValue(_ value: Any?) -> Double? {
+private func sceneProjectDoubleValue(_ value: Any?) -> Double? {
     if let double = value as? Double { return double }
     if let int = value as? Int { return Double(int) }
     if let number = value as? NSNumber { return number.doubleValue }
@@ -9214,7 +9208,7 @@ private func intValue(_ value: Any?) -> Int? {
     return nil
 }
 
-private func boolValue(_ value: Any?) -> Bool? {
+private func sceneProjectBoolValue(_ value: Any?) -> Bool? {
     if let bool = value as? Bool { return bool }
     if let number = value as? NSNumber { return number.boolValue }
     if let string = value as? String {
@@ -9232,11 +9226,11 @@ private func boolValue(_ value: Any?) -> Bool? {
 
 extension SceneScriptPropertyValue {
     fileprivate init?(projectValue value: Any?) {
-        if let bool = WallpaperExtractor.boolValue(value) {
+        if let bool = sceneProjectBoolValue(value) {
             self = .bool(bool)
-        } else if let number = WallpaperExtractor.doubleValue(value) {
+        } else if let number = sceneProjectDoubleValue(value) {
             self = .number(number)
-        } else if let string = WallpaperExtractor.stringValue(value) {
+        } else if let string = sceneProjectStringValue(value) {
             self = .text(string)
         } else {
             return nil

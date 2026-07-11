@@ -10,7 +10,7 @@ struct AboutView: View {
                 .font(.system(size: 60))
                 .foregroundColor(.brandAccent)
 
-            Text("Wallpaper Extractor")
+            Text("Wallpaper Silicon")
                 .font(.title)
                 .fontWeight(.bold)
 

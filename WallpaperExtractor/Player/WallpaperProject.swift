@@ -1,6 +1,6 @@
 import Foundation
 
-enum WallpaperProjectKind: String {
+nonisolated enum WallpaperProjectKind: String, Codable, Sendable {
     case scene
     case preset
     case web
@@ -20,7 +20,7 @@ enum WallpaperProjectKind: String {
     }
 }
 
-struct WallpaperProject: Identifiable, Hashable {
+nonisolated struct WallpaperProject: Identifiable, Hashable, Sendable {
     let rootURL: URL
     let projectJSONURL: URL?
     let packageURL: URL?
@@ -44,7 +44,7 @@ struct WallpaperProject: Identifiable, Hashable {
     }
 }
 
-enum WallpaperProjectError: LocalizedError {
+nonisolated enum WallpaperProjectError: LocalizedError {
     case missingProjectJSON(URL)
     case unreadableProjectJSON(URL)
     case noPackageLoaded
@@ -70,7 +70,7 @@ enum WallpaperProjectError: LocalizedError {
     }
 }
 
-enum WallpaperProjectLoader {
+nonisolated enum WallpaperProjectLoader {
     static func loadProject(at folderURL: URL) throws -> WallpaperProject {
         if folderURL.pathExtension.lowercased() == "pkg" {
             return try loadProject(forPackage: folderURL)

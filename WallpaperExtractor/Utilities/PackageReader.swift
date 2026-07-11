@@ -1,12 +1,12 @@
 import Foundation
 
-struct PackageEntry {
+nonisolated struct PackageEntry: Sendable {
     let name: String
     let offset: Int
     let size: Int
 }
 
-class PackageReader {
+nonisolated final class PackageReader: @unchecked Sendable {
     private let data: Data
     private var position: Int = 0
     private var dataStart: Int = 0

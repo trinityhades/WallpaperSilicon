@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import Foundation
 import WebKit
 import ObjectiveC
@@ -24,10 +25,10 @@ class SteamCMDManager: ObservableObject {
         }
     }
 
-    private static let defaultsKey = "steamcmd.path"
-    private static let installBaseDefaultsKey = "steamcmd.installBase"
-    private static let assetRootDefaultsKey = "steamcmd.selectedAssetRoot"
-    private static let keychainService = "WallpaperExtractor"
+    private static let defaultsKey = "WallpaperSilicon.steamcmd.path"
+    private static let installBaseDefaultsKey = "WallpaperSilicon.steamcmd.installBase"
+    private static let assetRootDefaultsKey = "WallpaperSilicon.steamcmd.selectedAssetRoot"
+    private static let keychainService = "WallpaperSilicon"
     private static let steamUsernameAccount = "steam.username"
 
     // Optional configured base directory for app installs (root that contains per-app folders).
@@ -68,7 +69,7 @@ class SteamCMDManager: ObservableObject {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library")
             .appendingPathComponent("Application Support")
-            .appendingPathComponent("WallpaperExtractor")
+            .appendingPathComponent("Wallpaper Silicon")
             .appendingPathComponent("steam_apps")
     }
 
@@ -172,7 +173,7 @@ class SteamCMDManager: ObservableObject {
         downloadProgress = "Checking saved Steam login..."
         try prepareSteamCMD()
 
-        let output = try runSteamCMD(
+        let output = try await runSteamCMD(
             arguments: ["+@NoPromptForPassword", "1", "+login", trimmed, "+quit"])
         if output.indicatesSteamLoginFailure {
             isLoggedIn = false
@@ -184,193 +185,43 @@ class SteamCMDManager: ObservableObject {
     }
 
     func login(username: String, password: String, steamGuardCode: String? = nil) async throws {
-        guard isSteamCMDInstalled else {
-            throw SteamCMDError.notInstalled
+        guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
+        let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUsername.isEmpty, !password.isEmpty else { throw SteamCMDError.notLoggedIn }
+
+        self.username = trimmedUsername
+        downloadProgress = "Signing in to Steam…"
+        try prepareSteamCMD()
+
+        var arguments: [String] = []
+        if let code = steamGuardCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
+            arguments += ["+set_steam_guard_code", code]
+        }
+        arguments += ["+login", trimmedUsername, password, "+quit"]
+
+        let output: String
+        do {
+            output = try await runSteamCMD(
+                arguments: arguments,
+                redacting: [password, steamGuardCode ?? "", trimmedUsername])
+        } catch {
+            isLoggedIn = false
+            throw SteamCMDError.loginFailed(error.localizedDescription)
         }
 
-        self.username = username
-        downloadProgress = "Logging in to Steam..."
-
-        do { try prepareSteamCMD() } catch { throw error }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-
-        // Build command with optional Steam Guard code
-        var command = "cd '\(steamDirectoryURL.path)' && ./\(steamCMDURL.lastPathComponent)"
-        if let code = steamGuardCode, !code.isEmpty {
-            command += " +set_steam_guard_code \(code)"
+        if output.indicatesSteamLoginFailure || output.localizedCaseInsensitiveContains("invalid password") {
+            isLoggedIn = false
+            throw SteamCMDError.loginFailed("Invalid Steam credentials or incomplete Steam Guard approval.")
         }
-        command += " +login \(username) \(password) +quit"
-
-        process.arguments = ["-c", command]
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        try process.run()
-
-        // Read output on a background thread and update UI on main thread
-        var allOutput = ""
-        var loginSucceeded = false
-        var loginFailed = false
-        var waitingForUserInfo = false
-
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let outputHandle = pipe.fileHandleForReading
-
-                while process.isRunning {
-                    let data = outputHandle.availableData
-                    if !data.isEmpty, let output = String(data: data, encoding: .utf8) {
-                        allOutput += output
-                        print("[SteamCMD] \(output)", terminator: "")
-
-                        // Parse steamcmd output for meaningful status updates
-                        let lines = output.components(separatedBy: "\n").filter { !$0.isEmpty }
-                        for line in lines {
-                            // Check for login success/failure indicators
-                            if line.contains("Waiting for user info") {
-                                waitingForUserInfo = true
-                            } else if waitingForUserInfo
-                                && line.trimmingCharacters(in: .whitespacesAndNewlines) == "OK"
-                            {
-                                loginSucceeded = true
-                                waitingForUserInfo = false
-                            } else if line.contains("Logged in OK")
-                                || line.contains("user info...OK")
-                            {
-                                loginSucceeded = true
-                            } else if line.contains("FAILED") || line.contains("Invalid Password")
-                                || line.contains("Login Failure")
-                            {
-                                loginFailed = true
-                            }
-
-                            Task { @MainActor in
-                                if line.contains("Steam Guard mobile authenticator")
-                                    || line.contains("two-factor")
-                                {
-                                    self.downloadProgress =
-                                        "🔐 Waiting for Steam Guard approval on your mobile device..."
-                                } else if line.contains("Waiting for confirmation") {
-                                    self.downloadProgress =
-                                        "🔐 Waiting for Steam Guard confirmation..."
-                                } else if line.contains("Waiting for client config")
-                                    || line.contains("client config")
-                                {
-                                    self.downloadProgress = "⏳ Loading Steam configuration..."
-                                } else if line.contains("Waiting for user info")
-                                    || line.contains("user info")
-                                {
-                                    self.downloadProgress = "⏳ Retrieving user information..."
-                                } else if line.contains("Logging in user") {
-                                    self.downloadProgress = "🔄 Authenticating with Steam..."
-                                } else if line.contains("Logged in OK") || line.contains("Success")
-                                {
-                                    self.downloadProgress = "✅ Login successful!"
-                                } else if line.contains("FAILED")
-                                    || line.contains("Invalid Password")
-                                {
-                                    self.downloadProgress = "❌ Login failed"
-                                } else if !line.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    .isEmpty
-                                {
-                                    // Show any non-empty line as progress
-                                    self.downloadProgress =
-                                        "🔄 \(line.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))"
-                                }
-                            }
-                        }
-                    }
-                    Thread.sleep(forTimeInterval: 0.1)
-                }
-
-                // Read any remaining data
-                let remainingData = outputHandle.readDataToEndOfFile()
-                if !remainingData.isEmpty, let output = String(data: remainingData, encoding: .utf8)
-                {
-                    allOutput += output
-                    print("[SteamCMD] \(output)", terminator: "")
-
-                    // Check final output for login indicators
-                    let lines = output.components(separatedBy: "\n")
-                    for line in lines {
-                        if line.contains("Waiting for user info") {
-                            waitingForUserInfo = true
-                        } else if waitingForUserInfo
-                            && line.trimmingCharacters(in: .whitespacesAndNewlines) == "OK"
-                        {
-                            loginSucceeded = true
-                            waitingForUserInfo = false
-                        } else if line.contains("Logged in OK") || line.contains("user info...OK") {
-                            loginSucceeded = true
-                        } else if line.contains("FAILED") || line.contains("Invalid Password")
-                            || line.contains("Login Failure")
-                        {
-                            loginFailed = true
-                        }
-                    }
-                }
-
-                // Also check the complete output for the pattern
-                if !loginSucceeded && allOutput.contains("Waiting for user info") {
-                    let allLines = allOutput.components(separatedBy: "\n")
-                    for (index, line) in allLines.enumerated() {
-                        if line.contains("Waiting for user info") && index + 1 < allLines.count {
-                            let nextLine = allLines[index + 1].trimmingCharacters(
-                                in: .whitespacesAndNewlines)
-                            if nextLine == "OK" {
-                                loginSucceeded = true
-                                break
-                            }
-                        }
-                    }
-                }
-
-                print("[SteamCMD] Process completed with exit code: \(process.terminationStatus)")
-
-                process.waitUntilExit()
-                continuation.resume()
-            }
+        guard output.localizedCaseInsensitiveContains("logged in ok")
+            || output.localizedCaseInsensitiveContains("user info...ok")
+        else {
+            isLoggedIn = false
+            throw SteamCMDError.loginFailed("Steam did not confirm the login.")
         }
 
-        // Check for explicit login success in output, not just exit code
-        if loginFailed {
-            // Explicit failure detected in output
-            if allOutput.contains("Invalid Password") {
-                throw SteamCMDError.loginFailed("Invalid username or password")
-            } else if allOutput.contains("two-factor") || allOutput.contains("Steam Guard") {
-                throw SteamCMDError.loginFailed(
-                    "Steam Guard authentication required but not completed")
-            } else {
-                throw SteamCMDError.loginFailed("Login failed: \(allOutput)")
-            }
-        } else if loginSucceeded {
-            // Explicit success detected in output
-            isLoggedIn = true
-            downloadProgress = "✅ Successfully logged in!"
-        } else if process.terminationStatus == 0 {
-            // Process exited cleanly but no explicit success/failure - check for known issues
-            if allOutput.contains("operation not permitted") {
-                throw SteamCMDError.permissionDenied(
-                    "Execution blocked. Try moving steamcmd to ~/Steam and running: chmod +x steamcmd && xattr -d com.apple.quarantine steamcmd"
-                )
-            }
-            // Exit code 0 but no "Logged in OK" - treat as uncertain/failed
-            throw SteamCMDError.loginFailed(
-                "Login process completed but status unclear. Output: \(allOutput)")
-        } else {
-            // Non-zero exit code
-            if allOutput.contains("operation not permitted") {
-                throw SteamCMDError.permissionDenied(
-                    "Execution blocked. Try moving steamcmd to ~/Steam and running: chmod +x steamcmd && xattr -d com.apple.quarantine steamcmd"
-                )
-            }
-            throw SteamCMDError.loginFailed(
-                "Process failed with exit code \(process.terminationStatus). Output: \(allOutput)")
-        }
+        isLoggedIn = true
+        downloadProgress = "Signed in to Steam"
     }
 
     func parseWorkshopURL(_ urlString: String) throws -> String {
@@ -411,64 +262,29 @@ class SteamCMDManager: ObservableObject {
             isDownloading = false
         }
 
-        do { try prepareSteamCMD() } catch { throw error }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        let cmd =
-            "cd '\(steamDirectoryURL.path)' && ./\(steamCMDURL.lastPathComponent) +login \(username) "
-            + "+workshop_download_item \(workshopAppID) \(workshopID) validate +quit"
-        process.arguments = ["-c", cmd]
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        // Read output asynchronously
-        let outputHandle = pipe.fileHandleForReading
-        outputHandle.readabilityHandler = { handle in
-            let data = handle.availableData
-            if let output = String(data: data, encoding: .utf8), !output.isEmpty {
-                print("[SteamCMD Download] \(output)", terminator: "")
-                Task { @MainActor in
-                    self.downloadProgress =
-                        output.components(separatedBy: "\n").last ?? self.downloadProgress
-                }
-            }
+        try prepareSteamCMD()
+        let output = try await runSteamCMD(
+            arguments: [
+                "+login", username,
+                "+workshop_download_item", workshopAppID, workshopID, "validate",
+                "+quit",
+            ],
+            redacting: [username])
+        if output.indicatesSteamLoginFailure {
+            isLoggedIn = false
+            throw SteamCMDError.loginFailed("Your Steam session expired. Sign in again.")
         }
 
-        try process.run()
-        process.waitUntilExit()
-
-        outputHandle.readabilityHandler = nil
-        print("[SteamCMD Download] Process completed with exit code: \(process.terminationStatus)")
-
-        if process.terminationStatus == 0 {
-            downloadProgress = "Download complete!"
-
-            // The downloaded content is in ~/Library/Application Support/Steam/steamapps/workshop/content/431960/{workshopID}
-            let homeDirectory = FileManager.default.homeDirectoryForCurrentUser.path
-            let downloadPath =
-                "\(homeDirectory)/Library/Application Support/Steam/steamapps/workshop/content/\(workshopAppID)/\(workshopID)"
-            let url = URL(fileURLWithPath: downloadPath)
-
-            if FileManager.default.fileExists(atPath: downloadPath) {
-                lastDownloadedPath = url
-                return url
-            } else {
-                throw SteamCMDError.downloadFailed(
-                    "Download completed but files not found at expected location")
-            }
-        } else {
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
-            if output.contains("operation not permitted") {
-                throw SteamCMDError.permissionDenied(
-                    "Execution blocked. Try moving steamcmd to ~/Steam and running: chmod +x steamcmd && xattr -d com.apple.quarantine steamcmd"
-                )
-            }
-            throw SteamCMDError.downloadFailed(output)
+        downloadProgress = "Download complete"
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Steam/steamapps/workshop/content")
+            .appendingPathComponent(workshopAppID)
+            .appendingPathComponent(workshopID)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw SteamCMDError.downloadFailed("Download completed but the Workshop folder was not found.")
         }
+        lastDownloadedPath = url
+        return url
     }
 
     func updateWallpaperEngineSubscriptions() async throws {
@@ -582,7 +398,7 @@ class SteamCMDManager: ObservableObject {
 
             args.append("+quit")
 
-            let output = try runSteamCMD(arguments: args)
+            let output = try await runSteamCMD(arguments: args)
             if output.indicatesSteamLoginFailure {
                 isLoggedIn = false
                 throw SteamCMDError.loginFailed("Saved Steam login expired. Please sign in again.")
@@ -787,7 +603,7 @@ class SteamCMDManager: ObservableObject {
         if !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             steamProfileID = findSteamID64ForUsername(username)
         }
-        if let sid = steamProfileID {
+        if steamProfileID != nil {
             profilePatterns = [
                 "https://steamcommunity.com/profiles/%@/myworkshopfiles/?appid=%@&p=%d&browsefilter=mysubscriptions",
                 "https://steamcommunity.com/profiles/%@/myworkshopfiles?appid=%@&p=%d&browsefilter=mysubscriptions",
@@ -914,10 +730,10 @@ class SteamCMDManager: ObservableObject {
             // Could not automatically detect the subscriptions page in the embedded web view.
             // Present an interactive window so the user can login/ensure the session is available
             // to this WKWebView instance, then click "Scrape" to extract the items.
-            let itemsFromUser: [[String: Any]] = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[[String: Any]], Error>) in
+            let linksFromUser: [String] = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[String], Error>) in
                 var didResume = false
                 var cleanup: (() -> Void)? = nil
-                func resumeSuccess(_ v: [[String: Any]]) {
+                func resumeSuccess(_ v: [String]) {
                     if !didResume {
                         didResume = true
                         cleanup?()
@@ -1016,11 +832,11 @@ class SteamCMDManager: ObservableObject {
                                 return
                             }
                             if let items = obj["items"] as? [[String: Any]] {
-                                resumeSuccess(items)
+                                resumeSuccess(items.compactMap { $0["link"] as? String })
                                 Task { @MainActor in win.close() }
                                 return
                             } else if let arr = obj["items"] as? [Any], let itemsArr = arr as? [[String: Any]] {
-                                resumeSuccess(itemsArr)
+                                resumeSuccess(itemsArr.compactMap { $0["link"] as? String })
                                 Task { @MainActor in win.close() }
                                 return
                             }
@@ -1067,10 +883,8 @@ class SteamCMDManager: ObservableObject {
             }
 
             // Convert extracted items into publishedfileids
-            for item in itemsFromUser {
-                if let link = item["link"] as? String {
-                    if let id = try? parseWorkshopURL(link) { foundIDs.append(id) }
-                }
+            for link in linksFromUser {
+                if let id = try? parseWorkshopURL(link) { foundIDs.append(id) }
             }
         }
 
@@ -1134,8 +948,6 @@ class SteamCMDManager: ObservableObject {
     func setSteamCMDPath(_ url: URL) {
         print("[SteamCMDManager] Setting steamcmd path -> \(url.path)")
         configuredSteamCMDPath = url
-        // Try to make it usable right away
-        try? prepareSteamCMD()
     }
 
     func resetSteamCMDPath() {
@@ -1179,34 +991,10 @@ class SteamCMDManager: ObservableObject {
     private func prepareSteamCMD() throws {
         guard let url = effectiveSteamCMDURL ?? configuredSteamCMDPath else { return }
         let path = url.path
-        // If the file isn't executable, try to chmod +x
-        if !FileManager.default.isExecutableFile(atPath: path) {
-            let chmod = Process()
-            chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
-            chmod.arguments = ["+x", path]
-            try chmod.run()
-            chmod.waitUntilExit()
-        }
-        // Remove quarantine if present (Gatekeeper can block exec -> operation not permitted)
-        let xattrList = Process()
-        xattrList.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-        xattrList.arguments = ["-p", "com.apple.quarantine", path]
-        let pipe = Pipe()
-        xattrList.standardOutput = pipe
-        xattrList.standardError = Pipe()
-        try? xattrList.run()
-        xattrList.waitUntilExit()
-        if xattrList.terminationStatus == 0 {  // attribute exists
-            let xattrDel = Process()
-            xattrDel.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-            xattrDel.arguments = ["-d", "com.apple.quarantine", path]
-            try? xattrDel.run()
-            xattrDel.waitUntilExit()
-            if xattrDel.terminationStatus != 0 {
-                throw SteamCMDError.permissionDenied(
-                    "Unable to remove quarantine from steamcmd. Run: xattr -d com.apple.quarantine \"\(path)\""
-                )
-            }
+        guard FileManager.default.isExecutableFile(atPath: path) else {
+            throw SteamCMDError.permissionDenied(
+                "The selected SteamCMD file is not executable. Choose another installation or explicitly repair its permissions in Finder or Terminal."
+            )
         }
 
         // Warn if inside app container; execution may be restricted in some setups
@@ -1216,117 +1004,43 @@ class SteamCMDManager: ObservableObject {
         }
     }
 
-    private func runSteamCMD(arguments: [String]) throws -> String {
-        let process = Process()
-        process.executableURL = steamCMDURL
-        process.currentDirectoryURL = steamDirectoryURL
-        process.arguments = arguments
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        try process.run()
-
-        let handle = pipe.fileHandleForReading
-        let outputBuilder = NSMutableString()
-        handle.readabilityHandler = { fileHandle in
-            let data = fileHandle.availableData
-            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-            outputBuilder.append(chunk)
-            print("[SteamCMD] \(chunk)", terminator: "")
-
-            // Parse chunk lines and present friendlier progress messages to the UI
-            Task { @MainActor in
-                let lines = chunk.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                var lastFriendly: String? = nil
-                for line in lines {
-                    let l = line.lowercased()
-                    var friendly: String? = nil
-
-                    if l.contains("redirecting stderr") {
-                        friendly = "📁 Redirecting Steam logs..."
-                    } else if l.contains("logging directory") {
-                        friendly = "📁 Preparing Steam logs..."
-                    } else if l.contains("checking for available updates") {
-                        friendly = "⏳ Checking for updates..."
-                    } else if l.contains("verifying installation") {
-                        friendly = "🔍 Verifying installation..."
-                    } else if l.contains("loading steam api") {
-                        friendly = "🔌 Loading Steam API..."
-                    } else if l.contains("logging in using cached credentials") || l.contains("using cached login") {
-                        friendly = "🔐 Using saved Steam login..."
-                    } else if l.contains("logging in user") {
-                        friendly = "🔄 Authenticating with Steam..."
-                    } else if l.contains("waiting for client config") || l.contains("client config") {
-                        friendly = "⏳ Loading Steam configuration..."
-                    } else if l.contains("waiting for user info") || l.contains("user info") {
-                        friendly = "⏳ Retrieving user information..."
-                    } else if l.contains("waiting for confirmation") {
-                        friendly = "🔐 Waiting for Steam Guard confirmation..."
-                    } else if l.contains("update state") || l.contains("updating workshop items") || l.contains("preallocating") || l.contains("progress:") {
-                        // Try to extract a numeric progress value
-                        if let regex = try? NSRegularExpression(pattern: "progress:\\s*([0-9]+(?:\\.[0-9]+)?)", options: [.caseInsensitive]) {
-                            let nsLine = line as NSString
-                            if let m = regex.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)), m.numberOfRanges >= 2 {
-                                let p = nsLine.substring(with: m.range(at: 1))
-                                friendly = "⬇️ Updating Workshop items: \(p)%"
-                            } else {
-                                // Fallback: try to find a bare percent number
-                                if let regex2 = try? NSRegularExpression(pattern: "([0-9]{1,3}(?:\\.[0-9]+)?)\\s*%", options: [.caseInsensitive]),
-                                   let m2 = regex2.firstMatch(in: line, options: [], range: NSRange(location: 0, length: nsLine.length)), m2.numberOfRanges >= 2 {
-                                    let p2 = nsLine.substring(with: m2.range(at: 1))
-                                    friendly = "⬇️ Updating Workshop items: \(p2)%"
-                                } else {
-                                    friendly = "⬇️ Updating Workshop items..."
-                                }
-                            }
-                        } else {
-                            friendly = "⬇️ Updating Workshop items..."
-                        }
-                    } else if l.contains("success!") || l.contains("subscriptions updated") || l.contains("download complete") || l.contains("fully installed") {
-                        friendly = "✅ Subscriptions updated"
-                    } else if l.contains("timed out") && l.contains("update") {
-                        friendly = "⚠️ Update timed out waiting for update to start"
-                    } else if l.contains("operation not permitted") {
-                        friendly = "❌ Permission denied while running SteamCMD"
-                    } else if l.range(of: "error! app '?\\d+'? state is 0x", options: .regularExpression) != nil {
-                        friendly = "❌ SteamCMD reported an app update error"
-                    } else if !line.isEmpty {
-                        // Default: show the raw line (trimmed)
-                        friendly = line
-                    }
-
-                    lastFriendly = friendly
-                }
-
-                if let msg = lastFriendly {
-                    self.downloadProgress = msg
-                }
+    private func runSteamCMD(
+        arguments: [String],
+        redacting secrets: [String] = []
+    ) async throws -> String {
+        let result = try await SteamSubprocessRunner.shared.run(
+            executable: steamCMDURL,
+            currentDirectory: steamDirectoryURL,
+            arguments: arguments,
+            redacting: secrets
+        ) { chunk in
+            let progress = Self.friendlyProgress(from: chunk)
+            guard let progress else { return }
+            Task { @MainActor [weak self] in
+                self?.downloadProgress = progress
             }
         }
+        return result.output
+    }
 
-        process.waitUntilExit()
-        handle.readabilityHandler = nil
-
-        let remainingData = handle.readDataToEndOfFile()
-        if let remaining = String(data: remainingData, encoding: .utf8), !remaining.isEmpty {
-            outputBuilder.append(remaining)
-            print("[SteamCMD] \(remaining)", terminator: "")
+    nonisolated private static func friendlyProgress(from chunk: String) -> String? {
+        let line = chunk.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last { !$0.isEmpty }
+        guard let line else { return nil }
+        let lower = line.lowercased()
+        if lower.contains("checking for available updates") { return "Checking for SteamCMD updates…" }
+        if lower.contains("verifying installation") { return "Verifying Steam installation…" }
+        if lower.contains("logging in") { return "Signing in to Steam…" }
+        if lower.contains("waiting for confirmation") || lower.contains("steam guard") {
+            return "Waiting for Steam Guard confirmation…"
         }
-
-        let output = outputBuilder as String
-
-        if process.terminationStatus != 0 {
-            if output.contains("operation not permitted") {
-                throw SteamCMDError.permissionDenied(
-                    "Execution blocked. Try moving steamcmd to ~/Steam and running: chmod +x steamcmd && xattr -d com.apple.quarantine steamcmd"
-                )
-            }
-            throw SteamCMDError.downloadFailed(output)
+        if lower.contains("downloading") || lower.contains("progress:") || lower.contains("update state") {
+            return "Downloading Workshop content…"
         }
-
-        return output
+        if lower.contains("success") || lower.contains("fully installed") { return "Steam operation complete" }
+        if lower.contains("error") || lower.contains("failed") { return "Steam reported an error" }
+        return line.count <= 120 ? line : String(line.prefix(117)) + "…"
     }
 
     func installSteamCMD(to installDir: URL? = nil) async throws -> URL {
@@ -1344,15 +1058,27 @@ class SteamCMDManager: ObservableObject {
             throw SteamCMDError.downloadFailed("Failed to download SteamCMD")
         }
 
-        downloadProgress = "Installing SteamCMD..."
-        // Extract archive into baseDir
-        let tar = Process()
-        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.currentDirectoryURL = baseDir
-        tar.arguments = ["-xzf", tmpFile.path]
-        try tar.run()
-        tar.waitUntilExit()
-        if tar.terminationStatus != 0 { throw SteamCMDError.downloadFailed("Extraction failed") }
+        downloadProgress = "Validating SteamCMD…"
+        let listing = try await SteamSubprocessRunner.shared.run(
+            executable: URL(fileURLWithPath: "/usr/bin/tar"),
+            currentDirectory: nil,
+            arguments: ["-tzf", tmpFile.path]).output
+        let entries = listing.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        guard !entries.isEmpty,
+            entries.allSatisfy({ entry in
+                !entry.hasPrefix("/")
+                    && !entry.split(separator: "/").contains("..")
+                    && !entry.contains("\\")
+            })
+        else {
+            throw SteamCMDError.downloadFailed("SteamCMD archive contains an unsafe path")
+        }
+
+        downloadProgress = "Installing SteamCMD…"
+        _ = try await SteamSubprocessRunner.shared.run(
+            executable: URL(fileURLWithPath: "/usr/bin/tar"),
+            currentDirectory: baseDir,
+            arguments: ["-xzf", tmpFile.path])
 
         // Pick the installed executable: prefer 'steamcmd', fallback to 'steamcmd.sh'
         let fm = FileManager.default
@@ -1361,11 +1087,14 @@ class SteamCMDManager: ObservableObject {
         let steamcmd = fm.fileExists(atPath: exe.path) ? exe : sh
 
         // Ensure executable bit
-        let chmod = Process()
-        chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
-        chmod.arguments = ["+x", steamcmd.path]
-        try? chmod.run()
-        chmod.waitUntilExit()
+        _ = try? await SteamSubprocessRunner.shared.run(
+            executable: URL(fileURLWithPath: "/bin/chmod"),
+            currentDirectory: baseDir,
+            arguments: ["+x", steamcmd.path])
+        _ = try? await SteamSubprocessRunner.shared.run(
+            executable: URL(fileURLWithPath: "/usr/bin/xattr"),
+            currentDirectory: baseDir,
+            arguments: ["-d", "com.apple.quarantine", steamcmd.path])
 
         configuredSteamCMDPath = steamcmd
         return steamcmd
@@ -1387,68 +1116,20 @@ class SteamCMDManager: ObservableObject {
 
         try prepareSteamCMD()
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        let loginName = isLoggedIn ? username : "anonymous"
+        let output = try await runSteamCMD(
+            arguments: [
+                "+force_install_dir", base.path,
+                "+@sSteamCmdForcePlatformType", forcePlatform,
+                "+login", loginName,
+                "+app_update", appID, "validate",
+                "+quit",
+            ],
+            redacting: isLoggedIn ? [username] : [])
 
-        // Use steamcmd's force platform setting to request Windows build.
-        // Build command: cd to steam directory and run steamcmd with force platform
-        var cmd = "cd '\(steamDirectoryURL.path)' && ./\(steamCMDURL.lastPathComponent) "
-        cmd += "+@sSteamCmdForcePlatformType \(forcePlatform) "
-        // Use existing login state if possible; otherwise anonymous
-        if isLoggedIn {
-            cmd += "+login \(username) "
-        } else {
-            cmd += "+login anonymous "
-        }
-        cmd += "+app_update \(appID) validate +quit"
-
-        process.arguments = ["-c", cmd]
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        try process.run()
-
-        let outHandle = pipe.fileHandleForReading
-        // Read output asynchronously to update progress
-        outHandle.readabilityHandler = { handle in
-            let data = handle.availableData
-            if let s = String(data: data, encoding: .utf8), !s.isEmpty {
-                Task { @MainActor in
-                    self.downloadProgress =
-                        s.components(separatedBy: "\n").last ?? self.downloadProgress
-                }
-                print("[SteamCMD app_update] \(s)", terminator: "")
-            }
-        }
-
-        process.waitUntilExit()
-        outHandle.readabilityHandler = nil
-
-        // Read any remaining output and check for explicit SteamCMD error states
-        let remainingData = pipe.fileHandleForReading.readDataToEndOfFile()
-        let remainingOutput = String(data: remainingData, encoding: .utf8) ?? ""
-
-        // If SteamCMD printed an "Error! App 'NNNN' state is 0x..." line, treat as failure
-        if remainingOutput.range(
+        if output.range(
             of: #"Error! App '?\d+'? state is 0x"#, options: .regularExpression) != nil
         {
-            if remainingOutput.contains("operation not permitted") {
-                throw SteamCMDError.permissionDenied(
-                    "Execution blocked. Try removing quarantine on steamcmd or moving it to ~/Steam"
-                )
-            }
-            throw SteamCMDError.downloadFailed("App download failed: \(remainingOutput)")
-        }
-
-        if process.terminationStatus != 0 {
-            let output = remainingOutput
-            if output.contains("operation not permitted") {
-                throw SteamCMDError.permissionDenied(
-                    "Execution blocked. Try removing quarantine on steamcmd or moving it to ~/Steam"
-                )
-            }
             throw SteamCMDError.downloadFailed("App download failed: \(output)")
         }
 
@@ -1485,12 +1166,12 @@ class SteamCMDManager: ObservableObject {
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         for root in roots {
             var dest = destination.appendingPathComponent(
-                root.deletingLastPathComponent().lastPathComponent)
+                root.lastPathComponent)
             // If collision, append numeric suffix
             var index = 1
             while fm.fileExists(atPath: dest.path) {
                 dest = destination.appendingPathComponent(
-                    "\(root.deletingLastPathComponent().lastPathComponent)-\(index)")
+                    "\(root.lastPathComponent)-\(index)")
                 index += 1
             }
             try fm.copyItem(at: root, to: dest)
@@ -1506,8 +1187,34 @@ class SteamCMDManager: ObservableObject {
         if roots.isEmpty {
             throw SteamCMDError.downloadFailed("No asset folders found in installed app")
         }
+        let version = managedAssetVersion(for: roots)
+        let versionedDestination = destination.appendingPathComponent(
+            "\(appID)-\(version)", isDirectory: true)
+        let existing = findAssetRoots(in: versionedDestination)
+        let copied = existing.isEmpty
+            ? try extractAssetRoots(roots, to: versionedDestination)
+            : existing
+        guard let managedRoot = copied.first else {
+            throw SteamCMDError.downloadFailed("Wallpaper Engine assets could not be prepared")
+        }
+        setDefaultWallpaperAssetRoot(managedRoot)
         return true
-        // return try extractAssetRoots(roots, to: destination)
+    }
+
+    private func managedAssetVersion(for roots: [URL]) -> String {
+        var hasher = SHA256()
+        for root in roots.sorted(by: { $0.path < $1.path }) {
+            hasher.update(data: Data(root.lastPathComponent.utf8))
+            if let values = try? root.resourceValues(forKeys: [
+                .contentModificationDateKey, .fileSizeKey,
+            ]) {
+                hasher.update(data: Data(String(values.contentModificationDate?.timeIntervalSince1970 ?? 0).utf8))
+                hasher.update(data: Data(String(values.fileSize ?? 0).utf8))
+            }
+        }
+        return hasher.finalize().prefix(6)
+            .map { String(format: "%02x", $0) }
+            .joined()
     }
 
     // Scan local Steam caches and userdata for workshop item IDs the user has visited

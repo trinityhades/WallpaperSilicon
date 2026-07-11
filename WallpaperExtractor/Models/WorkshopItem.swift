@@ -1,19 +1,19 @@
 import AppKit
 import Foundation
 
-struct ProjectMetadata: Decodable {
+nonisolated struct ProjectMetadata: Decodable, Sendable {
     let file: String?
     let preview: String?
     let tags: [String]?
     let title: String?
     let type: String?
+    let author: String?
 }
 
-struct WorkshopItem: Identifiable {
-    let id = UUID()
+nonisolated struct WorkshopItem: Identifiable, Sendable {
+    let id: String
     let folderURL: URL
     let metadata: ProjectMetadata
-    let previewImage: NSImage?
     let previewURL: URL?
     let pkgFiles: [URL]
     let downloadDate: Date?
@@ -43,28 +43,24 @@ struct WorkshopItem: Identifiable {
 }
 
 extension SteamCMDManager {
+    var workshopContentRoots: [URL] {
+        var roots: [URL] = []
+        if let selectedAssetRoot { roots.append(selectedAssetRoot) }
+        roots.append(
+            FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/Steam/steamapps/workshop/content")
+                .appendingPathComponent(workshopAppID))
+        roots.append(effectiveAppInstallBase.appendingPathComponent(workshopAppID))
+        return roots
+    }
+
     func scanDownloadedWorkshopItems() -> [WorkshopItem] {
+        Self.scanDownloadedWorkshopItems(at: workshopContentRoots)
+    }
+
+    nonisolated static func scanDownloadedWorkshopItems(at basePaths: [URL]) -> [WorkshopItem] {
         var results: [WorkshopItem] = []
         let fm = FileManager.default
-
-        // Build candidate base paths: user-selected workshop folder, Steam workshop cache,
-        // and our effective app install base.
-        var basePaths: [URL] = []
-        if let selected = self.selectedAssetRoot {
-            basePaths.append(selected)
-        }
-        let home = fm.homeDirectoryForCurrentUser
-        let steamBase =
-            home
-            .appendingPathComponent("Library")
-            .appendingPathComponent("Application Support")
-            .appendingPathComponent("Steam")
-            .appendingPathComponent("steamapps")
-            .appendingPathComponent("workshop")
-            .appendingPathComponent("content")
-            .appendingPathComponent(workshopAppID)
-        basePaths.append(steamBase)
-        basePaths.append(effectiveAppInstallBase.appendingPathComponent(workshopAppID))
 
         var seen = Set<String>()
         for base in basePaths {
@@ -89,15 +85,10 @@ extension SteamCMDManager {
                 guard let meta = try? JSONDecoder().decode(ProjectMetadata.self, from: data) else {
                     continue
                 }
-                // Load preview image if present
-                var previewImage: NSImage? = nil
                 var previewURL: URL? = nil
                 if let previewName = meta.preview {
                     let url = dir.appendingPathComponent(previewName)
                     previewURL = url
-                    if let imgData = try? Data(contentsOf: url), let img = NSImage(data: imgData) {
-                        previewImage = img
-                    }
                 }
                 // Find PKG files directly under folder (non-recursive)
                 var pkgFiles: [URL] = []
@@ -116,7 +107,8 @@ extension SteamCMDManager {
                 }
                 results.append(
                     WorkshopItem(
-                        folderURL: dir, metadata: meta, previewImage: previewImage,
+                        id: normalized,
+                        folderURL: dir, metadata: meta,
                         previewURL: previewURL, pkgFiles: pkgFiles,
                         downloadDate: downloadDate))
             }

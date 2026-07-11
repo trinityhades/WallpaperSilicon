@@ -11,6 +11,7 @@ import SwiftUI
 struct WallpaperExtractorApp: App {
     @StateObject private var extractor = PackageExtractor()
     @StateObject private var desktopPlayer = WallpaperDesktopPlayer.shared
+    @StateObject private var releaseServices = ReleaseServices.shared
 
     var body: some Scene {
         WindowGroup {
@@ -19,10 +20,12 @@ struct WallpaperExtractorApp: App {
                 .accentColor(.brandPrimary)
                 .frame(minWidth: 680, minHeight: 480)
                 .onAppear {
+                    releaseServices.configure()
                     // Cleanup temp directory once at launch
                     extractor.cleanupTemporaryRawDirectory()
-                    SceneMouseTracker.shared.start()
                     Task {
+                        await WallpaperSiliconMigrationCoordinator.shared.runIfNeeded()
+                        WallpaperLibraryModel.shared.load()
                         await desktopPlayer.restoreLastActiveProject()
                     }
                 }
@@ -43,11 +46,15 @@ struct WallpaperExtractorApp: App {
                 .environmentObject(extractor)
         } label: {
             Label(
-                "Wallpaper",
+                "Wallpaper Silicon",
                 systemImage: desktopPlayer.isActive
                     ? "display" : "display.trianglebadge.exclamationmark")
         }
         .menuBarExtraStyle(.window)
+
+        Settings {
+            WallpaperSiliconSettingsView()
+        }
 
     }
 }
