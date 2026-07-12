@@ -274,7 +274,33 @@ struct SceneShaderReflection {
         }
         let matches = regex.matches(
             in: source, range: NSRange(source.startIndex..<source.endIndex, in: source))
-        return matches.count > 1
+        guard matches.count > 1 else { return false }
+
+        // Check if the name is locally shadowed inside main() as a variable declaration.
+        // e.g. "float timer = ..." inside main() means the global `varying vec4 timer`
+        // is never actually read as a cross-stage value — the local shadows it.
+        // Pattern: a type keyword immediately before the name (possibly with whitespace),
+        // after accounting for the global `varying` declaration being one of the two hits.
+        let shadowPattern = #"(?:float|vec[234]|mat[234]|int|bool|uint)\s+\b"#
+            + NSRegularExpression.escapedPattern(for: name) + #"\s*[=;,)]"#
+        if let shadowRegex = try? NSRegularExpression(pattern: shadowPattern) {
+            let shadowMatches = shadowRegex.matches(
+                in: source, range: NSRange(source.startIndex..<source.endIndex, in: source))
+            // If every non-declaration occurrence is actually a shadow declaration,
+            // the varying is only used in its own `varying` header line and a local decl.
+            // Count how many remaining matches are not shadow declarations:
+            let shadowRanges = shadowMatches.compactMap { Range($0.range, in: source) }
+            let nonShadowCount = matches.filter { match in
+                guard let matchRange = Range(match.range, in: source) else { return true }
+                // A match at position p is a shadow if any shadow match starts just before p
+                return !shadowRanges.contains(where: { shadowRange in
+                    shadowRange.contains(matchRange.lowerBound)
+                })
+            }.count
+            // If only 1 non-shadow hit exists (the varying declaration itself), skip it
+            if nonShadowCount <= 1 { return false }
+        }
+        return true
     }
 
     private static func areCompatibleVaryingTypes(
@@ -1312,8 +1338,18 @@ enum SceneShaderPreprocessor {
     ) -> SceneShaderPreprocessResult {
         var sourcesByStage: [SceneShaderStage: String] = [:]
         var diagnostics: [String] = []
+        var effectiveCombos = comboDefaults(in: bundle)
+        for (name, value) in combos {
+            if let existing = effectiveCombos.keys.first(where: {
+                $0.caseInsensitiveCompare(name) == .orderedSame
+            }) {
+                effectiveCombos[existing] = value
+            } else {
+                effectiveCombos[name] = value
+            }
+        }
         let normalizedCombos = Dictionary(
-            uniqueKeysWithValues: combos.map { ($0.key.lowercased(), $0.value) })
+            uniqueKeysWithValues: effectiveCombos.map { ($0.key.lowercased(), $0.value) })
 
         for file in bundle.files {
             let result = preprocessFile(
@@ -1323,7 +1359,13 @@ enum SceneShaderPreprocessor {
                 combos: normalizedCombos,
                 headerLookup: headerLookup,
                 includeStack: [])
-            sourcesByStage[file.stage] = result.source
+            let comboDefines = effectiveCombos
+                .filter { !sourceDefinesMacro($0.key, source: result.source) }
+                .sorted { $0.key < $1.key }
+                .map { "#define \($0.key) \(comboScalar($0.value))" }
+                .joined(separator: "\n")
+            sourcesByStage[file.stage] = comboDefines.isEmpty
+                ? result.source : comboDefines + "\n" + result.source
             diagnostics.append(contentsOf: result.diagnostics)
         }
 
@@ -1332,6 +1374,42 @@ enum SceneShaderPreprocessor {
             sourcesByStage: sourcesByStage,
             reflection: reflection,
             diagnostics: Array(Set(diagnostics)).sorted())
+    }
+
+    private static func comboDefaults(in bundle: SceneShaderSourceBundle)
+        -> [String: SceneJSONValue]
+    {
+        var defaults: [String: SceneJSONValue] = [:]
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\[COMBO\]\s*(\{[^\r\n]+\})"#) else { return defaults }
+        for file in bundle.files {
+            let range = NSRange(file.source.startIndex..<file.source.endIndex, in: file.source)
+            for match in regex.matches(in: file.source, range: range) {
+                guard let jsonRange = Range(match.range(at: 1), in: file.source),
+                      let data = String(file.source[jsonRange]).data(using: .utf8),
+                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let name = object["combo"] as? String,
+                      let rawDefault = object["default"],
+                      let value = sceneJSONValue(from: rawDefault) else { continue }
+                defaults[name] = value
+            }
+        }
+        return defaults
+    }
+
+    private static func sceneJSONValue(from value: Any) -> SceneJSONValue? {
+        switch value {
+        case let value as Bool: return .bool(value)
+        case let value as NSNumber: return .double(value.doubleValue)
+        case let value as String: return .string(value)
+        default: return nil
+        }
+    }
+
+    private static func sourceDefinesMacro(_ name: String, source: String) -> Bool {
+        let pattern = #"(?m)^\s*#define\s+"#
+            + NSRegularExpression.escapedPattern(for: name) + #"(?:\s|\()"#
+        return source.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     private static func preprocessFile(
@@ -1344,7 +1422,7 @@ enum SceneShaderPreprocessor {
     ) -> (source: String, diagnostics: [String]) {
         var diagnostics: [String] = []
         var defines = Dictionary(
-            uniqueKeysWithValues: combos.map { ($0.key.lowercased(), comboEnabled($0.value)) })
+            uniqueKeysWithValues: combos.map { ($0.key.lowercased(), comboScalar($0.value)) })
         var output: [String] = []
         var stateStack: [ConditionalState] = []
 
@@ -1384,14 +1462,14 @@ enum SceneShaderPreprocessor {
                             branchActive: result && parentActive))
                 case .ifdef(let name):
                     let parentActive = currentBranchIsActive(stateStack)
-                    let result = defines[name.lowercased()] == true
+                    let result = defines[name.lowercased()] != nil
                     stateStack.append(
                         ConditionalState(
                             parentActive: parentActive, branchSatisfied: result,
                             branchActive: result && parentActive))
                 case .ifndef(let name):
                     let parentActive = currentBranchIsActive(stateStack)
-                    let result = defines[name.lowercased()] != true
+                    let result = defines[name.lowercased()] == nil
                     stateStack.append(
                         ConditionalState(
                             parentActive: parentActive, branchSatisfied: result,
@@ -1414,10 +1492,15 @@ enum SceneShaderPreprocessor {
                     _ = stateStack.popLast()
                 case .define(let name, let value):
                     guard currentBranchIsActive(stateStack) else { continue }
-                    defines[name.lowercased()] = evaluate(expression: value, defines: defines)
+                    defines[name.lowercased()] = evaluateScalar(value, defines: defines)
+                    // Keep active GLSL definitions in the flattened source. Wallpaper Engine
+                    // headers use function-like macros (notably the four-argument
+                    // BlendOpacity macro), and dropping them changes shader semantics.
+                    output.append(rawLine)
                 case .undef(let name):
                     guard currentBranchIsActive(stateStack) else { continue }
                     defines.removeValue(forKey: name.lowercased())
+                    output.append(rawLine)
                 }
                 continue
             }
@@ -1486,10 +1569,13 @@ enum SceneShaderPreprocessor {
         states.allSatisfy(\.branchActive)
     }
 
-    private static func evaluate(expression: String, defines: [String: Bool]) -> Bool {
+    private static func evaluate(expression: String, defines: [String: Int]) -> Bool {
+        let expressionWithoutComment = expression.components(separatedBy: "//").first ?? expression
         let normalized =
-            expression
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            expressionWithoutComment
+            .trimmingCharacters(
+                in: CharacterSet.whitespacesAndNewlines.union(
+                    CharacterSet(charactersIn: ";")))
             .replacingOccurrences(of: "(", with: "")
             .replacingOccurrences(of: ")", with: "")
             .lowercased()
@@ -1501,6 +1587,12 @@ enum SceneShaderPreprocessor {
         }
         if normalized == "0" || normalized == "false" {
             return false
+        }
+        if normalized.hasPrefix("defined") {
+            let name = normalized
+                .replacingOccurrences(of: "defined", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "() "))
+            return defines[name] != nil
         }
         if normalized.hasPrefix("!") {
             return !evaluate(expression: String(normalized.dropFirst()), defines: defines)
@@ -1515,45 +1607,54 @@ enum SceneShaderPreprocessor {
                 evaluate(expression: $0, defines: defines)
             }
         }
-        if normalized.contains("==") {
-            let pieces = normalized.components(separatedBy: "==")
-            guard pieces.count == 2 else { return false }
-            return evaluateScalar(pieces[0], defines: defines)
-                == evaluateScalar(pieces[1], defines: defines)
+        for comparison in ["==", "!=", ">=", "<=", ">", "<"] {
+            let pieces = normalized.components(separatedBy: comparison)
+            if pieces.count == 2 {
+                let lhs = evaluateScalar(pieces[0], defines: defines)
+                let rhs = evaluateScalar(pieces[1], defines: defines)
+                switch comparison {
+                case "==": return lhs == rhs
+                case "!=": return lhs != rhs
+                case ">=": return lhs >= rhs
+                case "<=": return lhs <= rhs
+                case ">": return lhs > rhs
+                default: return lhs < rhs
+                }
+            }
         }
-        if normalized.contains("!=") {
-            let pieces = normalized.components(separatedBy: "!=")
-            guard pieces.count == 2 else { return false }
-            return evaluateScalar(pieces[0], defines: defines)
-                != evaluateScalar(pieces[1], defines: defines)
-        }
-        return defines[normalized] ?? false
+        return evaluateScalar(normalized, defines: defines) != 0
     }
 
-    private static func evaluateScalar(_ token: String, defines: [String: Bool]) -> Int {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func evaluateScalar(_ token: String, defines: [String: Int]) -> Int {
+        let trimmed = token.trimmingCharacters(
+            in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "()")))
         if let numeric = Int(trimmed) {
             return numeric
         }
-        return defines[trimmed.lowercased()] == true ? 1 : 0
+        if let numeric = Double(trimmed) {
+            return Int(numeric)
+        }
+        return defines[trimmed.lowercased()] ?? 0
     }
 
-    private static func comboEnabled(_ value: SceneJSONValue) -> Bool {
-        if let boolValue = value.boolValue {
-            return boolValue
+    private static func comboScalar(_ value: SceneJSONValue) -> Int {
+        switch value {
+        case .bool(let boolValue):
+            return boolValue ? 1 : 0
+        case .double(let number):
+            return Int(number)
+        case .string(let rawValue):
+            let stringValue = rawValue.lowercased()
+            if let integer = Int(stringValue) { return integer }
+            return ["", "0", "false", "off", "disabled", "none"].contains(stringValue)
+                ? 0 : 1
+        case .object(let values):
+            return values["value"].map(comboScalar) ?? 0
+        case .array(let values):
+            return values.first.map(comboScalar) ?? 0
+        case .null:
+            return 0
         }
-        if let number = value.doubleValue {
-            return number != 0
-        }
-        if let stringValue = value.flexibleString?.lowercased() {
-            switch stringValue {
-            case "", "0", "false", "off", "disabled", "none":
-                return false
-            default:
-                return true
-            }
-        }
-        return false
     }
 
     private struct ConditionalState {
@@ -1691,32 +1792,39 @@ enum SceneBuiltinShaderHeaders {
         #define M_PI_2 1.57079632679
         #define SQRT_2 1.41421356237
         #define SQRT_3 1.73205080757
-        #define CAST2(x) vec2(x, x)
-        #define CAST3(x) vec3(x, x, x)
-        #define CAST4(x) vec4(x, x, x, x)
-        float saturate(float value) { return clamp(value, 0.0, 1.0); }
+        #define CAST2(x) vec2(x)
+        #define CAST3(x) vec3(x)
+        #define CAST4(x) vec4(x)
+        #define CAST3X3(x) mat3(x)
         vec2 rotateVec2(vec2 value, float angle) {
             float s = sin(angle);
             float c = cos(angle);
             return vec2(value.x * c - value.y * s, value.x * s + value.y * c);
         }
+        vec2 rotateVec2(vec4 value, float angle) {
+            return rotateVec2(value.xy, angle);
+        }
         """,
         "common_blending.h": """
-        vec4 BlendOpacity(vec4 base, vec4 overlay, float alpha) {
+        #define BlendLinearDodge(base, blend) min((base) + (blend), 1.0)
+        #define BlendOpacity(base, blend, blendFunction, opacity) mix((base), blendFunction((base), (blend)), clamp((opacity), 0.0, 1.0))
+        vec3 ApplyBlending(int mode, vec3 base, vec3 overlay, float alpha) {
             return mix(base, overlay, clamp(alpha, 0.0, 1.0));
         }
         vec4 ApplyBlending(int mode, vec4 base, vec4 overlay, float alpha) {
-            return BlendOpacity(base, overlay, alpha);
+            return mix(base, overlay, clamp(alpha, 0.0, 1.0));
         }
         """,
         "common_composite.h": """
-        vec2 ApplyCompositeOffset(vec2 uv, vec4 resolution) {
-            return uv + resolution.zw * 0.5;
-        }
+        #define ApplyCompositeOffset(uv, resolution) (uv)
+        #define ApplyComposite(base, overlay) (overlay)
         """,
         "common_fragment.h": """
         vec4 texSample2D(sampler2D image, vec2 uv) {
             return texture2D(image, uv);
+        }
+        vec4 texSample2DLod(sampler2D image, vec2 uv, float lod) {
+            return textureLod(image, uv, lod);
         }
         float greyscale(vec3 color) {
             return dot(color, vec3(0.2126, 0.7152, 0.0722));
@@ -1727,13 +1835,36 @@ enum SceneBuiltinShaderHeaders {
             return matrix * value;
         }
         """,
-        "common_blur.h": "",
+        "common_blur.h": """
+        #define blur13a(uv, offset) texSample2D(g_Texture0, (uv))
+        #define blur7a(uv, offset) texSample2D(g_Texture0, (uv))
+        #define blur3a(uv, offset) texSample2D(g_Texture0, (uv))
+        """,
         "common_fog.h": "",
         "common_foliage.h": "",
         "common_particles.h": "",
-        "common_perspective.h": "",
+        "common_perspective.h": """
+        mat3 squareToQuad(vec2 p0, vec2 p1, vec2 p2, vec2 p3) {
+            return mat3(
+                vec3(p1 - p0, 0.0),
+                vec3(p3 - p0, 0.0),
+                vec3(p0, 1.0));
+        }
+        """,
         "common_pbr.h": "",
-        "common_pbr_2.h": "",
+        "common_pbr_2.h": """
+        vec3 rgb2hsv(vec3 c) {
+            vec4 K = vec4(0.0, -0.3333333333, 0.6666666667, -1.0);
+            vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+            vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+            float d = q.x - min(q.w, q.y);
+            return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + 1e-10)), d / (q.x + 1e-10), q.x);
+        }
+        vec3 hsv2rgb(vec3 c) {
+            vec3 p = abs(fract(c.xxx + vec3(0.0, 0.6666666667, 0.3333333333)) * 6.0 - 3.0);
+            return c.z * mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), c.y);
+        }
+        """,
     ]
 
     private static func normalizeName(_ value: String) -> String {
@@ -2440,11 +2571,30 @@ final class SceneTransformSource {
     }
 }
 
-private enum SceneLoadState {
+enum SceneLoadState {
     case idle
     case loading
     case loaded(SceneRenderDocument)
     case failed(String)
+}
+
+nonisolated struct SceneShaderCorpusFailure: Codable, Hashable, Sendable {
+    let layer: String
+    let effect: String
+    let passIndex: Int
+    let shaderName: String
+    let message: String
+}
+
+nonisolated struct SceneShaderCorpusResult: Codable, Hashable, Sendable {
+    let projectPath: String
+    let title: String
+    let passCount: Int
+    let compiledPassCount: Int
+    let failures: [SceneShaderCorpusFailure]
+    let loadFailure: String?
+
+    var succeeded: Bool { loadFailure == nil && failures.isEmpty }
 }
 
 struct SceneObjectTransform {
@@ -3680,7 +3830,7 @@ private func sceneColorString(from color: Color) -> String {
 }
 
 @MainActor
-private final class SceneWallpaperModel: ObservableObject {
+final class SceneWallpaperModel: ObservableObject {
     @Published var state: SceneLoadState = .idle
     @Published var audioTracks: [SceneAudioTrackDescriptor] = []
 
@@ -3827,6 +3977,99 @@ private final class SceneWallpaperModel: ObservableObject {
             let message = error.localizedDescription
             diagnostics.error("Load", message)
             state = .failed(message)
+        }
+    }
+
+    /// Loads the same scene graph used by playback, compiles every discovered shader
+    /// pass out of process, then asks Metal to compile the generated MSL. It never
+    /// fails fast, so the corpus test can attribute every incompatible pass to its
+    /// wallpaper, layer, effect, and pass index.
+    func validateShaderCorpus(project: WallpaperProject) async -> SceneShaderCorpusResult {
+        let diagnostics = ScenePlayerDiagnostics()
+        do {
+            let sourceKey = ScenePlayerCache.shared.sourceKey(for: project)
+            let store = try ScenePlayerCache.shared.assetStore(for: sourceKey) {
+                try SceneAssetStore(project: project, cacheKey: sourceKey.storeKey)
+            }
+            let scenePath = project.projectFile?.isEmpty == false
+                ? project.projectFile! : "scene.json"
+            let sceneData = try store.data(for: scenePath)
+            let scene = try JSONDecoder().decode(WallpaperEngineScene.self, from: sceneData)
+            let document = try await buildDocument(
+                scene: scene,
+                project: project,
+                store: store,
+                textureSelectionMode: .automatic,
+                diagnostics: diagnostics)
+
+            var failures: [SceneShaderCorpusFailure] = []
+            var passCount = 0
+            var compiledPassCount = 0
+            let metalDevice = MTLCreateSystemDefaultDevice()
+
+            for layer in document.layers {
+                for effect in layer.effects {
+                    for pass in effect.shaderPasses.sorted(by: { $0.index < $1.index }) {
+                        passCount += 1
+                        var passMessages = pass.diagnostics.filter {
+                            $0.localizedCaseInsensitiveContains("shader compiler helper failed")
+                                || $0.localizedCaseInsensitiveContains("missing shader stage")
+                        }
+                        if pass.mslTranslation.vertexSource == nil {
+                            passMessages.append("No translated Metal vertex source was produced.")
+                        }
+                        if pass.mslTranslation.fragmentSource == nil {
+                            passMessages.append("No translated Metal fragment source was produced.")
+                        }
+                        if let device = metalDevice {
+                            for (stage, source) in [
+                                ("vertex", pass.mslTranslation.vertexSource),
+                                ("fragment", pass.mslTranslation.fragmentSource),
+                            ] {
+                                guard let source else { continue }
+                                do {
+                                    _ = try await device.makeLibrary(source: source, options: nil)
+                                } catch {
+                                    passMessages.append(
+                                        "Metal rejected generated \(stage) source: \(error.localizedDescription)")
+                                }
+                            }
+                        } else {
+                            passMessages.append("No Metal device is available for generated-MSL validation.")
+                        }
+
+                        let uniqueMessages = Array(Set(passMessages)).sorted()
+                        if uniqueMessages.isEmpty {
+                            compiledPassCount += 1
+                        } else {
+                            failures.append(contentsOf: uniqueMessages.map { message in
+                                SceneShaderCorpusFailure(
+                                    layer: layer.debugDisplayName,
+                                    effect: effect.source,
+                                    passIndex: pass.index,
+                                    shaderName: pass.shaderName,
+                                    message: message)
+                            })
+                        }
+                    }
+                }
+            }
+
+            return SceneShaderCorpusResult(
+                projectPath: project.rootURL.path,
+                title: project.title,
+                passCount: passCount,
+                compiledPassCount: compiledPassCount,
+                failures: failures,
+                loadFailure: nil)
+        } catch {
+            return SceneShaderCorpusResult(
+                projectPath: project.rootURL.path,
+                title: project.title,
+                passCount: 0,
+                compiledPassCount: 0,
+                failures: [],
+                loadFailure: error.localizedDescription)
         }
     }
 
@@ -5280,9 +5523,66 @@ private final class SceneWallpaperModel: ObservableObject {
                 headerLookup: { includeName, shaderPath in
                     store.shaderIncludeSource(named: includeName, relativeTo: shaderPath)
                 })
-            let translation = SceneShaderMSLTranslator.translate(
-                shaderName: shaderName,
-                sourcesByStage: preprocessResult.sourcesByStage)
+
+            var translation: SceneShaderMSLTranslation
+            if let vertexGLSL = preprocessResult.sourcesByStage[.vertex],
+               let fragmentGLSL = preprocessResult.sourcesByStage[.fragment] {
+                // Convert combo values to Int for the compiler helper's #define injection.
+                // The app-side preprocessor consumed the #define lines but the combo
+                // symbols are still referenced as values in the shader source.
+                var intCombos: [String: Int] = [:]
+                for (key, value) in comboValues {
+                    if let d = value.doubleValue { intCombos[key] = Int(d) }
+                    else if let b = value.boolValue { intCombos[key] = b ? 1 : 0 }
+                }
+
+                do {
+                    let vertexRequest = WallpaperShaderCompileRequest(
+                        stage: .vertex,
+                        source: vertexGLSL,
+                        sourcePath: materialPath + "/vertex.glsl",
+                        entryPoint: "main",
+                        comboValues: intCombos,
+                        includeSources: [:]
+                    )
+                    let vertexResult = try await WallpaperShaderCompilerClient.shared.compile(vertexRequest)
+
+                    let fragmentRequest = WallpaperShaderCompileRequest(
+                        stage: .fragment,
+                        source: fragmentGLSL,
+                        sourcePath: materialPath + "/fragment.glsl",
+                        entryPoint: "main",
+                        comboValues: intCombos,
+                        includeSources: [:]
+                    )
+                    let fragmentResult = try await WallpaperShaderCompilerClient.shared.compile(fragmentRequest)
+
+                    translation = SceneShaderMSLTranslation(
+                        kind: .genericImage,
+                        vertexSource: vertexResult.metalSource,
+                        fragmentSource: fragmentResult.metalSource,
+                        diagnostics: vertexResult.diagnostics + fragmentResult.diagnostics
+                    )
+                } catch {
+                    // Helper compilation failed — preserve the error as a diagnostic so
+                    // the runtime warning surfaces the actual cause rather than the
+                    // generic "no native Metal mapping for shader family" fallback.
+                    let helperDiagnostic = "Shader compiler helper failed: \(error.localizedDescription)"
+                    var fallback = SceneShaderMSLTranslator.translate(
+                        shaderName: shaderName,
+                        sourcesByStage: preprocessResult.sourcesByStage)
+                    fallback = SceneShaderMSLTranslation(
+                        kind: fallback.kind,
+                        vertexSource: fallback.vertexSource,
+                        fragmentSource: fallback.fragmentSource,
+                        diagnostics: fallback.diagnostics + [helperDiagnostic])
+                    translation = fallback
+                }
+            } else {
+                translation = SceneShaderMSLTranslator.translate(
+                    shaderName: shaderName,
+                    sourcesByStage: preprocessResult.sourcesByStage)
+            }
 
             await fillDefaultSamplerTextures(
                 reflection: preprocessResult.reflection,

@@ -7,11 +7,19 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		BB30000D0000000000000001 /* ShaderCompiler in CopyHelpers */ = {isa = PBXBuildFile; fileRef = BB3000010000000000000001 /* ShaderCompiler */; };
 		AA1000010000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = AA1000030000000000000001 /* Sparkle */; };
 		AA1000020000000000000001 /* Sentry in Frameworks */ = {isa = PBXBuildFile; productRef = AA1000040000000000000001 /* Sentry */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		BB3000070000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 76CEE9372EB87CAA0062A37F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BB3000060000000000000001;
+			remoteInfo = ShaderCompiler;
+		};
 		BB2000070000000000000001 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 76CEE9372EB87CAA0062A37F /* Project object */;
@@ -22,11 +30,30 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		BB3000010000000000000001 /* ShaderCompiler */ = {isa = PBXFileReference; explicitFileType = compiled.mach-o.executable; includeInIndex = 0; path = ShaderCompiler; sourceTree = BUILT_PRODUCTS_DIR; };
 		76CEE93F2EB87CAA0062A37F /* WallpaperExtractor.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WallpaperExtractor.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB2000010000000000000001 /* WallpaperSiliconTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WallpaperSiliconTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXCopyFilesBuildPhase section */
+		BB30000C0000000000000001 /* CopyHelpers */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Helpers;
+			dstSubfolderSpec = 1; /* Wrapper */
+			files = (
+				BB30000D0000000000000001 /* ShaderCompiler in CopyHelpers */,
+			);
+			name = CopyHelpers;
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 /* Begin PBXFileSystemSynchronizedRootGroup section */
+		BB3000020000000000000001 /* ShaderCompiler */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ShaderCompiler;
+			sourceTree = "<group>";
+		};
 		76CEE9412EB87CAA0062A37F /* WallpaperExtractor */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = WallpaperExtractor;
@@ -40,6 +67,13 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		BB3000040000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		76CEE93C2EB87CAA0062A37F /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -62,6 +96,7 @@
 		76CEE9362EB87CAA0062A37F = {
 			isa = PBXGroup;
 			children = (
+				BB3000020000000000000001 /* ShaderCompiler */,
 				76CEE9412EB87CAA0062A37F /* WallpaperExtractor */,
 				BB2000020000000000000001 /* WallpaperSiliconTests */,
 				76CEE9402EB87CAA0062A37F /* Products */,
@@ -71,6 +106,7 @@
 		76CEE9402EB87CAA0062A37F /* Products */ = {
 			isa = PBXGroup;
 			children = (
+				BB3000010000000000000001 /* ShaderCompiler */,
 				76CEE93F2EB87CAA0062A37F /* WallpaperExtractor.app */,
 				BB2000010000000000000001 /* WallpaperSiliconTests.xctest */,
 			);
@@ -80,16 +116,40 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		BB3000060000000000000001 /* ShaderCompiler */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BB30000B0000000000000001 /* Build configuration list for PBXNativeTarget "ShaderCompiler" */;
+			buildPhases = (
+				BB3000030000000000000001 /* Sources */,
+				BB3000040000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				BB3000020000000000000001 /* ShaderCompiler */,
+			);
+			name = ShaderCompiler;
+			packageProductDependencies = (
+			);
+			productName = ShaderCompiler;
+			productReference = BB3000010000000000000001 /* ShaderCompiler */;
+			productType = "com.apple.product-type.tool";
+		};
 		76CEE93E2EB87CAA0062A37F /* WallpaperExtractor */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 76CEE94A2EB87CAD0062A37F /* Build configuration list for PBXNativeTarget "WallpaperExtractor" */;
 			buildPhases = (
+				BB30000C0000000000000001 /* CopyHelpers */,
+				BB30000E0000000000000001 /* ShellScript */,
 				76CEE93B2EB87CAA0062A37F /* Sources */,
 				76CEE93C2EB87CAA0062A37F /* Frameworks */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				BB3000080000000000000001 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				76CEE9412EB87CAA0062A37F /* WallpaperExtractor */,
@@ -135,6 +195,9 @@
 				LastSwiftUpdateCheck = 2610;
 				LastUpgradeCheck = 2610;
 				TargetAttributes = {
+					BB3000060000000000000001 = {
+						CreatedOnToolsVersion = 26.1;
+					};
 					76CEE93E2EB87CAA0062A37F = {
 						CreatedOnToolsVersion = 26.1;
 					};
@@ -162,13 +225,43 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+				BB3000060000000000000001 /* ShaderCompiler */,
 				76CEE93E2EB87CAA0062A37F /* WallpaperExtractor */,
 				BB2000060000000000000001 /* WallpaperSiliconTests */,
 			);
 		};
 /* End PBXProject section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		BB30000E0000000000000001 /* ShellScript */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Copy Relocated Compiler Binaries";
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/bin/glslang",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "DEST_DIR=\"$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH/Helpers/bin\"
+rm -rf \"$DEST_DIR\"
+mkdir -p \"$DEST_DIR\"
+cp -R \"$SRCROOT/WallpaperExtractor/ShaderCompiler/bin/\"* \"$DEST_DIR/\"
+codesign --force --sign - --timestamp=none \"$DEST_DIR/\"* || true
+";
+		};
+/* End PBXShellScriptBuildPhase section */
 /* Begin PBXSourcesBuildPhase section */
+		BB3000030000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		76CEE93B2EB87CAA0062A37F /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -186,6 +279,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		BB3000080000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = BB3000060000000000000001 /* ShaderCompiler */;
+			targetProxy = BB3000070000000000000001 /* PBXContainerItemProxy */;
+		};
 		BB2000080000000000000001 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 76CEE93E2EB87CAA0062A37F /* WallpaperExtractor */;
@@ -226,6 +324,66 @@
 /* End XCSwiftPackageProductDependency section */
 
 /* Begin XCBuildConfiguration section */
+		BB3000090000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_STYLE = Automatic;
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = VW83JRZ9ZL;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShaderCompiler/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.trinitycodes.WallpaperSilicon.ShaderCompiler;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SUPPORTED_DESTINATIONS = macos;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		BB30000A0000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_STYLE = Automatic;
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = VW83JRZ9ZL;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ShaderCompiler/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.trinitycodes.WallpaperSilicon.ShaderCompiler;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SUPPORTED_DESTINATIONS = macos;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
 		76CEE9482EB87CAD0062A37F /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -264,7 +422,7 @@
 				DEVELOPMENT_TEAM = VW83JRZ9ZL;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
-				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_NO_COMMON_BLOCKS = YES;
@@ -281,7 +439,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MACOSX_DEPLOYMENT_TARGET = 26.1;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -329,7 +487,7 @@
 				DEVELOPMENT_TEAM = VW83JRZ9ZL;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
-				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -339,7 +497,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MACOSX_DEPLOYMENT_TARGET = 26.1;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = macosx;
@@ -500,6 +658,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		BB30000B0000000000000001 /* Build configuration list for PBXNativeTarget "ShaderCompiler" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB3000090000000000000001 /* Debug */,
+				BB30000A0000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		76CEE93A2EB87CAA0062A37F /* Build configuration list for PBXProject "WallpaperExtractor" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

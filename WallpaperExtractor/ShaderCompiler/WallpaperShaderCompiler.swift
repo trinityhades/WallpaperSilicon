@@ -60,11 +60,15 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             includes: request.includeSources,
             visited: &visited)
 
+        let existingDefines = definedMacroNames(in: output)
         let defines = request.comboValues
+            .filter { !existingDefines.contains($0.key.lowercased()) }
             .sorted { $0.key < $1.key }
             .map { "#define \($0.key) \($0.value)" }
             .joined(separator: "\n")
-        output = defines + "\n" + output
+        if !defines.isEmpty {
+            output = defines + "\n" + output
+        }
         output = modernizeLegacySyntax(output, stage: request.stage)
         return output
     }
@@ -106,12 +110,52 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
 
     private func modernizeLegacySyntax(_ source: String, stage: WallpaperShaderStage) -> String {
         var result = source
-            .replacingOccurrences(of: "texSample2D", with: "texture")
             .replacingOccurrences(of: "texture2D", with: "texture")
-            .replacingOccurrences(of: "CAST2", with: "vec2")
-            .replacingOccurrences(of: "CAST3", with: "vec3")
-            .replacingOccurrences(of: "CAST4", with: "vec4")
 
+        // Rewrite Wallpaper Engine GLSL compat aliases that glslang doesn't support.
+
+        // frac(x) → fract(x)  [HLSL name for GLSL fract()]
+        result = replaceCallAlias("frac", with: "fract", in: result)
+        result = result.replacingOccurrences(
+            of: #"(?m)^\s*#define\s+fract\s+frac\s*$\n?"#,
+            with: "",
+            options: .regularExpression)
+
+        // atan2(y, x) → atan(y, x)  [GLSL uses atan() with 2 args]
+        result = replaceCallAlias("atan2", with: "atan", in: result)
+
+        // lerp(a, b, t) → mix(a, b, t)
+        result = replaceCallAlias("lerp", with: "mix", in: result)
+
+        // LG2(x) → log2(x)  [WE macro alias]
+        result = replaceCallAlias("LG2", with: "log2", in: result)
+
+        // Only rewrite compatibility constructors when their macro/function was not
+        // supplied by an expanded header. Replacing the name in `#define CAST2(x)`
+        // created an illegal macro named `vec2` in real Workshop shaders.
+        result = replaceCallAlias("CAST2", with: "vec2", in: result)
+        result = replaceCallAlias("CAST3", with: "vec3", in: result)
+        result = replaceCallAlias("CAST4", with: "vec4", in: result)
+        result = replaceCallAlias("texSample2D", with: "texture", in: result)
+        result = replaceCallAlias("texSample2DLod", with: "textureLod", in: result)
+        result = replaceCallAlias("ddx", with: "dFdx", in: result)
+        result = replaceCallAlias("ddy", with: "dFdy", in: result)
+        result = replaceCallAlias("atan2", with: "atan", in: result)
+
+        // `sample` is a reserved keyword in GLSL 4.50 — rename to avoid parser errors.
+        // Only rename standalone identifiers, not substrings of other names.
+        result = result.replacingOccurrences(
+            of: #"\bsample\b"#,
+            with: "_wp_sample",
+            options: .regularExpression)
+
+        // mul(value, matrix) → (matrix * value), unless common_vertex.h already
+        // supplied a real mul overload. Rewriting a function declaration corrupts it.
+        if !definesFunctionOrMacro("mul", in: result) {
+            result = rewriteMulCalls(result)
+        }
+
+        var needsFragmentOutput = false
         switch stage {
         case .vertex:
             result = result.replacingOccurrences(
@@ -128,15 +172,190 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
                 with: "in ",
                 options: .regularExpression)
             if result.contains("gl_FragColor") {
-                result = "layout(location = 0) out vec4 wallpaperSiliconFragmentColor;\n"
-                    + result.replacingOccurrences(
-                        of: "gl_FragColor", with: "wallpaperSiliconFragmentColor")
+                needsFragmentOutput = true
+                result = result.replacingOccurrences(
+                    of: "gl_FragColor", with: "wallpaperSiliconFragmentColor")
             }
         case .compute, .geometry:
             break
         }
-        if !result.contains("#version") {
-            result = "#version 450\n" + result
+
+        // Wallpaper Engine treats a few HLSL-style helpers as language built-ins.
+        // Add only helpers that are referenced and not already supplied by an expanded
+        // header. Unconditional bodies caused duplicate-definition failures on real scenes.
+        var preambleParts = ["""
+        #ifndef M_PI
+        #define M_PI 3.14159265359
+        #endif
+        #ifndef M_PI_2
+        #define M_PI_2 1.57079632679
+        #endif
+        #ifndef M_PI_F
+        #define M_PI_F 3.14159265358979323846
+        #endif
+        #ifndef SQRT_2
+        #define SQRT_2 1.41421356237
+        #endif
+        #ifndef SQRT_3
+        #define SQRT_3 1.73205080757
+        #endif
+        """]
+
+        if needsFragmentOutput {
+            preambleParts.append("layout(location = 0) out vec4 wallpaperSiliconFragmentColor;")
+        }
+        if referencesIdentifier("saturate", in: result)
+            && !definesFunctionOrMacro("saturate", in: result)
+        {
+            preambleParts.append("""
+            float saturate(float value) { return clamp(value, 0.0, 1.0); }
+            vec2 saturate(vec2 value) { return clamp(value, 0.0, 1.0); }
+            vec3 saturate(vec3 value) { return clamp(value, 0.0, 1.0); }
+            vec4 saturate(vec4 value) { return clamp(value, 0.0, 1.0); }
+            """)
+        }
+        if referencesIdentifier("rotateVec2", in: result)
+            && !definesFunctionOrMacro("rotateVec2", in: result)
+        {
+            preambleParts.append("""
+            vec2 rotateVec2(vec2 value, float angle) {
+            float s = sin(angle);
+            float c = cos(angle);
+            return vec2(value.x * c - value.y * s, value.x * s + value.y * c);
+            }
+            """)
+        }
+        if referencesIdentifier("greyscale", in: result)
+            && !definesFunctionOrMacro("greyscale", in: result)
+        {
+            preambleParts.append(
+                "float greyscale(vec3 color) { return dot(color, vec3(0.2126, 0.7152, 0.0722)); }")
+        }
+        if referencesIdentifier("BlendOpacity", in: result)
+            && !definesFunctionOrMacro("BlendOpacity", in: result)
+        {
+            preambleParts.append("""
+            vec3 BlendOpacity(vec3 base, vec3 overlay, float alpha) {
+                return mix(base, overlay, clamp(alpha, 0.0, 1.0));
+            }
+            vec4 BlendOpacity(vec4 base, vec4 overlay, float alpha) {
+                return mix(base, overlay, clamp(alpha, 0.0, 1.0));
+            }
+            """)
+        }
+        if referencesIdentifier("ApplyBlending", in: result)
+            && !definesFunctionOrMacro("ApplyBlending", in: result)
+        {
+            preambleParts.append("""
+            vec3 ApplyBlending(int mode, vec3 base, vec3 overlay, float alpha) {
+                return mix(base, overlay, clamp(alpha, 0.0, 1.0));
+            }
+            vec4 ApplyBlending(int mode, vec4 base, vec4 overlay, float alpha) {
+                return mix(base, overlay, clamp(alpha, 0.0, 1.0));
+            }
+            """)
+        }
+
+        let preamble = preambleParts.joined(separator: "\n") + "\n"
+        // SPIR-V generation requires modern GLSL. Replace legacy version directives
+        // instead of leaving declarations before #version or asking glslang to emit
+        // SPIR-V from GLSL 1.20-era source.
+        result = result.replacingOccurrences(
+            of: #"(?m)^\s*#version[^\n]*\n?"#,
+            with: "",
+            options: .regularExpression)
+        result = result.replacingOccurrences(
+            of: #"(?m)^\s*#require[^\n]*\n?"#,
+            with: "",
+            options: .regularExpression)
+        result = "#version 450\n" + preamble + result
+        return result
+    }
+
+    private func definedMacroNames(in source: String) -> Set<String> {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?m)^\s*#define\s+([A-Za-z_]\w*)"#) else { return [] }
+        return Set(regex.matches(
+            in: source,
+            range: NSRange(source.startIndex..<source.endIndex, in: source)
+        ).compactMap { match in
+            guard let range = Range(match.range(at: 1), in: source) else { return nil }
+            return String(source[range]).lowercased()
+        })
+    }
+
+    private func replaceCallAlias(_ oldName: String, with newName: String, in source: String)
+        -> String
+    {
+        guard !definesFunctionOrMacro(oldName, in: source) else { return source }
+        let pattern = #"\b"# + NSRegularExpression.escapedPattern(for: oldName) + #"\s*\("#
+        return source.replacingOccurrences(
+            of: pattern,
+            with: newName + "(",
+            options: .regularExpression)
+    }
+
+    private func referencesIdentifier(_ name: String, in source: String) -> Bool {
+        source.range(
+            of: #"\b"# + NSRegularExpression.escapedPattern(for: name) + #"\s*\("#,
+            options: .regularExpression) != nil
+    }
+
+    private func definesFunctionOrMacro(_ name: String, in source: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: name)
+        let macroPattern = #"(?m)^\s*#define\s+"# + escaped + #"(?:\s|\()"#
+        if source.range(of: macroPattern, options: .regularExpression) != nil { return true }
+        let functionPattern = #"\b[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*\s+"# + escaped
+            + #"\s*\([^;{}]*\)\s*\{"#
+        return source.range(of: functionPattern, options: .regularExpression) != nil
+    }
+
+    /// Rewrites `mul(A, B)` → `(B * A)` throughout source.
+    /// Wallpaper Engine shaders follow HLSL convention: mul(value, matrix).
+    /// GLSL requires the opposite order: matrix * value.
+    private func rewriteMulCalls(_ source: String) -> String {
+        var result = source
+        var searchRange = result.startIndex..<result.endIndex
+
+        while let mulRange = result.range(of: "mul(", range: searchRange) {
+            // Find the matching close paren
+            let afterOpenParen = mulRange.upperBound
+            guard afterOpenParen < result.endIndex else { break }
+
+            var depth = 1
+            var idx = afterOpenParen
+            var splitIdx: String.Index? = nil
+            while idx < result.endIndex && depth > 0 {
+                let ch = result[idx]
+                if ch == "(" { depth += 1 }
+                else if ch == ")" {
+                    depth -= 1
+                    if depth == 0 { break }
+                } else if ch == "," && depth == 1 {
+                    if splitIdx == nil { splitIdx = idx }
+                }
+                idx = result.index(after: idx)
+            }
+
+            guard depth == 0, let commaIdx = splitIdx else {
+                // Malformed or no comma — skip past this occurrence
+                searchRange = mulRange.upperBound..<result.endIndex
+                continue
+            }
+
+            let argA = String(result[afterOpenParen..<commaIdx])
+                .trimmingCharacters(in: .whitespaces)
+            let afterComma = result.index(after: commaIdx)
+            let argB = String(result[afterComma..<idx])
+                .trimmingCharacters(in: .whitespaces)
+
+            let replacement = "(\(argB) * \(argA))"
+            result.replaceSubrange(mulRange.lowerBound...idx, with: replacement)
+
+            // Continue searching after the replacement
+            let newStart = result.index(mulRange.lowerBound, offsetBy: replacement.count,
+                                        limitedBy: result.endIndex) ?? result.endIndex
+            searchRange = newStart..<result.endIndex
         }
         return result
     }
@@ -161,12 +380,13 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
     }
 }
 
-@objc private protocol WallpaperShaderCompilerXPCProtocol {
+@objc(WallpaperShaderCompilerServiceProtocol)
+protocol WallpaperShaderCompilerServiceProtocol {
     nonisolated func compile(requestData: Data, reply: @escaping (Data?, String?) -> Void)
     nonisolated func cancel(requestID: String)
 }
 
-private nonisolated final class XPCCompileCompletion: @unchecked Sendable {
+private nonisolated final class ShaderCompileCompletion: @unchecked Sendable {
     private let lock = NSLock()
     private var completed = false
 
@@ -184,6 +404,7 @@ private nonisolated final class XPCCompileCompletion: @unchecked Sendable {
 
 actor WallpaperShaderCompilerClient {
     static let shared = WallpaperShaderCompilerClient()
+    private static let compilerABI = "glslang-16.3.0_spirv-cross-1.4.350.1_pipeline-3"
 
     private let preprocessor = WallpaperShaderPreprocessor()
     private let encoder = JSONEncoder()
@@ -204,55 +425,146 @@ actor WallpaperShaderCompilerClient {
         return cachedResult
     }
 
+private final class DataAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var accumulatedData = Data()
+
+    var data: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return accumulatedData
+    }
+
+    func append(_ other: Data) {
+        lock.lock()
+        accumulatedData.append(other)
+        lock.unlock()
+    }
+}
+
+    private final class DummyClass {}
+
     private func compileThroughService(_ request: WallpaperShaderCompileRequest) async throws
         -> WallpaperShaderCompileResult
     {
+        var helperURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ShaderCompiler")
+        if !FileManager.default.fileExists(atPath: helperURL.path) {
+            let fallbackBundle = Bundle(for: DummyClass.self)
+            let url = fallbackBundle.bundleURL
+            if url.path.contains("Contents/MacOS") {
+                helperURL = url.deletingLastPathComponent().appendingPathComponent("Helpers/ShaderCompiler")
+            } else {
+                helperURL = url.appendingPathComponent("Contents/Helpers/ShaderCompiler")
+            }
+        }
+        guard FileManager.default.fileExists(atPath: helperURL.path) else {
+            throw WallpaperShaderCompilerError.compilerUnavailable
+        }
+
         let requestData = try encoder.encode(request)
         let decoder = JSONDecoder()
+
         return try await withCheckedThrowingContinuation { continuation in
-            let completion = XPCCompileCompletion()
-            let connection = NSXPCConnection(
-                serviceName: "com.trinitycodes.WallpaperSilicon.ShaderCompiler")
-            connection.remoteObjectInterface = NSXPCInterface(
-                with: WallpaperShaderCompilerXPCProtocol.self)
-            connection.interruptionHandler = {
-                completion.runOnce {
-                    continuation.resume(throwing: WallpaperShaderCompilerError.compilerUnavailable)
+            let completion = ShaderCompileCompletion()
+            let process = Process()
+            process.executableURL = helperURL
+
+            let stdinPipe = Pipe()
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+
+            process.standardInput = stdinPipe
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            let stdoutAccumulator = DataAccumulator()
+            let stderrAccumulator = DataAccumulator()
+
+            let stdoutHandle = stdoutPipe.fileHandleForReading
+            let stderrHandle = stderrPipe.fileHandleForReading
+
+            stdoutHandle.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    stdoutHandle.readabilityHandler = nil
+                } else {
+                    stdoutAccumulator.append(data)
                 }
             }
-            connection.invalidationHandler = {}
-            connection.resume()
-            guard let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
-                completion.runOnce {
-                    continuation.resume(throwing: WallpaperShaderCompilerError.rejected(error.localizedDescription))
+
+            stderrHandle.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    stderrHandle.readabilityHandler = nil
+                } else {
+                    stderrAccumulator.append(data)
                 }
-                connection.invalidate()
-            }) as? WallpaperShaderCompilerXPCProtocol else {
-                connection.invalidate()
-                completion.runOnce {
-                    continuation.resume(throwing: WallpaperShaderCompilerError.compilerUnavailable)
-                }
-                return
             }
-            proxy.compile(requestData: requestData) { data, errorMessage in
-                defer { connection.invalidate() }
+
+            process.terminationHandler = { proc in
+                stdoutHandle.readabilityHandler = nil
+                stderrHandle.readabilityHandler = nil
+
+                // Read remaining data
+                if let remainingOut = try? stdoutHandle.readToEnd() {
+                    stdoutAccumulator.append(remainingOut)
+                }
+                if let remainingErr = try? stderrHandle.readToEnd() {
+                    stderrAccumulator.append(remainingErr)
+                }
+
                 completion.runOnce {
-                    if let errorMessage {
-                        continuation.resume(throwing: WallpaperShaderCompilerError.rejected(errorMessage))
-                    } else if let data,
-                        let result = try? decoder.decode(WallpaperShaderCompileResult.self, from: data)
-                    {
-                        continuation.resume(returning: result)
+                    let outData = stdoutAccumulator.data
+                    let errData = stderrAccumulator.data
+                    if proc.terminationStatus != 0 {
+                        let errString = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            ?? String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            ?? "Exit code \(proc.terminationStatus)"
+                        continuation.resume(throwing: WallpaperShaderCompilerError.rejected(errString))
                     } else {
-                        continuation.resume(throwing: WallpaperShaderCompilerError.malformedResponse)
+                        if let result = try? decoder.decode(WallpaperShaderCompileResult.self, from: outData) {
+                            continuation.resume(returning: result)
+                        } else {
+                            let errString = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                                ?? "Malformed response from compiler process"
+                            continuation.resume(throwing: WallpaperShaderCompilerError.rejected(errString))
+                        }
                     }
                 }
             }
+
+            do {
+                try process.run()
+                try stdinPipe.fileHandleForWriting.write(contentsOf: requestData)
+                try stdinPipe.fileHandleForWriting.close()
+            } catch {
+                completion.runOnce {
+                    continuation.resume(throwing: WallpaperShaderCompilerError.rejected(error.localizedDescription))
+                }
+                return
+            }
+
+            // Set a timeout of 5.0 seconds
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+            timer.schedule(deadline: .now() + 5.0)
+            timer.setEventHandler {
+                completion.runOnce {
+                    if process.isRunning {
+                        process.terminate()
+                    }
+                    continuation.resume(throwing: WallpaperShaderCompilerError.rejected("Compilation timed out after 5.0 seconds."))
+                }
+                timer.cancel()
+            }
+            timer.resume()
         }
     }
 
     private func makeCacheKey(_ request: WallpaperShaderCompileRequest) -> String {
-        let data = (try? encoder.encode(request)) ?? Data(request.source.utf8)
+        var data = Data(Self.compilerABI.utf8)
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "dev"
+        data.append(Data(appVersion.utf8))
+        data.append((try? encoder.encode(request)) ?? Data(request.source.utf8))
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
