@@ -67,7 +67,12 @@ struct MetalSceneCanvasView: NSViewRepresentable {
         private let inFlight = DispatchSemaphore(value: 3)
         private var pipeline: MTLRenderPipelineState?
         private var sampler: MTLSamplerState?
-        private var textures: [ObjectIdentifier: MTLTexture] = [:]
+
+        // Textures keyed by layer ID (for base content) or "layerID/effectIndex/textureIndex"
+        // for effect textures. Pre-baked on the main thread in update() so the Metal draw
+        // thread never touches NSImage (which is not thread-safe).
+        private var textures: [String: MTLTexture] = [:]
+
         private var document: SceneRenderDocument
         private var settings: SceneRenderDebugSettings
         private var frameWindowRendered = 0
@@ -81,6 +86,13 @@ struct MetalSceneCanvasView: NSViewRepresentable {
         private struct VideoLayerState {
             let player: AVPlayer
             let output: AVPlayerItemVideoOutput
+
+            // AVPlayerItemVideoOutput requires [String: Any] which isn't Sendable.
+            // The dict is created once at first access and never mutated.
+            nonisolated(unsafe) static let pixelBufferSettings: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+            ]
         }
         private var videoPlayers: [URL: VideoLayerState] = [:]
         private var videoTextureCache: CVMetalTextureCache?
@@ -101,6 +113,104 @@ struct MetalSceneCanvasView: NSViewRepresentable {
         func update(document: SceneRenderDocument, settings: SceneRenderDebugSettings) {
             self.document = document
             self.settings = settings
+            // Pre-bake NSImage → MTLTexture on the main thread (NSImage is not thread-safe;
+            // calling cgImage(forProposedRect:) from the Metal draw thread silently returns nil).
+            prebakeTextures(for: document)
+        }
+
+        /// Converts every NSImage in the document to an MTLTexture while on the main thread.
+        /// Called from updateNSView(_:context:) which SwiftUI guarantees runs on the main thread.
+        private func prebakeTextures(for document: SceneRenderDocument) {
+            guard let loader = renderContext.textureLoader else { return }
+            for layer in document.layers {
+                let baseKey = "layer/\(layer.id)"
+                if textures[baseKey] == nil {
+                    textures[baseKey] = makeMTLTexture(from: layer.content, loader: loader)
+                }
+                for (effectIndex, effect) in layer.effects.enumerated() {
+                    for (texIndex, content) in effect.texturesByIndex {
+                        let key = "effect/\(layer.id)/\(effectIndex)/\(texIndex)"
+                        if textures[key] == nil {
+                            textures[key] = makeEffectMTLTexture(from: content, loader: loader)
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Extracts a CGImage from an NSImage using a bitmap-context fallback so that
+        /// images without a direct CGImage representation (e.g. certain TexDecoder outputs)
+        /// are still captured correctly.
+        private func cgImage(from nsImage: NSImage) -> CGImage? {
+            // Fast path — direct CGImage backing.
+            if let cg = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) { return cg }
+            // Slow path — draw into a bitmap context and extract.
+            let width  = max(1, Int(nsImage.size.width))
+            let height = max(1, Int(nsImage.size.height))
+            guard let ctx = CGContext(
+                data: nil, width: width, height: height,
+                bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return nil }
+            NSGraphicsContext.saveGraphicsState()
+            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+            NSGraphicsContext.current = nsCtx
+            nsImage.draw(in: CGRect(x: 0, y: 0, width: width, height: height))
+            NSGraphicsContext.restoreGraphicsState()
+            return ctx.makeImage()
+        }
+
+        private func makeMTLTexture(
+            from content: SceneRenderLayer.Content,
+            loader: MTKTextureLoader
+        ) -> MTLTexture? {
+            let nsImage: NSImage
+            switch content {
+            case .image(let src):
+                nsImage = src
+            case .puppet(let puppet):
+                nsImage = NSImage(
+                    cgImage: puppet.textureCGImage,
+                    size: NSSize(
+                        width: puppet.textureCGImage.width,
+                        height: puppet.textureCGImage.height))
+            case .video, .text:
+                return nil  // handled separately
+            }
+            guard let cg = cgImage(from: nsImage) else { return nil }
+            return try? loader.newTexture(cgImage: cg, options: [
+                .SRGB: false,
+                .generateMipmaps: false,
+                .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+                .textureStorageMode: NSNumber(value: MTLStorageMode.shared.rawValue),
+            ])
+        }
+
+        private func makeEffectMTLTexture(
+            from content: SceneEffectTextureContent,
+            loader: MTKTextureLoader
+        ) -> MTLTexture? {
+            switch content {
+            case .image(let img):
+                guard let cg = cgImage(from: img) else { return nil }
+                return try? loader.newTexture(cgImage: cg, options: [
+                    .SRGB: false,
+                    .generateMipmaps: false,
+                    .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+                    .textureStorageMode: NSNumber(value: MTLStorageMode.shared.rawValue),
+                ])
+            case .renderTarget(let rt):
+                guard let cg = cgImage(from: rt.sourceImage) else { return nil }
+                return try? loader.newTexture(cgImage: cg, options: [
+                    .SRGB: false,
+                    .generateMipmaps: false,
+                    .textureUsage: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+                    .textureStorageMode: NSNumber(value: MTLStorageMode.shared.rawValue),
+                ])
+            case .video:
+                return nil  // handled via AVPlayerItemVideoOutput at draw time
+            }
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -136,11 +246,11 @@ struct MetalSceneCanvasView: NSViewRepresentable {
 
             var currentEncoder: MTLRenderCommandEncoder? = nil
 
+            // Guarantee a clear pass even when every layer has a nil texture so the
+            // background colour always renders (avoids black on first or stalled frames).
             func getOrMakeScreenEncoder() -> MTLRenderCommandEncoder? {
                 if let currentEncoder { return currentEncoder }
                 descriptor.colorAttachments[0].clearColor = clearColor
-                // Always clear on the first encoder of this frame so the drawable is
-                // initialised even when no layers draw (avoids black / garbage frames).
                 descriptor.colorAttachments[0].loadAction = .clear
                 descriptor.colorAttachments[0].storeAction = .store
                 let enc = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
@@ -148,8 +258,21 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                 return enc
             }
 
+            // Ensure at minimum the background is cleared even with no renderable layers.
+            _ = getOrMakeScreenEncoder()
+
             for layer in layers {
-                guard let baseTexture = texture(for: layer.content) else { continue }
+                // Look up the pre-baked MTLTexture for this layer's base content.
+                // For video layers, sample a fresh frame via AVPlayerItemVideoOutput.
+                let baseTexture: MTLTexture?
+                if case .video(let url) = layer.content {
+                    baseTexture = videoTexture(for: url)
+                } else if case .text = layer.content {
+                    baseTexture = nil
+                } else {
+                    baseTexture = textures["layer/\(layer.id)"]
+                }
+                guard let baseTexture else { continue }
                 
                 let executablePasses = layer.rasterizedEffects(showEffectOverlays: settings.showEffectOverlays, settings: settings)
                     .flatMap { $0.shaderPasses }
@@ -192,7 +315,7 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                     var srcTexture = baseTexture
                     var dstTexture = scratch[0]
                     
-                    for pass in executablePasses {
+                    for (passIdx, pass) in executablePasses.enumerated() {
                         guard let passPipeline = self.pipeline(for: pass) else { continue }
                         
                         let passDesc = MTLRenderPassDescriptor()
@@ -211,6 +334,8 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                         
                         bindTextures(
                             for: pass,
+                            layerID: layer.id,
+                            effectIndex: passIdx,
                             source: srcTexture,
                             sampler: sampler,
                             encoder: passEncoder)
@@ -291,48 +416,6 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                 alpha: color.alphaComponent)
         }
 
-        private func texture(for content: SceneRenderLayer.Content) -> MTLTexture? {
-            switch content {
-            case .video(let url):
-                return videoTexture(for: url)
-            case .text:
-                return nil
-            default:
-                break
-            }
-
-            let image: NSImage
-            switch content {
-            case .image(let source):
-                image = source
-            case .puppet(let puppet):
-                image = NSImage(
-                    cgImage: puppet.textureCGImage,
-                    size: NSSize(
-                        width: puppet.textureCGImage.width,
-                        height: puppet.textureCGImage.height))
-            default:
-                return nil
-            }
-
-            let key = ObjectIdentifier(image)
-            if let texture = textures[key] { return texture }
-            guard let cgImage = image.cgImage(
-                forProposedRect: nil,
-                context: nil,
-                hints: [.interpolation: NSImageInterpolation.high]),
-                  let loader = renderContext.textureLoader,
-                  let texture = try? loader.newTexture(
-                    cgImage: cgImage,
-                    options: [
-                        .SRGB: false,
-                        .textureUsage: MTLTextureUsage.shaderRead.rawValue,
-                        .textureStorageMode: MTLStorageMode.private.rawValue,
-                    ]) else { return nil }
-            textures[key] = texture
-            return texture
-        }
-
         /// Returns a live Metal texture sampled from the current video frame.
         /// Creates an AVPlayer the first time a URL is seen; thereafter just
         /// pulls the current pixel buffer from the AVPlayerItemVideoOutput.
@@ -341,16 +424,15 @@ struct MetalSceneCanvasView: NSViewRepresentable {
 
             // Lazily create player + output for this URL.
             if videoPlayers[url] == nil {
-                let outputSettings: [String: Any] = [
-                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                    kCVPixelBufferIOSurfacePropertiesKey as String: [:],
-                ]
-                let output = AVPlayerItemVideoOutput(outputSettings: outputSettings)
+                // AVPlayerItemVideoOutput(outputSettings:) takes [String: Any]? — not Sendable
+                // in the Apple SDK. Assign through a nonisolated(unsafe) local to silence
+                // the strict-concurrency warning; the dict is read-only after construction.
+                nonisolated(unsafe) let s: [String: Any] = VideoLayerState.pixelBufferSettings
+                let output = AVPlayerItemVideoOutput(outputSettings: s)
                 let item = AVPlayerItem(url: url)
                 item.add(output)
                 let player = AVPlayer(playerItem: item)
                 player.actionAtItemEnd = .none
-                // Loop via notification.
                 NotificationCenter.default.addObserver(
                     forName: .AVPlayerItemDidPlayToEndTime,
                     object: item,
@@ -363,21 +445,23 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             }
 
             guard let state = videoPlayers[url] else { return nil }
-            let output = state.output
-            let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
-            guard output.hasNewPixelBuffer(forItemTime: hostTime) || true,
-                  let pixelBuffer = output.copyPixelBuffer(
-                    forItemTime: state.player.currentTime(),
-                    itemTimeForDisplay: nil)
+            // Use the player's current presentation time — this always returns a buffer
+            // even on the very first frame (unlike hasNewPixelBuffer which can be false
+            // until the player warms up).
+            let presentationTime = state.player.currentTime()
+            guard let pixelBuffer = state.output.copyPixelBuffer(
+                forItemTime: presentationTime,
+                itemTimeForDisplay: nil)
             else { return nil }
 
-            let width = CVPixelBufferGetWidth(pixelBuffer)
+            let width  = CVPixelBufferGetWidth(pixelBuffer)
             let height = CVPixelBufferGetHeight(pixelBuffer)
             var cvTexture: CVMetalTexture?
             let status = CVMetalTextureCacheCreateTextureFromImage(
                 nil, cache, pixelBuffer, nil,
                 .bgra8Unorm, width, height, 0, &cvTexture)
-            guard status == kCVReturnSuccess, let cvTexture,
+            guard status == kCVReturnSuccess,
+                  let cvTexture,
                   let texture = CVMetalTextureGetTexture(cvTexture)
             else { return nil }
             return texture
@@ -569,6 +653,8 @@ struct MetalSceneCanvasView: NSViewRepresentable {
 
         private func bindTextures(
             for pass: SceneShaderRuntimePass,
+            layerID: String,
+            effectIndex: Int,
             source: MTLTexture,
             sampler: MTLSamplerState,
             encoder: MTLRenderCommandEncoder
@@ -576,15 +662,18 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             guard let reflection = pass.compiledFragment?.reflection else { return }
             for (name, metalIndex) in reflection.textures {
                 let logicalIndex = logicalTextureIndex(named: name, pass: pass)
-                let texture = logicalIndex == 0
-                    ? source
-                    : self.texture(for: pass.textureContentsByIndex[logicalIndex])
+                let texture: MTLTexture?
+                if logicalIndex == 0 {
+                    texture = source
+                } else {
+                    let effectTexKey = "effect/\(layerID)/\(effectIndex)/\(logicalIndex)"
+                    texture = textures[effectTexKey]
+                }
                 if let texture {
                     encoder.setFragmentTexture(texture, index: metalIndex)
                 }
             }
-            for (name, metalIndex) in reflection.samplers {
-                _ = logicalTextureIndex(named: name, pass: pass)
+            for (_, metalIndex) in reflection.samplers {
                 encoder.setFragmentSamplerState(sampler, index: metalIndex)
             }
         }
@@ -772,17 +861,13 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             buffer.replaceSubrange(offset..<(offset + size), with: bytes.prefix(size))
         }
 
+        // No longer used — effect content textures are now pre-baked into the
+        // textures dict in prebakeTextures(for:) and looked up by key in bindTextures.
+        // Kept as a tombstone to avoid dangling references in call sites.
         private func texture(for effectContent: SceneEffectTextureContent?) -> MTLTexture? {
-            guard let effectContent else { return nil }
-            switch effectContent {
-            case .image(let image):
-                return texture(for: .image(image))
-            case .video:
-                return nil
-            case .renderTarget(let target):
-                return texture(for: .image(target.sourceImage))
-            }
+            return nil
         }
+
 
     }
 }
