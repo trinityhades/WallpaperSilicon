@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
+<!-- The main app is NOT sandboxed. An XPC service embedded in an unsandboxed
+     app must NOT declare app-sandbox = true either, because doing so prevents
+     the service from spawning child processes (glslang, spirv-cross) via
+     Process() / execve(). Remove the sandbox key entirely. -->
 <dict>
-	<key>com.apple.security.app-sandbox</key>
-	<true/>
 </dict>
 </plist>

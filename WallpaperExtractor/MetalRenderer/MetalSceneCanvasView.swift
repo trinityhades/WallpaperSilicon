@@ -3,6 +3,8 @@
 import AppKit
 import SwiftUI
 import simd
+import AVFoundation
+import CoreVideo
 
 /// The public scene path owns one persistent MTKView per display. It deliberately
 /// renders only safe base layers until translated passes are available; unsupported
@@ -75,12 +77,25 @@ struct MetalSceneCanvasView: NSViewRepresentable {
         private var passPipelines: [String: MTLRenderPipelineState] = [:]
         private var scratchTextures: [MTLTexture] = []
 
+        // Video layer support: one AVPlayer + video output per URL.
+        private struct VideoLayerState {
+            let player: AVPlayer
+            let output: AVPlayerItemVideoOutput
+        }
+        private var videoPlayers: [URL: VideoLayerState] = [:]
+        private var videoTextureCache: CVMetalTextureCache?
+
         init(document: SceneRenderDocument, settings: SceneRenderDebugSettings) {
             self.document = document
             self.settings = settings
             super.init()
             pipeline = makePipeline()
             sampler = makeSampler()
+            if let device = MetalRenderContext.shared.device {
+                var cache: CVMetalTextureCache?
+                CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
+                videoTextureCache = cache
+            }
         }
 
         func update(document: SceneRenderDocument, settings: SceneRenderDebugSettings) {
@@ -124,7 +139,9 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             func getOrMakeScreenEncoder() -> MTLRenderCommandEncoder? {
                 if let currentEncoder { return currentEncoder }
                 descriptor.colorAttachments[0].clearColor = clearColor
-                descriptor.colorAttachments[0].loadAction = currentEncoder == nil && passPipelines.isEmpty ? .clear : .load
+                // Always clear on the first encoder of this frame so the drawable is
+                // initialised even when no layers draw (avoids black / garbage frames).
+                descriptor.colorAttachments[0].loadAction = .clear
                 descriptor.colorAttachments[0].storeAction = .store
                 let enc = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
                 currentEncoder = enc
@@ -275,6 +292,15 @@ struct MetalSceneCanvasView: NSViewRepresentable {
         }
 
         private func texture(for content: SceneRenderLayer.Content) -> MTLTexture? {
+            switch content {
+            case .video(let url):
+                return videoTexture(for: url)
+            case .text:
+                return nil
+            default:
+                break
+            }
+
             let image: NSImage
             switch content {
             case .image(let source):
@@ -285,7 +311,7 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                     size: NSSize(
                         width: puppet.textureCGImage.width,
                         height: puppet.textureCGImage.height))
-            case .video, .text:
+            default:
                 return nil
             }
 
@@ -306,6 +332,58 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             textures[key] = texture
             return texture
         }
+
+        /// Returns a live Metal texture sampled from the current video frame.
+        /// Creates an AVPlayer the first time a URL is seen; thereafter just
+        /// pulls the current pixel buffer from the AVPlayerItemVideoOutput.
+        private func videoTexture(for url: URL) -> MTLTexture? {
+            guard let cache = videoTextureCache else { return nil }
+
+            // Lazily create player + output for this URL.
+            if videoPlayers[url] == nil {
+                let outputSettings: [String: Any] = [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                ]
+                let output = AVPlayerItemVideoOutput(outputSettings: outputSettings)
+                let item = AVPlayerItem(url: url)
+                item.add(output)
+                let player = AVPlayer(playerItem: item)
+                player.actionAtItemEnd = .none
+                // Loop via notification.
+                NotificationCenter.default.addObserver(
+                    forName: .AVPlayerItemDidPlayToEndTime,
+                    object: item,
+                    queue: .main) { [weak player] _ in
+                    player?.seek(to: .zero)
+                    player?.play()
+                }
+                player.play()
+                videoPlayers[url] = VideoLayerState(player: player, output: output)
+            }
+
+            guard let state = videoPlayers[url] else { return nil }
+            let output = state.output
+            let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
+            guard output.hasNewPixelBuffer(forItemTime: hostTime) || true,
+                  let pixelBuffer = output.copyPixelBuffer(
+                    forItemTime: state.player.currentTime(),
+                    itemTimeForDisplay: nil)
+            else { return nil }
+
+            let width = CVPixelBufferGetWidth(pixelBuffer)
+            let height = CVPixelBufferGetHeight(pixelBuffer)
+            var cvTexture: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                nil, cache, pixelBuffer, nil,
+                .bgra8Unorm, width, height, 0, &cvTexture)
+            guard status == kCVReturnSuccess, let cvTexture,
+                  let texture = CVMetalTextureGetTexture(cvTexture)
+            else { return nil }
+            return texture
+        }
+
+
 
         private func makeVertices(
             geometry: SceneLayerResolvedState,
@@ -420,7 +498,10 @@ struct MetalSceneCanvasView: NSViewRepresentable {
         }
 
         private func pipeline(for pass: SceneShaderRuntimePass) -> MTLRenderPipelineState? {
-            let cacheKey = pass.mslTranslation.fingerprint
+            // Use pass.cacheKey (which incorporates source paths, reflection, and translation)
+            // rather than mslTranslation.fingerprint, which collapses all failed/unsupported
+            // shaders to the same key ("unsupported##") and poisons the cache across scenes.
+            let cacheKey = pass.cacheKey
             if let cached = passPipelines[cacheKey] { return cached }
             
             guard let device = renderContext.device,
@@ -461,21 +542,25 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             compilerReflection: WallpaperShaderReflection
         ) -> MTLVertexDescriptor {
             let descriptor = MTLVertexDescriptor()
-            for (inputName, location) in compilerReflection.stageInputs {
-                let name = inputName.lowercased()
+            // The full-screen Vertex struct layout (packed, 28 bytes):
+            //   offset  0 → float3 position  (12 bytes)
+            //   offset 12 → float2 texCoord  ( 8 bytes)
+            //   offset 20 → float2 auxiliary ( 8 bytes)
+            // Map SPIRV-Cross stage inputs by their reflection location index.
+            // Location 0 → position, 1 → texCoord, 2+ → auxiliary.
+            // We do NOT rely on attribute names because SPIRV-Cross can rename them
+            // (e.g. a_Position, in_var_POSITION, in_var_TEXCOORD0).
+            let offsetBySlot: [Int: (format: MTLVertexFormat, offset: Int)] = [
+                0: (.float3, 0),   // position
+                1: (.float2, 12),  // texCoord
+                2: (.float2, 20),  // auxiliary
+            ]
+            for (_, location) in compilerReflection.stageInputs {
+                let (format, byteOffset) = offsetBySlot[location] ?? (.float2, 20)
                 let attr = descriptor.attributes[location]!
-                let sourceEntry = sourceReflection.attributes.first {
-                    $0.name.caseInsensitiveCompare(inputName) == .orderedSame
-                }
-                if name.contains("position") || name.contains("pos") {
-                    attr.format = .float3
-                    attr.offset = 0
-                    attr.bufferIndex = 30
-                } else {
-                    attr.format = sourceEntry?.typeName.lowercased() == "vec4" ? .float4 : .float2
-                    attr.offset = 12
-                    attr.bufferIndex = 30
-                }
+                attr.format = format
+                attr.offset = byteOffset
+                attr.bufferIndex = 30
             }
             descriptor.layouts[30].stride = MemoryLayout<Vertex>.stride
             descriptor.layouts[30].stepFunction = .perVertex
