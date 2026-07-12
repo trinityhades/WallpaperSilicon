@@ -7,7 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		BB30000D0000000000000001 /* ShaderCompiler in CopyHelpers */ = {isa = PBXBuildFile; fileRef = BB3000010000000000000001 /* ShaderCompiler */; };
+		BB30000D0000000000000001 /* ShaderCompiler.xpc in Embed XPC Services */ = {isa = PBXBuildFile; fileRef = BB3000010000000000000001 /* ShaderCompiler.xpc */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		AA1000010000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = AA1000030000000000000001 /* Sparkle */; };
 		AA1000020000000000000001 /* Sentry in Frameworks */ = {isa = PBXBuildFile; productRef = AA1000040000000000000001 /* Sentry */; };
 /* End PBXBuildFile section */
@@ -30,21 +30,21 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
-		BB3000010000000000000001 /* ShaderCompiler */ = {isa = PBXFileReference; explicitFileType = compiled.mach-o.executable; includeInIndex = 0; path = ShaderCompiler; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB3000010000000000000001 /* ShaderCompiler.xpc */ = {isa = PBXFileReference; explicitFileType = "wrapper.xpc-service"; includeInIndex = 0; path = ShaderCompiler.xpc; sourceTree = BUILT_PRODUCTS_DIR; };
 		76CEE93F2EB87CAA0062A37F /* WallpaperExtractor.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WallpaperExtractor.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB2000010000000000000001 /* WallpaperSiliconTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WallpaperSiliconTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXCopyFilesBuildPhase section */
-		BB30000C0000000000000001 /* CopyHelpers */ = {
+		BB30000C0000000000000001 /* Embed XPC Services */ = {
 			isa = PBXCopyFilesBuildPhase;
 			buildActionMask = 2147483647;
-			dstPath = Contents/Helpers;
-			dstSubfolderSpec = 1; /* Wrapper */
+			dstPath = "";
+			dstSubfolderSpec = 16;
 			files = (
-				BB30000D0000000000000001 /* ShaderCompiler in CopyHelpers */,
+				BB30000D0000000000000001 /* ShaderCompiler.xpc in Embed XPC Services */,
 			);
-			name = CopyHelpers;
+			name = "Embed XPC Services";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXCopyFilesBuildPhase section */
@@ -106,7 +106,7 @@
 		76CEE9402EB87CAA0062A37F /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				BB3000010000000000000001 /* ShaderCompiler */,
+				BB3000010000000000000001 /* ShaderCompiler.xpc */,
 				76CEE93F2EB87CAA0062A37F /* WallpaperExtractor.app */,
 				BB2000010000000000000001 /* WallpaperSiliconTests.xctest */,
 			);
@@ -134,17 +134,17 @@
 			packageProductDependencies = (
 			);
 			productName = ShaderCompiler;
-			productReference = BB3000010000000000000001 /* ShaderCompiler */;
-			productType = "com.apple.product-type.tool";
+			productReference = BB3000010000000000000001 /* ShaderCompiler.xpc */;
+			productType = "com.apple.product-type.xpc-service";
 		};
 		76CEE93E2EB87CAA0062A37F /* WallpaperExtractor */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 76CEE94A2EB87CAD0062A37F /* Build configuration list for PBXNativeTarget "WallpaperExtractor" */;
 			buildPhases = (
-				BB30000C0000000000000001 /* CopyHelpers */,
-				BB30000E0000000000000001 /* ShellScript */,
 				76CEE93B2EB87CAA0062A37F /* Sources */,
 				76CEE93C2EB87CAA0062A37F /* Frameworks */,
+				BB30000C0000000000000001 /* Embed XPC Services */,
+				BB30000E0000000000000001 /* ShellScript */,
 			);
 			buildRules = (
 			);
@@ -240,17 +240,22 @@
 			);
 			inputPaths = (
 			);
-			name = "Copy Relocated Compiler Binaries";
+			name = "Embed Shader Compiler Tools";
 			outputPaths = (
-				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/bin/glslang",
+				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/XPCServices/ShaderCompiler.xpc/Contents/Resources/bin/glslang",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "DEST_DIR=\"$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH/Helpers/bin\"
-rm -rf \"$DEST_DIR\"
+			shellScript = "DEST_XPC=\"$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH/XPCServices/ShaderCompiler.xpc\"
+rm -rf \"$DEST_XPC\"
+mkdir -p \"$(dirname \"$DEST_XPC\")\"
+cp -R \"$BUILT_PRODUCTS_DIR/ShaderCompiler.xpc\" \"$DEST_XPC\"
+DEST_DIR=\"$DEST_XPC/Contents/Resources/bin\"
 mkdir -p \"$DEST_DIR\"
 cp -R \"$SRCROOT/WallpaperExtractor/ShaderCompiler/bin/\"* \"$DEST_DIR/\"
-codesign --force --sign - --timestamp=none \"$DEST_DIR/\"* || true
+SIGN_IDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:--}\"
+codesign --force --sign \"$SIGN_IDENTITY\" --timestamp=none \"$DEST_DIR/\"*
+codesign --force --sign \"$SIGN_IDENTITY\" --timestamp=none --preserve-metadata=entitlements \"$DEST_XPC\"
 ";
 		};
 /* End PBXShellScriptBuildPhase section */
@@ -328,7 +333,7 @@ codesign --force --sign - --timestamp=none \"$DEST_DIR/\"* || true
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = arm64;
-				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_ENTITLEMENTS = ShaderCompiler/ShaderCompiler.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CURRENT_PROJECT_VERSION = 1;
@@ -358,7 +363,7 @@ codesign --force --sign - --timestamp=none \"$DEST_DIR/\"* || true
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = arm64;
-				CODE_SIGN_ENTITLEMENTS = "";
+				CODE_SIGN_ENTITLEMENTS = ShaderCompiler/ShaderCompiler.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CURRENT_PROJECT_VERSION = 1;

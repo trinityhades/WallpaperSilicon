@@ -368,7 +368,10 @@ struct SceneShaderUniformLayout {
         ].joined(separator: "#")
     }
 
-    static func build(reflection: SceneShaderReflection) -> SceneShaderUniformLayout {
+    static func build(
+        reflection: SceneShaderReflection,
+        stage: SceneShaderStage? = nil
+    ) -> SceneShaderUniformLayout {
         struct MergedDecl {
             var name: String
             var typeName: String
@@ -379,7 +382,7 @@ struct SceneShaderUniformLayout {
         var diagnostics: [String] = []
         var mergedByName: [String: MergedDecl] = [:]
 
-        for uniform in reflection.uniforms {
+        for uniform in reflection.uniforms where stage == nil || uniform.stage == stage {
             let key = uniform.name.lowercased()
             if var existing = mergedByName[key] {
                 if existing.typeName.lowercased() != uniform.typeName.lowercased()
@@ -1675,6 +1678,219 @@ enum SceneShaderPreprocessor {
     }
 }
 
+enum SceneShaderInterfaceLinker {
+    private struct Declaration {
+        let direction: String
+        let type: String
+        let name: String
+        let arrayLength: Int
+    }
+
+    static func link(vertex: String, fragment: String) -> (vertex: String, fragment: String) {
+        var linkedVertex = vertex
+            .replacingOccurrences(
+                of: #"(?m)^\s*varying\s+"#,
+                with: "out ",
+                options: .regularExpression)
+            .replacingOccurrences(
+                of: #"(?m)^\s*attribute\s+"#,
+                with: "in ",
+                options: .regularExpression)
+        var linkedFragment = fragment.replacingOccurrences(
+            of: #"(?m)^\s*varying\s+"#,
+            with: "in ",
+            options: .regularExpression)
+        (linkedVertex, linkedFragment) = compactPackedVaryingArrays(
+            vertex: linkedVertex,
+            fragment: linkedFragment)
+        let vertexDeclarations = declarations(in: linkedVertex)
+        let fragmentDeclarations = declarations(in: linkedFragment)
+        let fragmentInputs = fragmentDeclarations.filter { $0.direction == "in" }
+
+        var locations: [String: Int] = [:]
+        var nextLocation = 0
+        for declaration in fragmentInputs {
+            locations[declaration.name] = nextLocation
+            nextLocation += declaration.arrayLength
+        }
+
+        for declaration in fragmentInputs {
+            let location = locations[declaration.name] ?? 0
+            linkedFragment = assignLocation(
+                location,
+                to: declaration,
+                in: linkedFragment)
+            if let vertexOutput = vertexDeclarations.first(where: {
+                $0.direction == "out" && $0.name == declaration.name
+            }) {
+                linkedVertex = assignLocation(location, to: vertexOutput, in: linkedVertex)
+                if vertexOutput.type != declaration.type {
+                    linkedFragment = replaceType(
+                        declaration.type,
+                        with: vertexOutput.type,
+                        for: declaration,
+                        in: linkedFragment)
+                }
+            } else {
+                let suffix = declaration.arrayLength > 1 ? "[\(declaration.arrayLength)]" : ""
+                linkedVertex = "layout(location = \(location)) out \(declaration.type) \(declaration.name)\(suffix);\n"
+                    + linkedVertex
+                linkedVertex = initializeMissingOutput(declaration, in: linkedVertex)
+            }
+        }
+
+        for declaration in vertexDeclarations where declaration.direction == "out"
+            && locations[declaration.name] == nil
+        {
+            linkedVertex = assignLocation(nextLocation, to: declaration, in: linkedVertex)
+            nextLocation += declaration.arrayLength
+        }
+
+        var vertexInputLocation = 0
+        for declaration in vertexDeclarations where declaration.direction == "in" {
+            linkedVertex = assignLocation(
+                vertexInputLocation,
+                to: declaration,
+                in: linkedVertex)
+            vertexInputLocation += declaration.arrayLength
+        }
+        var fragmentOutputLocation = 0
+        for declaration in fragmentDeclarations where declaration.direction == "out" {
+            linkedFragment = assignLocation(
+                fragmentOutputLocation,
+                to: declaration,
+                in: linkedFragment)
+            fragmentOutputLocation += declaration.arrayLength
+        }
+        return (linkedVertex, linkedFragment)
+    }
+
+    private static func compactPackedVaryingArrays(
+        vertex: String,
+        fragment: String
+    ) -> (String, String) {
+        let pattern = #"(?m)^\s*out\s+vec4\s+([A-Za-z_]\w*)\s*\[\s*([A-Za-z_]\w*|\d+)\s*\]\s*;"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return (vertex, fragment)
+        }
+        let defines = numericDefines(in: vertex)
+        var linkedVertex = vertex
+        var linkedFragment = fragment
+        for match in regex.matches(
+            in: vertex,
+            range: NSRange(vertex.startIndex..<vertex.endIndex, in: vertex))
+        {
+            guard let nameRange = Range(match.range(at: 1), in: vertex),
+                let extentRange = Range(match.range(at: 2), in: vertex)
+            else { continue }
+            let name = String(vertex[nameRange])
+            let rawExtent = String(vertex[extentRange])
+            guard let extent = Int(rawExtent) ?? defines[rawExtent],
+                vertex.range(
+                    of: #"\b"# + NSRegularExpression.escapedPattern(for: name)
+                        + #"\s*\[[^\]]*/\s*uint\s*\(\s*4\s*\)\s*\]"#,
+                    options: .regularExpression) != nil
+            else { continue }
+            let packedExtent = max(1, (extent + 3) / 4)
+            let declarationPattern = #"(?m)(\b(?:in|out)\s+vec4\s+"#
+                + NSRegularExpression.escapedPattern(for: name)
+                + #"\s*)\[\s*(?:[A-Za-z_]\w*|\d+)\s*\]"#
+            linkedVertex = linkedVertex.replacingOccurrences(
+                of: declarationPattern,
+                with: "$1[\(packedExtent)]",
+                options: .regularExpression)
+            linkedFragment = linkedFragment.replacingOccurrences(
+                of: declarationPattern,
+                with: "$1[\(packedExtent)]",
+                options: .regularExpression)
+        }
+        return (linkedVertex, linkedFragment)
+    }
+
+    private static func numericDefines(in source: String) -> [String: Int] {
+        let pattern = #"(?m)^\s*#define\s+([A-Za-z_]\w*)\s+(\d+)\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [:] }
+        var values: [String: Int] = [:]
+        for match in regex.matches(
+            in: source,
+            range: NSRange(source.startIndex..<source.endIndex, in: source))
+        {
+            guard let nameRange = Range(match.range(at: 1), in: source),
+                let valueRange = Range(match.range(at: 2), in: source),
+                let value = Int(source[valueRange])
+            else { continue }
+            values[String(source[nameRange])] = value
+        }
+        return values
+    }
+
+    private static func declarations(in source: String) -> [Declaration] {
+        let pattern = #"(?m)^\s*(?:layout\s*\([^\n;]+\)\s*)?(in|out)\s+([A-Za-z_]\w*)\s+([A-Za-z_]\w*)(?:\s*\[\s*(\d+)\s*\])?\s*;"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return regex.matches(
+            in: source,
+            range: NSRange(source.startIndex..<source.endIndex, in: source)
+        ).compactMap { match in
+            guard let directionRange = Range(match.range(at: 1), in: source),
+                let typeRange = Range(match.range(at: 2), in: source),
+                let nameRange = Range(match.range(at: 3), in: source)
+            else { return nil }
+            let count = Range(match.range(at: 4), in: source)
+                .flatMap { Int(source[$0]) } ?? 1
+            return Declaration(
+                direction: String(source[directionRange]),
+                type: String(source[typeRange]),
+                name: String(source[nameRange]),
+                arrayLength: count)
+        }
+    }
+
+    private static func assignLocation(
+        _ location: Int,
+        to declaration: Declaration,
+        in source: String
+    ) -> String {
+        let name = NSRegularExpression.escapedPattern(for: declaration.name)
+        let pattern = #"(?m)^\s*(?:layout\s*\([^\n;]+\)\s*)?"#
+            + declaration.direction + #"\s+([A-Za-z_]\w*)\s+"# + name
+            + #"(\s*\[\s*\d+\s*\])?\s*;"#
+        return source.replacingOccurrences(
+            of: pattern,
+            with: "layout(location = \(location)) \(declaration.direction) $1 \(declaration.name)$2;",
+            options: .regularExpression)
+    }
+
+    private static func initializeMissingOutput(
+        _ declaration: Declaration,
+        in source: String
+    ) -> String {
+        guard declaration.arrayLength == 1 else { return source }
+        let initializer = "\(declaration.name) = \(declaration.type)(0);"
+        return source.replacingOccurrences(
+            of: #"\bvoid\s+main\s*\(\s*\)\s*\{"#,
+            with: "$0\n    \(initializer)",
+            options: .regularExpression,
+            range: source.startIndex..<source.endIndex)
+    }
+
+    private static func replaceType(
+        _ oldType: String,
+        with newType: String,
+        for declaration: Declaration,
+        in source: String
+    ) -> String {
+        let name = NSRegularExpression.escapedPattern(for: declaration.name)
+        let pattern = #"(?m)(^\s*(?:layout\s*\([^\n;]+\)\s*)?"#
+            + declaration.direction + #"\s+)"#
+            + NSRegularExpression.escapedPattern(for: oldType)
+            + #"(\s+"# + name + #"(?:\s*\[\s*\d+\s*\])?\s*;)"#
+        return source.replacingOccurrences(
+            of: pattern,
+            with: "$1\(newType)$2",
+            options: .regularExpression)
+    }
+}
+
 struct SceneShaderRuntimePass {
     let index: Int
     let materialPath: String
@@ -1684,6 +1900,8 @@ struct SceneShaderRuntimePass {
     let preprocessedSources: [SceneShaderStage: String]
     let reflection: SceneShaderReflection
     let mslTranslation: SceneShaderMSLTranslation
+    let compiledVertex: WallpaperShaderCompileResult?
+    let compiledFragment: WallpaperShaderCompileResult?
     let uniformLayout: SceneShaderUniformLayout
     let uniformBindings: SceneShaderUniformBindings
     let samplerBindings: [SceneShaderSamplerBinding]
@@ -3987,6 +4205,16 @@ final class SceneWallpaperModel: ObservableObject {
     func validateShaderCorpus(project: WallpaperProject) async -> SceneShaderCorpusResult {
         let diagnostics = ScenePlayerDiagnostics()
         do {
+            if project.kind == .preset {
+                _ = try buildDocumentFromPreset(project: project, diagnostics: diagnostics)
+                return SceneShaderCorpusResult(
+                    projectPath: project.rootURL.path,
+                    title: project.title,
+                    passCount: 0,
+                    compiledPassCount: 0,
+                    failures: [],
+                    loadFailure: nil)
+            }
             let sourceKey = ScenePlayerCache.shared.sourceKey(for: project)
             let store = try ScenePlayerCache.shared.assetStore(for: sourceKey) {
                 try SceneAssetStore(project: project, cacheKey: sourceKey.storeKey)
@@ -4022,17 +4250,48 @@ final class SceneWallpaperModel: ObservableObject {
                             passMessages.append("No translated Metal fragment source was produced.")
                         }
                         if let device = metalDevice {
+                            var stageLibraries: [String: MTLLibrary] = [:]
                             for (stage, source) in [
                                 ("vertex", pass.mslTranslation.vertexSource),
                                 ("fragment", pass.mslTranslation.fragmentSource),
                             ] {
                                 guard let source else { continue }
                                 do {
-                                    _ = try await device.makeLibrary(source: source, options: nil)
+                                    stageLibraries[stage] = try await device.makeLibrary(
+                                        source: source,
+                                        options: nil)
                                 } catch {
                                     passMessages.append(
                                         "Metal rejected generated \(stage) source: \(error.localizedDescription)")
                                 }
+                            }
+                            if let vertexResult = pass.compiledVertex,
+                                let fragmentResult = pass.compiledFragment,
+                                let vertexFunction = stageLibraries["vertex"]?.makeFunction(
+                                    name: vertexResult.entryPoint),
+                                let fragmentFunction = stageLibraries["fragment"]?.makeFunction(
+                                    name: fragmentResult.entryPoint)
+                            {
+                                let descriptor = MTLRenderPipelineDescriptor()
+                                descriptor.vertexFunction = vertexFunction
+                                descriptor.fragmentFunction = fragmentFunction
+                                descriptor.vertexDescriptor = corpusVertexDescriptor(for: pass)
+                                descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+                                do {
+                                    var pipelineReflection: MTLAutoreleasedRenderPipelineReflection?
+                                    _ = try device.makeRenderPipelineState(
+                                        descriptor: descriptor,
+                                        options: [],
+                                        reflection: &pipelineReflection)
+                                } catch {
+                                    passMessages.append(
+                                        "Metal rejected generated render pipeline: \(error.localizedDescription)")
+                                }
+                            } else if pass.mslTranslation.vertexSource != nil
+                                && pass.mslTranslation.fragmentSource != nil
+                            {
+                                passMessages.append(
+                                    "Generated Metal stages did not expose their reflected entry points.")
                             }
                         } else {
                             passMessages.append("No Metal device is available for generated-MSL validation.")
@@ -4071,6 +4330,28 @@ final class SceneWallpaperModel: ObservableObject {
                 failures: [],
                 loadFailure: error.localizedDescription)
         }
+    }
+
+    private func corpusVertexDescriptor(for pass: SceneShaderRuntimePass) -> MTLVertexDescriptor {
+        let descriptor = MTLVertexDescriptor()
+        for (name, location) in pass.compiledVertex?.reflection.stageInputs ?? [:] {
+            let sourceEntry = pass.reflection.attributes.first {
+                $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }
+            let lowerName = name.lowercased()
+            let attribute = descriptor.attributes[location]!
+            if lowerName.contains("position") || lowerName.contains("pos") {
+                attribute.format = .float3
+                attribute.offset = 0
+            } else {
+                attribute.format = sourceEntry?.typeName.lowercased() == "vec4" ? .float4 : .float2
+                attribute.offset = 12
+            }
+            attribute.bufferIndex = 30
+        }
+        descriptor.layouts[30].stride = 28
+        descriptor.layouts[30].stepFunction = .perVertex
+        return descriptor
     }
 
     func setMuted(_ muted: Bool) {
@@ -5525,8 +5806,13 @@ final class SceneWallpaperModel: ObservableObject {
                 })
 
             var translation: SceneShaderMSLTranslation
+            var compiledVertex: WallpaperShaderCompileResult?
+            var compiledFragment: WallpaperShaderCompileResult?
             if let vertexGLSL = preprocessResult.sourcesByStage[.vertex],
                let fragmentGLSL = preprocessResult.sourcesByStage[.fragment] {
+                let linkedSources = SceneShaderInterfaceLinker.link(
+                    vertex: vertexGLSL,
+                    fragment: fragmentGLSL)
                 // Convert combo values to Int for the compiler helper's #define injection.
                 // The app-side preprocessor consumed the #define lines but the combo
                 // symbols are still referenced as values in the shader source.
@@ -5539,23 +5825,25 @@ final class SceneWallpaperModel: ObservableObject {
                 do {
                     let vertexRequest = WallpaperShaderCompileRequest(
                         stage: .vertex,
-                        source: vertexGLSL,
+                        source: linkedSources.vertex,
                         sourcePath: materialPath + "/vertex.glsl",
                         entryPoint: "main",
                         comboValues: intCombos,
                         includeSources: [:]
                     )
                     let vertexResult = try await WallpaperShaderCompilerClient.shared.compile(vertexRequest)
+                    compiledVertex = vertexResult
 
                     let fragmentRequest = WallpaperShaderCompileRequest(
                         stage: .fragment,
-                        source: fragmentGLSL,
+                        source: linkedSources.fragment,
                         sourcePath: materialPath + "/fragment.glsl",
                         entryPoint: "main",
                         comboValues: intCombos,
                         includeSources: [:]
                     )
                     let fragmentResult = try await WallpaperShaderCompilerClient.shared.compile(fragmentRequest)
+                    compiledFragment = fragmentResult
 
                     translation = SceneShaderMSLTranslation(
                         kind: .genericImage,
@@ -5579,9 +5867,19 @@ final class SceneWallpaperModel: ObservableObject {
                     translation = fallback
                 }
             } else {
-                translation = SceneShaderMSLTranslator.translate(
+                let fallback = SceneShaderMSLTranslator.translate(
                     shaderName: shaderName,
                     sourcesByStage: preprocessResult.sourcesByStage)
+                let availableStages = preprocessResult.sourcesByStage.keys
+                    .map(\.rawValue).sorted().joined(separator: ",")
+                translation = SceneShaderMSLTranslation(
+                    kind: fallback.kind,
+                    vertexSource: fallback.vertexSource,
+                    fragmentSource: fallback.fragmentSource,
+                    diagnostics: fallback.diagnostics + [
+                        "missing shader stage after source resolution; available=\(availableStages); files="
+                            + sourceBundle.files.map(\.path).joined(separator: ",")
+                    ])
             }
 
             await fillDefaultSamplerTextures(
@@ -5615,6 +5913,8 @@ final class SceneWallpaperModel: ObservableObject {
                     preprocessedSources: preprocessResult.sourcesByStage,
                     reflection: preprocessResult.reflection,
                     mslTranslation: translation,
+                    compiledVertex: compiledVertex,
+                    compiledFragment: compiledFragment,
                     uniformLayout: uniformLayout,
                     uniformBindings: uniformBindings,
                     samplerBindings: samplerBindings,
@@ -7942,9 +8242,19 @@ private final class SceneAssetStore {
             shaderName: shaderName,
             materialPath: materialPath)
         let files: [SceneShaderSourceFile] = shaderPaths.compactMap { shaderPath in
+            let extensionName = (shaderPath as NSString).pathExtension.lowercased()
+            guard ["frag", "vert", "vsh", "vs", "glsl", "hlsl", "fx"].contains(extensionName) else {
+                // A malformed package or an over-broad path resolver must never feed JSON,
+                // material files, or effect descriptors into glslang as shader source.
+                return nil
+            }
             guard let data = storedData(forNormalizedPath: shaderPath),
                 let source = String(data: data, encoding: .utf8)
             else {
+                return nil
+            }
+            let firstToken = source.trimmingCharacters(in: .whitespacesAndNewlines).first
+            guard firstToken != "{" && firstToken != "[" else {
                 return nil
             }
             return SceneShaderSourceFile(
@@ -8354,7 +8664,11 @@ private final class SceneAssetStore {
             return nil
         }
 
-        if let alias = Self.utilityLayerAlias(from: cleanPath) {
+        let lowerPath = cleanPath.lowercased()
+        let isUtilityDescriptor = (lowerPath.hasPrefix("models/")
+            || lowerPath.hasPrefix("materials/"))
+            && (lowerPath as NSString).pathExtension == "json"
+        if isUtilityDescriptor, let alias = Self.utilityLayerAlias(from: cleanPath) {
             switch alias {
             case "projectlayer":
                 if cleanPath.lowercased().contains("model") {

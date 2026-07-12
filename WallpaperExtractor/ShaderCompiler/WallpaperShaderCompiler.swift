@@ -136,11 +136,24 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
         result = replaceCallAlias("CAST2", with: "vec2", in: result)
         result = replaceCallAlias("CAST3", with: "vec3", in: result)
         result = replaceCallAlias("CAST4", with: "vec4", in: result)
+        result = replaceCallAlias("CAST2X2", with: "mat2", in: result)
+        result = replaceCallAlias("CAST3X3", with: "mat3", in: result)
+        result = replaceCallAlias("CAST4X4", with: "mat4", in: result)
         result = replaceCallAlias("texSample2D", with: "texture", in: result)
         result = replaceCallAlias("texSample2DLod", with: "textureLod", in: result)
         result = replaceCallAlias("ddx", with: "dFdx", in: result)
         result = replaceCallAlias("ddy", with: "dFdy", in: result)
         result = replaceCallAlias("atan2", with: "atan", in: result)
+
+        result = rewriteImplicitVectorConversions(result)
+        result = rewriteFloatArrayIndices(result)
+
+        // Wallpaper Engine declares scalar/vector uniforms individually. Metal has a
+        // maximum of 31 discrete buffer indices, and SPIRV-Cross otherwise assigns one
+        // index per declaration (large audio-array shaders then fail at buffer(32+)).
+        // Consolidate ordinary uniforms into one std140 block. Samplers remain discrete
+        // texture resources and retain their reflection bindings.
+        result = consolidateUniformBlock(in: result)
 
         // `sample` is a reserved keyword in GLSL 4.50 — rename to avoid parser errors.
         // Only rename standalone identifiers, not substrings of other names.
@@ -231,6 +244,30 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             preambleParts.append(
                 "float greyscale(vec3 color) { return dot(color, vec3(0.2126, 0.7152, 0.0722)); }")
         }
+        if referencesIdentifier("rgb2hsv", in: result)
+            && !definesFunctionOrMacro("rgb2hsv", in: result)
+        {
+            preambleParts.append("""
+            vec3 rgb2hsv(vec3 color) {
+                vec4 K = vec4(0.0, -0.3333333333, 0.6666666667, -1.0);
+                vec4 p = mix(vec4(color.bg, K.wz), vec4(color.gb, K.xy), step(color.b, color.g));
+                vec4 q = mix(vec4(p.xyw, color.r), vec4(color.r, p.yzx), step(p.x, color.r));
+                float d = q.x - min(q.w, q.y);
+                float e = 1.0e-10;
+                return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+            }
+            """)
+        }
+        if referencesIdentifier("hsv2rgb", in: result)
+            && !definesFunctionOrMacro("hsv2rgb", in: result)
+        {
+            preambleParts.append("""
+            vec3 hsv2rgb(vec3 color) {
+                vec3 p = abs(fract(color.xxx + vec3(0.0, 0.6666666667, 0.3333333333)) * 6.0 - 3.0);
+                return color.z * mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), color.y);
+            }
+            """)
+        }
         if referencesIdentifier("BlendOpacity", in: result)
             && !definesFunctionOrMacro("BlendOpacity", in: result)
         {
@@ -282,6 +319,169 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             guard let range = Range(match.range(at: 1), in: source) else { return nil }
             return String(source[range]).lowercased()
         })
+    }
+
+    private func consolidateUniformBlock(in source: String) -> String {
+        let pattern = #"(?m)^\s*uniform\s+(float|vec[234]|mat[234]|int|uint|bool|ivec[234]|uvec[234]|bvec[234])\s+([A-Za-z_]\w*)(\s*\[\s*\d+\s*\])?\s*;\s*(?://[^\n]*)?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return source }
+        let range = NSRange(source.startIndex..<source.endIndex, in: source)
+        let matches = regex.matches(in: source, range: range)
+        guard !matches.isEmpty else { return source }
+
+        var declarations: [(name: String, source: String)] = []
+        var output = source
+        for match in matches.reversed() {
+            guard let typeRange = Range(match.range(at: 1), in: source),
+                  let nameRange = Range(match.range(at: 2), in: source) else { continue }
+            let type = String(source[typeRange])
+            let name = String(source[nameRange])
+            let arraySuffix: String
+            if let arrayRange = Range(match.range(at: 3), in: source) {
+                arraySuffix = String(source[arrayRange]).replacingOccurrences(of: " ", with: "")
+            } else {
+                arraySuffix = ""
+            }
+            declarations.append((name, "    \(type) \(name)\(arraySuffix);"))
+            output.replaceSubrange(Range(match.range, in: output)!, with: "")
+        }
+        guard !declarations.isEmpty else { return source }
+
+        declarations.sort {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        let block = "layout(std140, binding = 0) uniform WallpaperSiliconUniforms {\n"
+            + declarations.map(\.source).joined(separator: "\n")
+            + "\n};\n"
+        if let insertion = output.range(of: "\n", options: [], range: output.startIndex..<output.endIndex) {
+            return String(output[..<insertion.upperBound]) + block + output[insertion.upperBound...]
+        }
+        return block + output
+    }
+
+    /// Wallpaper Engine accepts several HLSL-style conversions that desktop GLSL
+    /// deliberately rejects. Resolve them from the declarations in the expanded
+    /// source instead of applying filename-specific patches.
+    private func rewriteImplicitVectorConversions(_ source: String) -> String {
+        let declarationPattern = #"(?m)(?:^|[;{}]\s*|\n\s*)(?:layout\s*\([^\n;]+\)\s*)?(?:(?:in|out|uniform|attribute|varying|const)\s+)?(float|vec[234])\s+([A-Za-z_]\w*)"#
+        guard let declarationRegex = try? NSRegularExpression(pattern: declarationPattern) else {
+            return source
+        }
+        let sourceRange = NSRange(source.startIndex..<source.endIndex, in: source)
+        var dimensions: [String: Int] = [:]
+        for match in declarationRegex.matches(in: source, range: sourceRange) {
+            guard let typeRange = Range(match.range(at: 1), in: source),
+                let nameRange = Range(match.range(at: 2), in: source)
+            else { continue }
+            dimensions[String(source[nameRange])] = vectorDimension(String(source[typeRange]))
+        }
+
+        var lines = source.components(separatedBy: .newlines)
+        let initializerRegex = try? NSRegularExpression(
+            pattern: #"^(\s*)(float|vec[234])\s+([A-Za-z_]\w*)\s*=\s*(.+);\s*$"#)
+        for index in lines.indices {
+            let line = lines[index]
+            guard let initializerRegex,
+                let match = initializerRegex.firstMatch(
+                    in: line,
+                    range: NSRange(line.startIndex..<line.endIndex, in: line)),
+                let typeRange = Range(match.range(at: 2), in: line),
+                let expressionRange = Range(match.range(at: 4), in: line)
+            else { continue }
+
+            let targetDimension = vectorDimension(String(line[typeRange]))
+            var expression = String(line[expressionRange])
+            if expression.range(of: #"^\s*texture(?:Lod)?\s*\("#, options: .regularExpression) != nil,
+                let close = matchingCallClose(in: expression)
+            {
+                let suffixStart = expression.index(after: close)
+                if suffixStart == expression.endIndex || expression[suffixStart] != "." {
+                    expression.insert(
+                        contentsOf: swizzle(for: targetDimension),
+                        at: suffixStart)
+                }
+            } else if let identifierRange = expression.range(
+                of: #"[A-Za-z_]\w*"#,
+                options: .regularExpression),
+                let sourceDimension = dimensions[String(expression[identifierRange])],
+                sourceDimension > targetDimension,
+                identifierRange.upperBound == expression.endIndex
+                    || (expression[identifierRange.upperBound] != "."
+                        && expression[identifierRange.upperBound] != "[")
+            {
+                expression.insert(
+                    contentsOf: swizzle(for: targetDimension),
+                    at: identifierRange.upperBound)
+            }
+            if expression != String(line[expressionRange]) {
+                var rewritten = line
+                rewritten.replaceSubrange(expressionRange, with: expression)
+                lines[index] = rewritten
+            }
+        }
+
+        var result = lines.joined(separator: "\n")
+        for (name, dimension) in dimensions where dimension > 2 {
+            let escaped = NSRegularExpression.escapedPattern(for: name)
+            let pattern = #"\b(texture(?:Lod)?)\s*\(\s*([A-Za-z_]\w*)\s*,\s*"#
+                + escaped + #"\s*([,)])"#
+            result = result.replacingOccurrences(
+                of: pattern,
+                with: "$1($2, \(name).xy$3",
+                options: .regularExpression)
+        }
+        result = result.replacingOccurrences(
+            of: #"\b([A-Z][A-Z0-9_]*)\s*\?"#,
+            with: "($1 != 0) ?",
+            options: .regularExpression)
+        return result
+    }
+
+    private func vectorDimension(_ typeName: String) -> Int {
+        guard typeName.hasPrefix("vec"), let last = typeName.last,
+            let dimension = Int(String(last)) else { return 1 }
+        return dimension
+    }
+
+    private func rewriteFloatArrayIndices(_ source: String) -> String {
+        let pattern = #"(?m)(?:^|[;{}]\s*|\n\s*)float\s+([A-Za-z_]\w*)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return source }
+        let names = regex.matches(
+            in: source,
+            range: NSRange(source.startIndex..<source.endIndex, in: source)
+        ).compactMap { match -> String? in
+            guard let range = Range(match.range(at: 1), in: source) else { return nil }
+            return String(source[range])
+        }
+        return names.reduce(source) { output, name in
+            output.replacingOccurrences(
+                of: #"\[\s*"# + NSRegularExpression.escapedPattern(for: name) + #"\s*\]"#,
+                with: "[int(\(name))]",
+                options: .regularExpression)
+        }
+    }
+
+    private func swizzle(for dimension: Int) -> String {
+        switch dimension {
+        case 1: return ".r"
+        case 2: return ".xy"
+        case 3: return ".rgb"
+        default: return ""
+        }
+    }
+
+    private func matchingCallClose(in expression: String) -> String.Index? {
+        guard let open = expression.firstIndex(of: "(") else { return nil }
+        var depth = 0
+        var cursor = open
+        while cursor < expression.endIndex {
+            if expression[cursor] == "(" { depth += 1 }
+            if expression[cursor] == ")" {
+                depth -= 1
+                if depth == 0 { return cursor }
+            }
+            cursor = expression.index(after: cursor)
+        }
+        return nil
     }
 
     private func replaceCallAlias(_ oldName: String, with newName: String, in source: String)
@@ -382,7 +582,10 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
 
 @objc(WallpaperShaderCompilerServiceProtocol)
 protocol WallpaperShaderCompilerServiceProtocol {
-    nonisolated func compile(requestData: Data, reply: @escaping (Data?, String?) -> Void)
+    nonisolated func compile(
+        requestID: String,
+        requestData: Data,
+        reply: @escaping (Data?, String?) -> Void)
     nonisolated func cancel(requestID: String)
 }
 
@@ -404,7 +607,7 @@ private nonisolated final class ShaderCompileCompletion: @unchecked Sendable {
 
 actor WallpaperShaderCompilerClient {
     static let shared = WallpaperShaderCompilerClient()
-    private static let compilerABI = "glslang-16.3.0_spirv-cross-1.4.350.1_pipeline-3"
+    private static let compilerABI = "glslang-16.3.0_spirv-cross-1.4.350.0_xpc_pipeline-5"
 
     private let preprocessor = WallpaperShaderPreprocessor()
     private let encoder = JSONEncoder()
@@ -425,138 +628,78 @@ actor WallpaperShaderCompilerClient {
         return cachedResult
     }
 
-private final class DataAccumulator: @unchecked Sendable {
-    private let lock = NSLock()
-    private var accumulatedData = Data()
-
-    var data: Data {
-        lock.lock()
-        defer { lock.unlock() }
-        return accumulatedData
-    }
-
-    func append(_ other: Data) {
-        lock.lock()
-        accumulatedData.append(other)
-        lock.unlock()
-    }
-}
-
-    private final class DummyClass {}
-
     private func compileThroughService(_ request: WallpaperShaderCompileRequest) async throws
         -> WallpaperShaderCompileResult
     {
-        var helperURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ShaderCompiler")
-        if !FileManager.default.fileExists(atPath: helperURL.path) {
-            let fallbackBundle = Bundle(for: DummyClass.self)
-            let url = fallbackBundle.bundleURL
-            if url.path.contains("Contents/MacOS") {
-                helperURL = url.deletingLastPathComponent().appendingPathComponent("Helpers/ShaderCompiler")
-            } else {
-                helperURL = url.appendingPathComponent("Contents/Helpers/ShaderCompiler")
-            }
-        }
-        guard FileManager.default.fileExists(atPath: helperURL.path) else {
-            throw WallpaperShaderCompilerError.compilerUnavailable
-        }
-
         let requestData = try encoder.encode(request)
+        guard requestData.count <= 10 * 1_024 * 1_024 else {
+            throw WallpaperShaderCompilerError.rejected(
+                "Compiler request exceeds the 10 MiB XPC limit.")
+        }
         let decoder = JSONDecoder()
+        let requestID = UUID().uuidString
 
         return try await withCheckedThrowingContinuation { continuation in
             let completion = ShaderCompileCompletion()
-            let process = Process()
-            process.executableURL = helperURL
-
-            let stdinPipe = Pipe()
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-
-            process.standardInput = stdinPipe
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
-
-            let stdoutAccumulator = DataAccumulator()
-            let stderrAccumulator = DataAccumulator()
-
-            let stdoutHandle = stdoutPipe.fileHandleForReading
-            let stderrHandle = stderrPipe.fileHandleForReading
-
-            stdoutHandle.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty {
-                    stdoutHandle.readabilityHandler = nil
-                } else {
-                    stdoutAccumulator.append(data)
-                }
-            }
-
-            stderrHandle.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty {
-                    stderrHandle.readabilityHandler = nil
-                } else {
-                    stderrAccumulator.append(data)
-                }
-            }
-
-            process.terminationHandler = { proc in
-                stdoutHandle.readabilityHandler = nil
-                stderrHandle.readabilityHandler = nil
-
-                // Read remaining data
-                if let remainingOut = try? stdoutHandle.readToEnd() {
-                    stdoutAccumulator.append(remainingOut)
-                }
-                if let remainingErr = try? stderrHandle.readToEnd() {
-                    stderrAccumulator.append(remainingErr)
-                }
-
+            let connection = NSXPCConnection(
+                serviceName: "com.trinitycodes.WallpaperSilicon.ShaderCompiler")
+            connection.remoteObjectInterface = NSXPCInterface(
+                with: WallpaperShaderCompilerServiceProtocol.self)
+            connection.interruptionHandler = {
                 completion.runOnce {
-                    let outData = stdoutAccumulator.data
-                    let errData = stderrAccumulator.data
-                    if proc.terminationStatus != 0 {
-                        let errString = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                            ?? String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                            ?? "Exit code \(proc.terminationStatus)"
-                        continuation.resume(throwing: WallpaperShaderCompilerError.rejected(errString))
-                    } else {
-                        if let result = try? decoder.decode(WallpaperShaderCompileResult.self, from: outData) {
-                            continuation.resume(returning: result)
-                        } else {
-                            let errString = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                                ?? "Malformed response from compiler process"
-                            continuation.resume(throwing: WallpaperShaderCompilerError.rejected(errString))
-                        }
-                    }
+                    connection.invalidate()
+                    continuation.resume(throwing: WallpaperShaderCompilerError.compilerUnavailable)
                 }
             }
+            connection.invalidationHandler = nil
+            connection.resume()
 
-            do {
-                try process.run()
-                try stdinPipe.fileHandleForWriting.write(contentsOf: requestData)
-                try stdinPipe.fileHandleForWriting.close()
-            } catch {
+            let proxy = connection.remoteObjectProxyWithErrorHandler { error in
                 completion.runOnce {
+                    connection.invalidate()
                     continuation.resume(throwing: WallpaperShaderCompilerError.rejected(error.localizedDescription))
                 }
-                return
-            }
+            } as? WallpaperShaderCompilerServiceProtocol
 
-            // Set a timeout of 5.0 seconds
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
             timer.schedule(deadline: .now() + 5.0)
             timer.setEventHandler {
                 completion.runOnce {
-                    if process.isRunning {
-                        process.terminate()
-                    }
+                    proxy?.cancel(requestID: requestID)
+                    connection.invalidate()
                     continuation.resume(throwing: WallpaperShaderCompilerError.rejected("Compilation timed out after 5.0 seconds."))
                 }
                 timer.cancel()
             }
             timer.resume()
+
+            guard let proxy else {
+                timer.cancel()
+                completion.runOnce {
+                    connection.invalidate()
+                    continuation.resume(throwing: WallpaperShaderCompilerError.compilerUnavailable)
+                }
+                return
+            }
+
+            proxy.compile(requestID: requestID, requestData: requestData) { data, errorMessage in
+                completion.runOnce {
+                    timer.cancel()
+                    connection.invalidate()
+                    if let errorMessage {
+                        continuation.resume(
+                            throwing: WallpaperShaderCompilerError.rejected(errorMessage))
+                    } else if let data,
+                        let result = try? decoder.decode(
+                            WallpaperShaderCompileResult.self,
+                            from: data)
+                    {
+                        continuation.resume(returning: result)
+                    } else {
+                        continuation.resume(throwing: WallpaperShaderCompilerError.malformedResponse)
+                    }
+                }
+            }
         }
     }
 

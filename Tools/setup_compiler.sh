@@ -1,54 +1,47 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-# setup_compiler.sh
-# Copies glslang and spirv-cross from Homebrew and rewrites rpaths to bundle them together.
+# Rebuild the two static shader tools for the app's macOS 15 deployment target.
+# No Homebrew dylibs are copied into the product.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEST="$ROOT/WallpaperExtractor/ShaderCompiler/bin"
+WORK="${TMPDIR:-/tmp}/wallpaper-silicon-shader-tools"
+GLSLANG_VERSION="16.3.0"
+SPIRV_CROSS_VERSION="vulkan-sdk-1.4.350.0"
 
-SRC_GLSLANG="/opt/homebrew/Cellar/glslang/16.3.0"
-SRC_SPIRV_TOOLS="/opt/homebrew/Cellar/spirv-tools/1.4.350.1"
-SRC_SPIRV_CROSS="/opt/homebrew/Cellar/spirv-cross/1.4.350.1"
-DEST="WallpaperExtractor/ShaderCompiler/bin"
+rm -rf "$WORK"
+mkdir -p "$WORK/src" "$WORK/build" "$DEST"
 
-echo "Copying glslang and dependencies..."
-cp "$SRC_GLSLANG/bin/glslang" "$DEST/"
-cp "$SRC_GLSLANG/lib/libglslang.16.3.0.dylib" "$DEST/libglslang.16.dylib"
-cp "$SRC_GLSLANG/lib/libglslang-default-resource-limits.16.3.0.dylib" "$DEST/libglslang-default-resource-limits.16.dylib"
+git clone --depth 1 --branch "$GLSLANG_VERSION" \
+  https://github.com/KhronosGroup/glslang.git "$WORK/src/glslang"
+python3 "$WORK/src/glslang/update_glslang_sources.py"
+git clone --depth 1 --branch "$SPIRV_CROSS_VERSION" \
+  https://github.com/KhronosGroup/SPIRV-Cross.git "$WORK/src/SPIRV-Cross"
 
-echo "Copying spirv-tools dylibs..."
-cp "$SRC_SPIRV_TOOLS/lib/libSPIRV-Tools-opt.dylib" "$DEST/"
-cp "$SRC_SPIRV_TOOLS/lib/libSPIRV-Tools.dylib" "$DEST/"
+cmake -S "$WORK/src/glslang" -B "$WORK/build/glslang" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+  -DBUILD_SHARED_LIBS=OFF \
+  -DENABLE_GLSLANG_BINARIES=ON \
+  -DENABLE_OPT=ON \
+  -DGLSLANG_TESTS=OFF
+cmake --build "$WORK/build/glslang" --target glslang-standalone -j "$(sysctl -n hw.ncpu)"
 
-echo "Copying spirv-cross..."
-cp "$SRC_SPIRV_CROSS/bin/spirv-cross" "$DEST/"
+cmake -S "$WORK/src/SPIRV-Cross" -B "$WORK/build/spirv-cross" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+  -DSPIRV_CROSS_SHARED=OFF \
+  -DSPIRV_CROSS_STATIC=ON \
+  -DSPIRV_CROSS_CLI=ON \
+  -DSPIRV_CROSS_ENABLE_TESTS=OFF
+cmake --build "$WORK/build/spirv-cross" --target spirv-cross -j "$(sysctl -n hw.ncpu)"
 
-echo "Relocating and updating rpaths..."
-cd "$DEST"
+cp "$WORK/build/glslang/StandAlone/glslang" "$DEST/glslang"
+cp "$WORK/build/spirv-cross/spirv-cross" "$DEST/spirv-cross"
+rm -f "$DEST"/*.dylib
 
-# Rewrite glslang dependencies
-install_name_tool -change "@rpath/libglslang.16.dylib" "@loader_path/libglslang.16.dylib" glslang
-install_name_tool -change "@rpath/libglslang-default-resource-limits.16.dylib" "@loader_path/libglslang-default-resource-limits.16.dylib" glslang
-install_name_tool -change "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools-opt.dylib" "@loader_path/libSPIRV-Tools-opt.dylib" glslang
-install_name_tool -change "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dylib" "@loader_path/libSPIRV-Tools.dylib" glslang
-
-# Rewrite libglslang.16.dylib
-install_name_tool -id "@loader_path/libglslang.16.dylib" libglslang.16.dylib
-install_name_tool -change "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools-opt.dylib" "@loader_path/libSPIRV-Tools-opt.dylib" libglslang.16.dylib
-install_name_tool -change "/opt/homebrew/opt/spirv-tools/lib/libSPIRV-Tools.dylib" "@loader_path/libSPIRV-Tools.dylib" libglslang.16.dylib
-
-# Rewrite libglslang-default-resource-limits.16.dylib
-install_name_tool -id "@loader_path/libglslang-default-resource-limits.16.dylib" libglslang-default-resource-limits.16.dylib
-
-# Rewrite libSPIRV-Tools-opt.dylib
-install_name_tool -id "@loader_path/libSPIRV-Tools-opt.dylib" libSPIRV-Tools-opt.dylib
-install_name_tool -change "@rpath/libSPIRV-Tools.dylib" "@loader_path/libSPIRV-Tools.dylib" libSPIRV-Tools-opt.dylib
-
-# Rewrite libSPIRV-Tools.dylib
-install_name_tool -id "@loader_path/libSPIRV-Tools.dylib" libSPIRV-Tools.dylib
-
-echo "Testing relocated glslang..."
-./glslang --version
-
-echo "Testing relocated spirv-cross..."
-./spirv-cross --help 2>&1 | head -n 1
-
-echo "Setup completed successfully!"
+for tool in "$DEST/glslang" "$DEST/spirv-cross"; do
+  xcrun vtool -show-build "$tool" | grep -E 'platform|minos|sdk'
+done

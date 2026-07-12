@@ -58,10 +58,12 @@ struct SpirvCrossReflection: Codable {
 // 1. Constrain process resource limits for isolation
 func applyResourceLimits() {
     #if os(macOS)
-    // 5 seconds CPU time limit
+    // The service is persistent, while each compiler child has a five-second wall
+    // timeout. Cap the service lifetime too, but leave enough cumulative CPU for a
+    // full scene corpus before launchd recycles it.
     var cpuLimit = rlimit()
-    cpuLimit.rlim_cur = 5
-    cpuLimit.rlim_max = 5
+    cpuLimit.rlim_cur = 120
+    cpuLimit.rlim_max = 120
     setrlimit(RLIMIT_CPU, &cpuLimit)
 
     var addressSpaceLimit = rlimit()
@@ -77,9 +79,17 @@ func applyResourceLimits() {
 }
 
 func performCompilation(_ request: WallpaperShaderCompileRequest) throws -> WallpaperShaderCompileResult {
-    let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-    let glslangURL = exeDir.appendingPathComponent("bin/glslang")
-    let spirvCrossURL = exeDir.appendingPathComponent("bin/spirv-cross")
+    guard request.source.utf8.count <= 8 * 1_024 * 1_024 else {
+        throw NSError(
+            domain: "ShaderCompiler",
+            code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "Shader source exceeds the 8 MiB service limit."])
+    }
+
+    let toolsDirectory = Bundle.main.resourceURL?.appendingPathComponent("bin", isDirectory: true)
+        ?? Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/bin", isDirectory: true)
+    let glslangURL = toolsDirectory.appendingPathComponent("glslang")
+    let spirvCrossURL = toolsDirectory.appendingPathComponent("spirv-cross")
     
     guard FileManager.default.fileExists(atPath: glslangURL.path),
           FileManager.default.fileExists(atPath: spirvCrossURL.path) else {
@@ -138,7 +148,8 @@ func performCompilation(_ request: WallpaperShaderCompileRequest) throws -> Wall
     _ = try runSubprocess(url: spirvCrossURL, arguments: spirvCrossReflectArgs, timeout: 5.0)
 
     // Read results
-    let mslSource = try String(contentsOf: outputMSLURL, encoding: .utf8)
+    let mslSource = sanitizeMetalSource(
+        try String(contentsOf: outputMSLURL, encoding: .utf8))
     let reflectData = try Data(contentsOf: outputJSONURL)
     let crossReflect = try JSONDecoder().decode(SpirvCrossReflection.self, from: reflectData)
 
@@ -158,11 +169,49 @@ func performCompilation(_ request: WallpaperShaderCompileRequest) throws -> Wall
 
     return WallpaperShaderCompileResult(
         metalSource: mslSource,
-        entryPoint: request.entryPoint,
+        entryPoint: metalEntryPoint(in: mslSource, stage: request.stage) ?? request.entryPoint,
         reflection: reflection,
         diagnostics: diagLines.filter { !$0.isEmpty },
         cacheKey: ""
     )
+}
+
+func metalEntryPoint(in source: String, stage: WallpaperShaderStage) -> String? {
+    let qualifier: String
+    switch stage {
+    case .vertex: qualifier = "vertex"
+    case .fragment: qualifier = "fragment"
+    case .compute: qualifier = "kernel"
+    case .geometry: return nil
+    }
+    let pattern = #"\b"# + qualifier
+        + #"\s+[A-Za-z_]\w*(?:\s*<[^;{}]+>)?\s+([A-Za-z_]\w*)\s*\("#
+    guard let regex = try? NSRegularExpression(pattern: pattern),
+        let match = regex.firstMatch(
+            in: source,
+            range: NSRange(source.startIndex..<source.endIndex, in: source)),
+        let range = Range(match.range(at: 1), in: source)
+    else { return nil }
+    return String(source[range])
+}
+
+/// SPIRV-Cross occasionally emits a reference whose pointee has an address space but
+/// whose reference itself does not. Metal rejects that spelling even though the
+/// equivalent pointer form is valid. Keep this deliberately narrow and validate the
+/// returned source in the app before it is admitted to the pipeline cache.
+func sanitizeMetalSource(_ source: String) -> String {
+    var result = source
+    let rewrites: [(String, String)] = [
+        (#"\bconst\s+(device|constant|threadgroup|thread)\s+([A-Za-z_]\w*(?:<[^;{}]+>)?)\s*&"#, "$1 const $2&"),
+        (#"\b(device|constant|threadgroup|thread)\s+const\s+([A-Za-z_]\w*(?:<[^;{}]+>)?)\s*&"#, "$1 const $2&"),
+    ]
+    for (pattern, replacement) in rewrites {
+        result = result.replacingOccurrences(
+            of: pattern,
+            with: replacement,
+            options: .regularExpression)
+    }
+    return result
 }
 
 func sourceContext(for diagnostic: String, source: String) -> String {
@@ -257,26 +306,96 @@ private final class SubprocessOutput: @unchecked Sendable {
     }
 }
 
-func main() {
-    applyResourceLimits()
-    
-    // Read request from stdin
-    let stdinData = FileHandle.standardInput.readDataToEndOfFile()
-    guard !stdinData.isEmpty else {
-        FileHandle.standardError.write("Error: empty request on stdin.\n".data(using: .utf8)!)
-        exit(1)
-    }
+@objc(WallpaperShaderCompilerServiceProtocol)
+protocol WallpaperShaderCompilerServiceProtocol {
+    func compile(
+        requestID: String,
+        requestData: Data,
+        reply: @escaping (Data?, String?) -> Void)
+    func cancel(requestID: String)
+}
 
-    do {
-        let request = try JSONDecoder().decode(WallpaperShaderCompileRequest.self, from: stdinData)
-        let result = try performCompilation(request)
-        let responseData = try JSONEncoder().encode(result)
-        FileHandle.standardOutput.write(responseData)
-        exit(0)
-    } catch {
-        FileHandle.standardError.write("\(error.localizedDescription)\n".data(using: .utf8)!)
-        exit(2)
+private final class XPCReply: @unchecked Sendable {
+    let send: (Data?, String?) -> Void
+
+    init(_ send: @escaping (Data?, String?) -> Void) {
+        self.send = send
     }
 }
 
-main()
+private final class ShaderCompilerService: NSObject, WallpaperShaderCompilerServiceProtocol,
+    @unchecked Sendable
+{
+    private let queue = DispatchQueue(
+        label: "com.trinitycodes.WallpaperSilicon.ShaderCompiler.requests",
+        qos: .userInitiated,
+        attributes: .concurrent)
+    private let stateLock = NSLock()
+    private var cancelledRequestIDs = Set<String>()
+
+    func compile(
+        requestID: String,
+        requestData: Data,
+        reply: @escaping (Data?, String?) -> Void
+    ) {
+        guard requestData.count <= 10 * 1_024 * 1_024 else {
+            reply(nil, "Compiler request exceeds the 10 MiB XPC limit.")
+            return
+        }
+        let reply = XPCReply(reply)
+        queue.async { [weak self] in
+            guard let self, !self.isCancelled(requestID) else {
+                reply.send(nil, "Compilation cancelled.")
+                return
+            }
+            do {
+                let request = try JSONDecoder().decode(
+                    WallpaperShaderCompileRequest.self,
+                    from: requestData)
+                let result = try performCompilation(request)
+                guard !self.isCancelled(requestID) else {
+                    reply.send(nil, "Compilation cancelled.")
+                    return
+                }
+                reply.send(try JSONEncoder().encode(result), nil)
+            } catch {
+                reply.send(nil, error.localizedDescription)
+            }
+            _ = self.stateLock.withLock {
+                self.cancelledRequestIDs.remove(requestID)
+            }
+        }
+    }
+
+    func cancel(requestID: String) {
+        _ = stateLock.withLock {
+            cancelledRequestIDs.insert(requestID)
+        }
+    }
+
+    private func isCancelled(_ requestID: String) -> Bool {
+        stateLock.withLock { cancelledRequestIDs.contains(requestID) }
+    }
+}
+
+private final class ShaderCompilerServiceDelegate: NSObject, NSXPCListenerDelegate {
+    private let service = ShaderCompilerService()
+
+    func listener(
+        _ listener: NSXPCListener,
+        shouldAcceptNewConnection connection: NSXPCConnection
+    ) -> Bool {
+        connection.exportedInterface = NSXPCInterface(
+            with: WallpaperShaderCompilerServiceProtocol.self)
+        connection.exportedObject = service
+        connection.resume()
+        return true
+    }
+}
+
+applyResourceLimits()
+private let delegate = ShaderCompilerServiceDelegate()
+private let listener = NSXPCListener.service()
+listener.delegate = delegate
+listener.resume()
+RunLoop.current.run()

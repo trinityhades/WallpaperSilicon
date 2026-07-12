@@ -42,8 +42,23 @@ struct MetalSceneCanvasView: NSViewRepresentable {
 
     final class Coordinator: NSObject, MTKViewDelegate {
         private struct Vertex {
-            var position: SIMD2<Float>
-            var textureCoordinate: SIMD2<Float>
+            var x: Float
+            var y: Float
+            var z: Float
+            var u: Float
+            var v: Float
+            var auxiliary0: Float
+            var auxiliary1: Float
+
+            init(position: SIMD2<Float>, textureCoordinate: SIMD2<Float>) {
+                x = position.x
+                y = position.y
+                z = 0
+                u = textureCoordinate.x
+                v = textureCoordinate.y
+                auxiliary0 = 0
+                auxiliary1 = 1
+            }
         }
 
         private let renderContext = MetalRenderContext.shared
@@ -122,7 +137,9 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                 let executablePasses = layer.rasterizedEffects(showEffectOverlays: settings.showEffectOverlays, settings: settings)
                     .flatMap { $0.shaderPasses }
                     .filter {
-                        if case .sourceTranslated = $0.supportStatus { return true }
+                        if case .sourceTranslated = $0.supportStatus {
+                            return $0.compiledVertex != nil && $0.compiledFragment != nil
+                        }
                         return false
                     }
                 
@@ -175,27 +192,24 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                             length: MemoryLayout<Vertex>.stride * fullScreenVertices.count,
                             index: 30)
                         
-                        passEncoder.setFragmentTexture(srcTexture, index: 0)
-                        passEncoder.setFragmentSamplerState(sampler, index: 0)
-                        
-                        for (texIdx, _) in pass.resolvedTexturePaths {
-                            if let paramTexture = self.texture(for: pass.textureContentsByIndex[texIdx]) {
-                                passEncoder.setFragmentTexture(paramTexture, index: texIdx)
-                                passEncoder.setFragmentSamplerState(sampler, index: texIdx)
-                            }
-                        }
-                        
-                        var uniformData = serializeUniforms(bindings: pass.uniformBindings, layout: pass.uniformLayout)
-                        if !uniformData.isEmpty {
-                            uniformData.withUnsafeBytes { rawBuf in
-                                if let baseAddress = rawBuf.baseAddress {
-                                    passEncoder.setVertexBytes(baseAddress, length: uniformData.count, index: 0)
-                                    passEncoder.setVertexBytes(baseAddress, length: uniformData.count, index: 1)
-                                    passEncoder.setFragmentBytes(baseAddress, length: uniformData.count, index: 0)
-                                    passEncoder.setFragmentBytes(baseAddress, length: uniformData.count, index: 1)
-                                }
-                            }
-                        }
+                        bindTextures(
+                            for: pass,
+                            source: srcTexture,
+                            sampler: sampler,
+                            encoder: passEncoder)
+
+                        bindUniforms(
+                            for: pass,
+                            stage: .vertex,
+                            elapsed: elapsed,
+                            textureSize: CGSize(width: srcTexture.width, height: srcTexture.height),
+                            encoder: passEncoder)
+                        bindUniforms(
+                            for: pass,
+                            stage: .fragment,
+                            elapsed: elapsed,
+                            textureSize: CGSize(width: srcTexture.width, height: srcTexture.height),
+                            encoder: passEncoder)
                         
                         passEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: fullScreenVertices.count)
                         passEncoder.endEncoding()
@@ -334,7 +348,11 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             let source = """
             #include <metal_stdlib>
             using namespace metal;
-            struct VertexIn { float2 position; float2 textureCoordinate; };
+            struct VertexIn {
+                packed_float3 position;
+                packed_float2 textureCoordinate;
+                packed_float2 auxiliary;
+            };
             struct VertexOut { float4 position [[position]]; float2 textureCoordinate; };
             vertex VertexOut wallpaperSceneVertex(
                 uint id [[vertex_id]], const device VertexIn *vertices [[buffer(0)]]) {
@@ -412,9 +430,10 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             guard let vertexLibrary = try? renderContext.pipelineCache.library(source: vertexSource, key: cacheKey + "_vert") else { return nil }
             guard let fragmentLibrary = try? renderContext.pipelineCache.library(source: fragmentSource, key: cacheKey + "_frag") else { return nil }
             
-            let symbol = sanitizedSymbolName(pass.shaderName)
-            let vertexName = vertexSource.contains("main0") ? "main0" : (vertexSource.contains(symbol + "_vertex_main") ? symbol + "_vertex_main" : "main")
-            let fragmentName = fragmentSource.contains("main0") ? "main0" : (fragmentSource.contains(symbol + "_fragment_main") ? symbol + "_fragment_main" : "main")
+            guard let compiledVertex = pass.compiledVertex,
+                  let compiledFragment = pass.compiledFragment else { return nil }
+            let vertexName = compiledVertex.entryPoint
+            let fragmentName = compiledFragment.entryPoint
             
             guard let vertexFunc = vertexLibrary.makeFunction(name: vertexName),
                   let fragmentFunc = fragmentLibrary.makeFunction(name: fragmentName) else { return nil }
@@ -422,7 +441,9 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             let descriptor = MTLRenderPipelineDescriptor()
             descriptor.vertexFunction = vertexFunc
             descriptor.fragmentFunction = fragmentFunc
-            descriptor.vertexDescriptor = makeVertexDescriptor(reflection: pass.reflection)
+            descriptor.vertexDescriptor = makeVertexDescriptor(
+                sourceReflection: pass.reflection,
+                compilerReflection: compiledVertex.reflection)
             descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
             descriptor.colorAttachments[0].isBlendingEnabled = true
             descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
@@ -435,88 +456,235 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             return pipelineState
         }
 
-        private func makeVertexDescriptor(reflection: SceneShaderReflection) -> MTLVertexDescriptor {
+        private func makeVertexDescriptor(
+            sourceReflection: SceneShaderReflection,
+            compilerReflection: WallpaperShaderReflection
+        ) -> MTLVertexDescriptor {
             let descriptor = MTLVertexDescriptor()
-            for attrEntry in reflection.attributes {
-                let name = attrEntry.name.lowercased()
-                let location = (name.contains("position") || name.contains("pos")) ? 0 : 1
+            for (inputName, location) in compilerReflection.stageInputs {
+                let name = inputName.lowercased()
                 let attr = descriptor.attributes[location]!
-                if location == 0 {
-                    attr.format = .float2
+                let sourceEntry = sourceReflection.attributes.first {
+                    $0.name.caseInsensitiveCompare(inputName) == .orderedSame
+                }
+                if name.contains("position") || name.contains("pos") {
+                    attr.format = .float3
                     attr.offset = 0
                     attr.bufferIndex = 30
                 } else {
-                    attr.format = .float2
-                    attr.offset = 8
+                    attr.format = sourceEntry?.typeName.lowercased() == "vec4" ? .float4 : .float2
+                    attr.offset = 12
                     attr.bufferIndex = 30
                 }
             }
-            descriptor.layouts[30].stride = 16
+            descriptor.layouts[30].stride = MemoryLayout<Vertex>.stride
             descriptor.layouts[30].stepFunction = .perVertex
             return descriptor
         }
 
-        private func serializeUniforms(bindings: SceneShaderUniformBindings, layout: SceneShaderUniformLayout) -> Data {
+        private func bindTextures(
+            for pass: SceneShaderRuntimePass,
+            source: MTLTexture,
+            sampler: MTLSamplerState,
+            encoder: MTLRenderCommandEncoder
+        ) {
+            guard let reflection = pass.compiledFragment?.reflection else { return }
+            for (name, metalIndex) in reflection.textures {
+                let logicalIndex = logicalTextureIndex(named: name, pass: pass)
+                let texture = logicalIndex == 0
+                    ? source
+                    : self.texture(for: pass.textureContentsByIndex[logicalIndex])
+                if let texture {
+                    encoder.setFragmentTexture(texture, index: metalIndex)
+                }
+            }
+            for (name, metalIndex) in reflection.samplers {
+                _ = logicalTextureIndex(named: name, pass: pass)
+                encoder.setFragmentSamplerState(sampler, index: metalIndex)
+            }
+        }
+
+        private func logicalTextureIndex(
+            named name: String,
+            pass: SceneShaderRuntimePass
+        ) -> Int {
+            if let binding = pass.samplerBindings.first(where: {
+                $0.name.caseInsensitiveCompare(name) == .orderedSame
+            }) {
+                return binding.textureIndex
+            }
+            let digits = name.reversed().prefix(while: \.isNumber).reversed()
+            return Int(String(digits)) ?? 0
+        }
+
+        private func bindUniforms(
+            for pass: SceneShaderRuntimePass,
+            stage: SceneShaderStage,
+            elapsed: TimeInterval,
+            textureSize: CGSize,
+            encoder: MTLRenderCommandEncoder
+        ) {
+            let compiled = stage == .vertex ? pass.compiledVertex : pass.compiledFragment
+            guard let compiled, !compiled.reflection.buffers.isEmpty else { return }
+            let layout = SceneShaderUniformLayout.build(
+                reflection: pass.reflection,
+                stage: stage)
+            var data = serializeUniforms(
+                bindings: pass.uniformBindings,
+                layout: layout,
+                elapsed: elapsed,
+                textureSize: textureSize)
+            guard !data.isEmpty else { return }
+            let dataCount = data.count
+            data.withUnsafeMutableBytes { bytes in
+                guard let address = bytes.baseAddress else { return }
+                for metalIndex in Set(compiled.reflection.buffers.values) {
+                    if stage == .vertex {
+                        encoder.setVertexBytes(address, length: dataCount, index: metalIndex)
+                    } else {
+                        encoder.setFragmentBytes(address, length: dataCount, index: metalIndex)
+                    }
+                }
+            }
+        }
+
+        private func serializeUniforms(
+            bindings: SceneShaderUniformBindings,
+            layout: SceneShaderUniformLayout,
+            elapsed: TimeInterval,
+            textureSize: CGSize
+        ) -> Data {
             var buffer = Data(count: layout.totalBufferSize)
-            for entry in bindings.entries {
-                guard let value = entry.value else { continue }
-                let offset = entry.layout.offset
-                let size = entry.layout.size
+            let valuesByName = Dictionary(
+                uniqueKeysWithValues: bindings.entries.map {
+                    ($0.layout.name.lowercased(), $0.value)
+                })
+            for entry in layout.entries {
+                let value = runtimeUniformValue(
+                    named: entry.name,
+                    fallback: valuesByName[entry.name.lowercased()] ?? nil,
+                    elapsed: elapsed,
+                    textureSize: textureSize)
+                let offset = entry.offset
+                let size = entry.size
                 
                 guard offset >= 0 && offset + size <= buffer.count else { continue }
                 
-                let typeName = entry.layout.typeName.lowercased()
-                var bytes = Data(count: size)
-                
-                if typeName == "float" {
-                    let val = Float(value.doubleValue ?? 0.0)
-                    bytes = withUnsafeBytes(of: val) { Data($0) }
-                } else if typeName == "vec2" {
-                    var val = SIMD2<Float>(0, 0)
-                    if let vec = value.vectorValue {
-                        if vec.count >= 2 {
-                            val = SIMD2<Float>(Float(vec[0]), Float(vec[1]))
-                        }
-                    } else if let d = value.doubleValue {
-                        val = SIMD2<Float>(Float(d), Float(d))
+                if let arrayLength = entry.arrayLength, arrayLength > 0 {
+                    let values: [SceneJSONValue]
+                    if case .array(let arrayValues) = value {
+                        values = arrayValues
+                    } else {
+                        values = Array(repeating: value ?? .double(0), count: arrayLength)
                     }
-                    bytes = withUnsafeBytes(of: val) { Data($0) }
-                } else if typeName == "vec3" {
-                    var val = SIMD3<Float>(0, 0, 0)
-                    if let vec = value.vectorValue {
-                        if vec.count >= 3 {
-                            val = SIMD3<Float>(Float(vec[0]), Float(vec[1]), Float(vec[2]))
-                        }
-                    } else if let d = value.doubleValue {
-                        val = SIMD3<Float>(Float(d), Float(d), Float(d))
+                    let stride = size / arrayLength
+                    for elementIndex in 0..<arrayLength {
+                        let element = values.indices.contains(elementIndex)
+                            ? values[elementIndex] : .double(0)
+                        writeUniform(
+                            typeName: entry.typeName,
+                            value: element,
+                            into: &buffer,
+                            offset: offset + elementIndex * stride,
+                            size: stride)
                     }
-                    bytes = withUnsafeBytes(of: val) { Data($0) }
-                    if bytes.count > size {
-                        bytes = bytes.prefix(size)
-                    }
-                } else if typeName == "vec4" {
-                    var val = SIMD4<Float>(0, 0, 0, 0)
-                    if let vec = value.vectorValue {
-                        if vec.count >= 4 {
-                            val = SIMD4<Float>(Float(vec[0]), Float(vec[1]), Float(vec[2]), Float(vec[3]))
-                        }
-                    } else if let d = value.doubleValue {
-                        val = SIMD4<Float>(Float(d), Float(d), Float(d), Float(d))
-                    }
-                    bytes = withUnsafeBytes(of: val) { Data($0) }
-                } else if typeName == "int" || typeName == "integer" {
-                    let val = Int32(value.doubleValue ?? 0.0)
-                    bytes = withUnsafeBytes(of: val) { Data($0) }
-                } else if typeName == "bool" || typeName == "boolean" {
-                    let val = Int32((value.boolValue ?? false) ? 1 : 0)
-                    bytes = withUnsafeBytes(of: val) { Data($0) }
-                }
-                
-                if bytes.count == size {
-                    buffer.replaceSubrange(offset..<(offset + size), with: bytes)
+                } else {
+                    writeUniform(
+                        typeName: entry.typeName,
+                        value: value,
+                        into: &buffer,
+                        offset: offset,
+                        size: size)
                 }
             }
             return buffer
+        }
+
+        private func runtimeUniformValue(
+            named name: String,
+            fallback: SceneJSONValue?,
+            elapsed: TimeInterval,
+            textureSize: CGSize
+        ) -> SceneJSONValue? {
+            let key = name.lowercased().replacingOccurrences(of: "_", with: "")
+            if key == "gtime" || key == "utime" || key == "time" {
+                return .double(elapsed)
+            }
+            if key.contains("modelviewprojection") || key == "gviewprojectionmatrix" {
+                return .array([
+                    .double(1), .double(0), .double(0), .double(0),
+                    .double(0), .double(1), .double(0), .double(0),
+                    .double(0), .double(0), .double(1), .double(0),
+                    .double(0), .double(0), .double(0), .double(1),
+                ])
+            }
+            if key.contains("textureresolution") || key == "gscreen" {
+                let width = max(1, Double(textureSize.width))
+                let height = max(1, Double(textureSize.height))
+                return .array([
+                    .double(width), .double(height),
+                    .double(1 / width), .double(1 / height),
+                ])
+            }
+            return fallback
+        }
+
+        private func writeUniform(
+            typeName: String,
+            value: SceneJSONValue?,
+            into buffer: inout Data,
+            offset: Int,
+            size: Int
+        ) {
+            let type = typeName.lowercased()
+            let vector = value?.vectorValue ?? value?.doubleValue.map { [$0] } ?? []
+            var bytes: Data
+            switch type {
+            case "float":
+                var scalar = Float(vector.first ?? 0)
+                bytes = withUnsafeBytes(of: &scalar) { Data($0) }
+            case "int", "uint", "bool":
+                var scalar = Int32(type == "bool"
+                    ? ((value?.boolValue ?? false) ? 1 : 0)
+                    : Int32(vector.first ?? 0))
+                bytes = withUnsafeBytes(of: &scalar) { Data($0) }
+            case "vec2", "ivec2", "uvec2", "bvec2":
+                var packed = SIMD2<Float>(
+                    Float(vector.value(at: 0, fallback: 0)),
+                    Float(vector.value(at: 1, fallback: vector.first ?? 0)))
+                bytes = withUnsafeBytes(of: &packed) { Data($0) }
+            case "vec3", "ivec3", "uvec3", "bvec3":
+                var packed = SIMD4<Float>(
+                    Float(vector.value(at: 0, fallback: 0)),
+                    Float(vector.value(at: 1, fallback: vector.first ?? 0)),
+                    Float(vector.value(at: 2, fallback: vector.first ?? 0)),
+                    0)
+                bytes = withUnsafeBytes(of: &packed) { Data($0) }
+            case "vec4", "ivec4", "uvec4", "bvec4":
+                var packed = SIMD4<Float>(
+                    Float(vector.value(at: 0, fallback: 0)),
+                    Float(vector.value(at: 1, fallback: vector.first ?? 0)),
+                    Float(vector.value(at: 2, fallback: vector.first ?? 0)),
+                    Float(vector.value(at: 3, fallback: vector.first ?? 0)))
+                bytes = withUnsafeBytes(of: &packed) { Data($0) }
+            case "mat2", "mat3", "mat4":
+                let dimension = type == "mat2" ? 2 : (type == "mat3" ? 3 : 4)
+                bytes = Data()
+                for column in 0..<dimension {
+                    var packed = SIMD4<Float>(0, 0, 0, 0)
+                    for row in 0..<dimension {
+                        packed[row] = Float(
+                            vector.value(at: column * dimension + row, fallback: 0))
+                    }
+                    bytes.append(withUnsafeBytes(of: &packed) { Data($0) })
+                }
+            default:
+                return
+            }
+            if bytes.count < size {
+                bytes.append(Data(count: size - bytes.count))
+            }
+            buffer.replaceSubrange(offset..<(offset + size), with: bytes.prefix(size))
         }
 
         private func texture(for effectContent: SceneEffectTextureContent?) -> MTLTexture? {
@@ -531,9 +699,5 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             }
         }
 
-        private func sanitizedSymbolName(_ name: String) -> String {
-            let allowed = CharacterSet.alphanumerics
-            return String(name.unicodeScalars.filter { allowed.contains($0) })
-        }
     }
 }
