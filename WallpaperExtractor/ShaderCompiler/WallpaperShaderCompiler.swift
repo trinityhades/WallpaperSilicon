@@ -148,6 +148,7 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
         result = rewriteImplicitVectorConversions(result)
         result = rewriteFloatArrayIndices(result)
         result = rewriteBooleanArithmetic(result)
+        result = rewriteVectorToScalarAssignments(result)
 
         // Wallpaper Engine declares scalar/vector uniforms individually. Metal has a
         // maximum of 31 discrete buffer indices, and SPIRV-Cross otherwise assigns one
@@ -479,6 +480,33 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             options: .regularExpression)
 
         return result
+    }
+
+    private func rewriteVectorToScalarAssignments(_ source: String) -> String {
+        var lines = source.components(separatedBy: .newlines)
+        let pattern = #"^(\s*)float\s+([A-Za-z_]\w*)\s*=\s*([^;]+);\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return source }
+
+        for index in lines.indices {
+            let line = lines[index]
+            guard let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..<line.endIndex, in: line)),
+                  let indentRange = Range(match.range(at: 1), in: line),
+                  let nameRange = Range(match.range(at: 2), in: line),
+                  let exprRange = Range(match.range(at: 3), in: line)
+            else { continue }
+
+            let indent = String(line[indentRange])
+            let name = String(line[nameRange])
+            let expr = String(line[exprRange]).trimmingCharacters(in: .whitespaces)
+
+            let hasVectorIndicator = expr.range(of: #"\bvec[234]\b|\.[xyzwrgb]{2,4}\b"#, options: .regularExpression) != nil
+            let endsWithScalar = expr.range(of: #"\.[xyzwrgba]$|\[\d+\]$|\]$"#, options: .regularExpression) != nil
+
+            if hasVectorIndicator && !endsWithScalar {
+                lines[index] = "\(indent)float \(name) = (\(expr)).x;"
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func swizzle(for dimension: Int) -> String {
