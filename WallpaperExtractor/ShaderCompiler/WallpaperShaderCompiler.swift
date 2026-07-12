@@ -147,6 +147,7 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
 
         result = rewriteImplicitVectorConversions(result)
         result = rewriteFloatArrayIndices(result)
+        result = rewriteBooleanArithmetic(result)
 
         // Wallpaper Engine declares scalar/vector uniforms individually. Metal has a
         // maximum of 31 discrete buffer indices, and SPIRV-Cross otherwise assigns one
@@ -196,23 +197,24 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
         // Wallpaper Engine treats a few HLSL-style helpers as language built-ins.
         // Add only helpers that are referenced and not already supplied by an expanded
         // header. Unconditional bodies caused duplicate-definition failures on real scenes.
-        var preambleParts = ["""
-        #ifndef M_PI
-        #define M_PI 3.14159265359
-        #endif
-        #ifndef M_PI_2
-        #define M_PI_2 1.57079632679
-        #endif
-        #ifndef M_PI_F
-        #define M_PI_F 3.14159265358979323846
-        #endif
-        #ifndef SQRT_2
-        #define SQRT_2 1.41421356237
-        #endif
-        #ifndef SQRT_3
-        #define SQRT_3 1.73205080757
-        #endif
-        """]
+        let existingMacros = definedMacroNames(in: result)
+        var preambleList: [String] = []
+        if !existingMacros.contains("m_pi") {
+            preambleList.append("#ifndef M_PI\n#define M_PI 3.14159265359\n#endif")
+        }
+        if !existingMacros.contains("m_pi_2") {
+            preambleList.append("#ifndef M_PI_2\n#define M_PI_2 1.57079632679\n#endif")
+        }
+        if !existingMacros.contains("m_pi_f") {
+            preambleList.append("#ifndef M_PI_F\n#define M_PI_F 3.14159265358979323846\n#endif")
+        }
+        if !existingMacros.contains("sqrt_2") {
+            preambleList.append("#ifndef SQRT_2\n#define SQRT_2 1.41421356237\n#endif")
+        }
+        if !existingMacros.contains("sqrt_3") {
+            preambleList.append("#ifndef SQRT_3\n#define SQRT_3 1.73205080757\n#endif")
+        }
+        var preambleParts = [preambleList.joined(separator: "\n")]
 
         if needsFragmentOutput {
             preambleParts.append("layout(location = 0) out vec4 wallpaperSiliconFragmentColor;")
@@ -458,6 +460,25 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
                 with: "[int(\(name))]",
                 options: .regularExpression)
         }
+    }
+
+    private func rewriteBooleanArithmetic(_ source: String) -> String {
+        var result = source
+        // Match left-hand boolean expression: (a < b) * c or (a < b) / c
+        let leftPattern = #"(\(\s*[^)]+?(?:[<>]=?|==|!=)[^)]+?\))\s*([\*\/])"#
+        result = result.replacingOccurrences(
+            of: leftPattern,
+            with: "float$1 $2",
+            options: .regularExpression)
+
+        // Match right-hand boolean expression: c * (a < b) or c / (a < b)
+        let rightPattern = #"([\*\/])\s*(\(\s*[^)]+?(?:[<>]=?|==|!=)[^)]+?\))"#
+        result = result.replacingOccurrences(
+            of: rightPattern,
+            with: "$1 float$2",
+            options: .regularExpression)
+
+        return result
     }
 
     private func swizzle(for dimension: Int) -> String {
