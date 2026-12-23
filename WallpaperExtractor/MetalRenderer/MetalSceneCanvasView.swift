@@ -210,7 +210,7 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             }
             for system in document.particleSystems where particleTextures[system.id] == nil {
                 particleTextures[system.id] = system.spriteFrames.compactMap {
-                    makeMTLTexture(from: .image($0), loader: loader)
+                    makeMTLTexture(from: .image($0), loader: loader, extendsColor: true)
                 }
                 particleNormalTextures[system.id] = system.refraction?.normalFrames.compactMap {
                     makeMTLTexture(from:.image($0),loader:loader)
@@ -326,9 +326,45 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                 provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         }
 
+        /// Core Graphics leaves fully transparent pixels black, and linear sampling would mix that
+        /// black into the edge of a sprite. Gives those pixels the color of their visible neighbors.
+        static func extendingColor(of image: CGImage) -> CGImage {
+            guard image.bitsPerPixel == 32, let source = image.dataProvider?.data as Data? else { return image }
+            let width = image.width, height = image.height, row = image.bytesPerRow
+            guard source.count >= row * height else { return image }
+            var output = source
+            source.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+                output.withUnsafeMutableBytes { (result: UnsafeMutableRawBufferPointer) in
+                    for y in 0..<height {
+                        for x in 0..<width where input[y * row + x * 4 + 3] == 0 {
+                            var red = 0, green = 0, blue = 0, count = 0
+                            for ny in max(0, y - 1)...min(height - 1, y + 1) {
+                                for nx in max(0, x - 1)...min(width - 1, x + 1) {
+                                    let n = ny * row + nx * 4
+                                    guard input[n + 3] != 0 else { continue }
+                                    red += Int(input[n]); green += Int(input[n + 1]); blue += Int(input[n + 2])
+                                    count += 1
+                                }
+                            }
+                            guard count > 0 else { continue }
+                            let i = y * row + x * 4
+                            result[i] = UInt8(red / count)
+                            result[i + 1] = UInt8(green / count)
+                            result[i + 2] = UInt8(blue / count)
+                        }
+                    }
+                }
+            }
+            guard let provider = CGDataProvider(data: output as CFData) else { return image }
+            return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: image.bitmapInfo, provider: provider,
+                decode: nil, shouldInterpolate: true, intent: .defaultIntent) ?? image
+        }
+
         private func makeMTLTexture(
             from content: SceneRenderLayer.Content,
-            loader: MTKTextureLoader
+            loader: MTKTextureLoader,
+            extendsColor: Bool = false
         ) -> MTLTexture? {
             let nsImage: NSImage
             switch content {
@@ -345,7 +381,9 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             }
             let identity = ObjectIdentifier(nsImage)
             if let cached = sharedImageTextures[identity] { return cached.1 }
-            guard let cg = cgImage(from: nsImage), let data = cg.dataProvider?.data else { return nil }
+            guard let straight = cgImage(from: nsImage) else { return nil }
+            let cg = extendsColor ? Self.extendingColor(of: straight) : straight
+            guard let data = cg.dataProvider?.data else { return nil }
             let digest = "\(cg.width)x\(cg.height)/\(SHA256.hash(data: data as Data))"
             if let cached = imageTexturesByDigest[digest] {
                 sharedImageTextures[identity] = (nsImage, cached)
@@ -1401,7 +1439,8 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                     encoder.setFragmentTexture(normals[abs(particle.spriteFrameIndex) % normals.count],index:1)
                     let angle = Float(particle.rotation.radians)
                     let amount = Float(system.refraction?.amount ?? 0.05)
-                    var tangents = SIMD4<Float>(cos(angle),sin(angle),sin(angle),-cos(angle)) * amount
+                    // Normals point up while screen coordinates grow downward, as in ComputeScreenRefractionTangents.
+                    var tangents = SIMD4<Float>(cos(angle),sin(angle),-sin(angle),cos(angle)) * amount
                     encoder.setFragmentBytes(&tangents,length:MemoryLayout<SIMD4<Float>>.stride,index:3)
                 }
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
@@ -1487,7 +1526,7 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                 float4 normal=normals.sample(s,in.uv);
                 float2 n=normal.rg*2-1;
                 float2 uv=in.position.xy/float2(background.get_width(),background.get_height());
-                float2 offset=(tangents.xy*n.x+tangents.zw*n.y)*normal.a*opacity;
+                float2 offset=(tangents.xy*n.x+tangents.zw*n.y)*normal.b*opacity;
                 float3 refracted=background.sample(s,uv+offset).rgb;
                 float alpha=color.a*opacity;
                 return float4(refracted*color.rgb*tint.rgb*alpha,alpha);

@@ -994,6 +994,56 @@ final class WallpaperSceneRenderTests: XCTestCase {
             document.diagnostics.entries.map(\.message).filter { $0.contains("not simulated") }.joined())
     }
 
+    /// Clear water shows what is behind it: moved by its normal map, without dark edges.
+    func testRefractiveParticlesBendTheBackgroundWithoutDarkEdges() async throws {
+        func image(_ size: Int, _ pixel: (Int, Int) -> [UInt8]) throws -> NSImage {
+            var bytes: [UInt8] = []
+            for y in 0..<size { for x in 0..<size { bytes += pixel(x, y) } }
+            let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
+            let cg = try XCTUnwrap(CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: size * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue), provider: provider,
+                decode: nil, shouldInterpolate: true, intent: .defaultIntent))
+            return NSImage(cgImage: cg, size: CGSize(width: size, height: size))
+        }
+        let white = ParticleColor(red: 1, green: 1, blue: 1, alpha: 1)
+        func render(sprite: NSImage, amount: Double, backdrop: NSImage) async throws -> [UInt8] {
+            // Packed as in the engine's normal maps: x in alpha, y in green, strength in red. This one points up.
+            let packed = try image(8) { _, _ in [255, 255, 0, 128] }
+            let normal = try XCTUnwrap(SceneWallpaperModel.canonicalParticleNormal(packed, format: "dxt5n"))
+            let system = SceneParticleSystem(id: "water", origin: CGPoint(x: 32, y: 32),
+                zIndex: 1, style: .generic, maxCount: 1, lifeRange: 100...100, sizeRange: 32...32,
+                velocityMin: .zero, velocityMax: .zero, gravity: .zero, emitterShape: .box,
+                emitterSize: .zero, colorMin: white, colorMax: white, fadeIn: 0, fadeOut: 0,
+                opacity: 1, prewarmTime: 0, sizeChange: nil, oscillationMask: .zero,
+                oscillationScaleRange: 0...0, oscillationFrequencyRange: 0...0, seed: 1,
+                spriteFrames: [sprite], spriteAspectRatio: 1, renderMode: .sprite, additiveBlending: false,
+                trailLength: 1, rotationRange: 0...0, angularVelocityRange: 0...0,
+                refraction: SceneParticleRefraction(normalFrames: [normal], amount: amount))
+            let size = CGSize(width: 64, height: 64)
+            let document = SceneRenderDocument(startedAt: Date(), canvasSize: size,
+                backgroundColor: .black, sceneSettings: SceneSceneSettings(), cameraTransforms: nil,
+                perspectiveFocalLength: 1000,
+                layers: [fixtureLayer(content: .image(backdrop), blend: .normal, size: size)],
+                particleSystems: [system], objectCount: 2, particleCount: 1, effectCount: 0, soundCount: 0,
+                diagnostics: ScenePlayerDiagnostics())
+            let renderer = MetalSceneCanvasView.Coordinator(document: document, settings: fixtureSettings())
+            return readBGRA(try await renderer.renderFrameForTesting(size: size, elapsed: 1))
+        }
+        let ramp = try image(64) { _, y in [UInt8(240 - y * 3), UInt8(240 - y * 3), UInt8(240 - y * 3), 255] }
+        let solid = try image(8) { _, _ in [255, 255, 255, 255] }
+        let bent = try await render(sprite: solid, amount: 0.125, backdrop: ramp)
+        XCTAssertEqual(Int(bent[(32 * 64 + 32) * 4]), 240 - 40 * 3, accuracy: 4,
+            "A normal that points up shows the background below it, an eighth of the picture away.")
+        XCTAssertEqual(Int(bent[(32 * 64 + 4) * 4]), 240 - 32 * 3, accuracy: 2, "Outside the drop nothing moves.")
+
+        let gray = try image(64) { _, _ in [128, 128, 128, 255] }
+        let drop = try image(8) { x, y in [255, 255, 255, (2...5).contains(x) && (2...5).contains(y) ? 255 : 0] }
+        let edges = try await render(sprite: drop, amount: 0, backdrop: gray)
+        let darkest = stride(from: 0, to: edges.count, by: 4).map { edges[$0] }.min() ?? 0
+        XCTAssertGreaterThanOrEqual(darkest, 126, "A clear drop has no dark outline.")
+    }
+
     func testZeroTwoToolsChangeRenderedColorAndHairLive() async throws {
         let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
             "Library/Application Support/Steam/steamapps/workshop/content/431960/2262878512")

@@ -7246,6 +7246,8 @@ final class SceneWallpaperModel: ObservableObject {
         return [image]
     }
 
+    /// Direction in red and green, strength in blue. Strength must not be stored as alpha: transparent
+    /// pixels lose their direction when an image is uploaded.
     static func canonicalParticleNormal(_ image:NSImage,format:String) -> NSImage? {
         guard let cg = image.cgImage(forProposedRect:nil,context:nil,hints:nil),
             let context = CGContext(data:nil,width:cg.width,height:cg.height,bitsPerComponent:8,bytesPerRow:cg.width*4,
@@ -7258,11 +7260,12 @@ final class SceneWallpaperModel: ObservableObject {
             let r = alpha > 0 ? min(255,Double(bytes[i])/alpha) : 0
             let g = alpha > 0 ? min(255,Double(bytes[i+1])/alpha) : 0
             if format == "rg88" {
-                output[i] = UInt8(g); output[i+1] = UInt8(r); output[i+3] = 255
+                output[i] = UInt8(g); output[i+1] = UInt8(r); output[i+2] = 255
             } else {
                 output[i] = UInt8(min(255,Double(bytes[i+3]) + (format.contains("dxt1") || format.contains("bc7") ? 4.4625 : 0)))
-                output[i+1] = UInt8(g); output[i+3] = UInt8(r)
+                output[i+1] = UInt8(g); output[i+2] = UInt8(r)
             }
+            output[i+3] = 255
         }
         guard let provider = CGDataProvider(data:Data(output) as CFData),
             let normal = CGImage(width:cg.width,height:cg.height,bitsPerComponent:8,bitsPerPixel:32,bytesPerRow:cg.width*4,
