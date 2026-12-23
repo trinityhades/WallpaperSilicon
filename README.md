@@ -149,6 +149,10 @@ If one is yours and you would like it removed, please open an issue.
 
 ## License
 
-[GNU General Public License, version 3](LICENSE). Bundled tools and libraries keep their own licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). See also the [privacy policy](PRIVACY.md).
+Copyright © 2025-2026 Trinity Hades. Licensed under the [GNU General Public License, version 3](LICENSE).
+
+You may use, change and share this app, including commercially. If you distribute it or a modified version, you must do so under the same license and provide the source code. It comes with no warranty.
+
+Bundled tools and libraries keep their own licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). See also the [privacy policy](PRIVACY.md).
 
 Wallpaper Engine, Steam and Valve are trademarks of their respective owners. Please respect the rights of Workshop creators.

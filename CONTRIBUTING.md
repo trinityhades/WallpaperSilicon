@@ -2,6 +2,8 @@
 
 Thanks for helping. Small, focused pull requests are easiest to review. For a larger change, please open an issue first.
 
+By contributing, you agree that your work is licensed under the [GNU General Public License, version 3](LICENSE), like the rest of the project.
+
 ## Build
 
 Follow [Install](README.md#install) in the README. The Xcode project and scheme are still named `WallpaperExtractor`, after the app this one grew out of.
