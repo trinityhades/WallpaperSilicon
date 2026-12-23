@@ -2,10 +2,12 @@
 
 Wallpaper Silicon stores its library, playlists, compiled artifacts, display assignments, and playback state locally under the user's Application Support directory. External imports retain a security-scoped bookmark so the app can reopen content selected by the user.
 
-Steam authentication is performed by SteamCMD. Passwords are not persisted unless the user explicitly enables Keychain storage. Steam credentials, Steam Guard codes, command output containing secrets, account identifiers, local paths, wallpaper titles, wallpaper content, and screenshots must never be included in diagnostics.
+Steam authentication is performed by SteamCMD, which keeps its own saved session on this Mac. The password is handed to SteamCMD when it starts, so other software running under the same user could see it while a sign-in is in progress. Passwords are not persisted unless the user explicitly enables Keychain storage.
+
+Browsing the Workshop and syncing subscriptions use Steam's website inside the app. Signing in there is separate from SteamCMD; the website's cookies stay in the app's own web storage and can be cleared under Settings › Steam. Steam credentials, Steam Guard codes, command output containing secrets, account identifiers, local paths, wallpaper titles, wallpaper content, and screenshots must never be included in diagnostics.
 
 Crash and performance diagnostics are optional and disabled by default. When enabled, Wallpaper Silicon sends scrubbed technical crash and performance data to the configured Sentry project. The setting can be disabled at any time, which closes the diagnostics client for the remainder of the process.
 
-Update checks use the configured Sparkle appcast. Wallpaper Silicon does not operate an incoming network listener; web wallpapers load through a private in-process URL scheme.
+Audio-reactive wallpapers can follow the sound the Mac is playing. This is off by default and additionally requires macOS permission. While it is on and a visible wallpaper uses it, Wallpaper Silicon keeps less than half a second of system output in memory to measure its frequency spectrum. The sound is never written to disk, included in diagnostics, or sent anywhere, and the microphone is not used.
 
-This policy is a launch-ready technical baseline and must receive legal review before public distribution.
+Update checks use the configured Sparkle appcast. Wallpaper Silicon does not operate an incoming network listener; web wallpapers load through a private in-process URL scheme.

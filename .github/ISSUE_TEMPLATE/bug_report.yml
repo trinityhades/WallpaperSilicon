@@ -1,0 +1,30 @@
+name: Bug report
+description: Something is broken, or a wallpaper looks wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please leave out passwords, Steam Guard codes and wallpaper files.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include what you expected, and a screenshot if it helps.
+    validations:
+      required: true
+  - type: input
+    id: workshop
+    attributes:
+      label: Workshop link
+      description: If it is about one wallpaper
+  - type: input
+    id: system
+    attributes:
+      label: Mac and macOS version
+      placeholder: MacBook Air M2, macOS 15.5
+    validations:
+      required: true
+  - type: textarea
+    id: warnings
+    attributes:
+      label: Warnings shown in the preview

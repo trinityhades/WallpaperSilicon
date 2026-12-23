@@ -1,0 +1,44 @@
+# Status
+
+What Wallpaper Silicon can and cannot do today. Wallpaper Engine has a very large feature set, so expect some scenes to look different from Windows.
+
+## Scenes
+
+Working:
+
+- Layers with cover, fit, zoom, alignment, tint, masks and the normal, additive, multiply and screen blend modes
+- Translated multipass effects, including effects that keep earlier frames
+- Puppet animation, camera parallax, X-ray and magnifier effects
+- Text, clocks and many scene scripts
+- Sprite particles, trails, refraction and emitters that follow the pointer
+- Bloom at standard dynamic range
+- Audio visualizers and audio-driven particles, once **Settings › Playback › React to the sound on this Mac** is on
+
+Approximate:
+
+- Turbulence, attraction, vortex, `ropetrail`, `boids` and `remapvalue`, so single particles take different paths
+- Physics-driven puppets
+
+Missing:
+
+- HDR bloom and scene lighting
+- Particles tumbling around the x and y axes
+- Audio-driven emission for particles spawned by other particles
+- Sound input for web wallpapers
+
+A scene's preview lists the unsupported features it uses.
+
+## Not checked yet
+
+- Several displays at the same time
+- VoiceOver
+- A Steam account that does not own Wallpaper Engine
+- Cancelling a large download partway through
+- Side-by-side comparison with frames captured from Wallpaper Engine
+
+## Before a packaged release
+
+- Turn on the App Sandbox for the shader compiler service. It already runs in its own process with time and resource limits.
+- Sign and notarize the app, and set up its update feed
+- Review the privacy policy and trademarks
+- Record performance and energy use on a base M1

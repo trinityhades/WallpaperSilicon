@@ -6,7 +6,9 @@
   "documentNamespace": "https://wallpapersilicon.invalid/sbom/2.0.0",
   "creationInfo": {
     "created": "2026-07-11T00:00:00Z",
-    "creators": ["Tool: Wallpaper-Silicon-release-pipeline"]
+    "creators": [
+      "Tool: Wallpaper-Silicon-release-pipeline"
+    ]
   },
   "packages": [
     {
@@ -38,6 +40,26 @@
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
       "copyrightText": "Copyright Sentry"
+    },
+    {
+      "name": "glslang",
+      "SPDXID": "SPDXRef-Package-glslang",
+      "versionInfo": "16.3.0",
+      "downloadLocation": "git+https://github.com/KhronosGroup/glslang@16.3.0",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "copyrightText": "NOASSERTION"
+    },
+    {
+      "name": "SPIRV-Cross",
+      "SPDXID": "SPDXRef-Package-SPIRVCross",
+      "versionInfo": "vulkan-sdk-1.4.350.0",
+      "downloadLocation": "git+https://github.com/KhronosGroup/SPIRV-Cross@vulkan-sdk-1.4.350.0",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "NOASSERTION"
     }
   ],
   "relationships": [
@@ -55,6 +77,16 @@
       "spdxElementId": "SPDXRef-Package-WallpaperSilicon",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-SentryCocoa"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-WallpaperSilicon",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-glslang"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-WallpaperSilicon",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-Package-SPIRVCross"
     }
   ]
 }

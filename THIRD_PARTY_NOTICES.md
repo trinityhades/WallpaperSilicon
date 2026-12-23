@@ -1,13 +1,17 @@
 # Third-Party Notices
 
-Wallpaper Silicon uses third-party software whose licenses must accompany releases:
+Wallpaper Silicon includes or builds on the software below. The full license texts are in [ThirdPartyLicenses](ThirdPartyLicenses) and go into every packaged release.
 
-- Sparkle 2.9.2 — software update framework — MIT License
-- Sentry Cocoa 8.46.0 — crash and performance diagnostics — MIT License
-- RePKG-derived package-format knowledge — retain applicable attribution and license notices
+| Software | Version | Use | License |
+| --- | --- | --- | --- |
+| [glslang](https://github.com/KhronosGroup/glslang) | 16.3.0 | Bundled tool that compiles GLSL to SPIR-V | [Several, mostly BSD-style](ThirdPartyLicenses/glslang.txt) |
+| [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) | as pinned by glslang | Built into glslang | [Apache 2.0](ThirdPartyLicenses/SPIRV-Tools.txt) |
+| [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers) | as pinned by glslang | Built into glslang | [MIT-style](ThirdPartyLicenses/SPIRV-Headers.txt) |
+| [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) | vulkan-sdk-1.4.350.0 | Bundled tool that turns SPIR-V into Metal | [Apache 2.0](ThirdPartyLicenses/SPIRV-Cross.txt) |
+| [Sparkle](https://github.com/sparkle-project/Sparkle) | 2.9.2 | App updates | [MIT and others](ThirdPartyLicenses/Sparkle.txt) |
+| [Sentry Cocoa](https://github.com/getsentry/sentry-cocoa) | 8.46.0 | Optional diagnostics | [MIT](ThirdPartyLicenses/Sentry-Cocoa.txt) |
+| [RePKG](https://github.com/notscuffed/repkg) | | Reference for the package and texture formats | [MIT](ThirdPartyLicenses/RePKG.txt) |
 
-The final release process must generate a complete dependency SBOM and copy the exact upstream license texts into the distributed notices bundle. This file is not a substitute for those license texts or legal review.
+`Tools/setup_compiler.sh` builds the two bundled tools from their official sources.
 
-The isolated shader compiler interface is prepared for glslang and SPIRV-Cross, but those projects are not currently linked or bundled. Their complete upstream notices must be added here before enabling that backend in a public build.
-
-Wallpaper Engine, Steam, and Valve are trademarks of their respective owners. Wallpaper Silicon is an independent, unofficial application and is not endorsed by those parties.
+Wallpaper Engine, Steam and Valve are trademarks of their respective owners. Wallpaper Silicon is an independent, unofficial app and is not endorsed by them.
