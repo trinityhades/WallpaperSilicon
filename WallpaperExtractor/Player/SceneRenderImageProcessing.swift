@@ -7255,7 +7255,7 @@ struct SceneMetalProcessedImageView: NSViewRepresentable {
         settings: SceneRenderDebugSettings
     ) -> CIImage {
         let extent = image.extent
-        let bands = settings.scriptRuntime?.audioBands ?? Array(repeating: 0.02, count: 16)
+        let bands = settings.scriptRuntime?.currentAudioBands ?? Array(repeating: 0.02, count: 16)
         guard !bands.isEmpty else { return image }
 
         let amount = clamp(

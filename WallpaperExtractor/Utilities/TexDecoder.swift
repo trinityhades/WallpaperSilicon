@@ -1,8 +1,56 @@
 import AppKit
 import Foundation
 import Compression
+import Accelerate
 
 class TexDecoder {
+    struct SpriteFrame {
+        let rect: CGRect
+        let duration: Double
+    }
+
+    /// The TEXS section stores the untrimmed sprite rectangles after the mip payloads. Version 1
+    /// writes them as integers; version 3 adds the size of one frame before them.
+    /// Keep their transparent padding: it is part of particle size and alignment.
+    nonisolated static func spriteFrames(from data: Data) -> [SpriteFrame]? {
+        guard header(from: data) != nil,
+            let (version, marker) = [3, 2, 1].lazy.compactMap({ version in
+                data.range(of: Data("TEXS000\(version)\0".utf8), options: .backwards).map { (version, $0) }
+            }).first
+        else { return nil }
+        var offset = marker.upperBound
+        func integer() -> Int? {
+            guard offset + 4 <= data.count else { return nil }
+            let value = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: Int32.self) }
+            offset += 4
+            return Int(value)
+        }
+        func scalar() -> Double? {
+            guard offset + 4 <= data.count else { return nil }
+            let value = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: Float.self) }
+            offset += 4
+            return value.isFinite ? Double(value) : nil
+        }
+        guard let count = integer(), count > 0, count <= 4096,
+            version < 3 || (integer() ?? 0) > 0 && (integer() ?? 0) > 0,
+            offset + count * 32 == data.count
+        else { return nil }
+        func length() -> Double? { version == 1 ? integer().map(Double.init) : scalar() }
+        var frames: [SpriteFrame] = []
+        for _ in 0..<count {
+            guard let image = integer(), image == 0,
+                let duration = scalar(), let x = length(), let y = length(),
+                let horizontal = length(), let horizontalY = length(),
+                let verticalX = length(), let vertical = length(),
+                x >= 0, y >= 0, horizontal > 0, vertical > 0,
+                horizontalY == 0, verticalX == 0
+            else { return nil }
+            frames.append(SpriteFrame(rect: CGRect(x: x, y: y, width: horizontal, height: vertical),
+                duration: max(0, duration)))
+        }
+        return frames
+    }
+
     struct Options {
         nonisolated enum ChannelMode {
             case alphaMaskCompatibility
@@ -822,24 +870,30 @@ class TexDecoder {
         let expectedSize = width * height
         guard data.count >= expectedSize else { return nil }
 
-        var rgba = [UInt8](repeating: 0, count: width * height * 4)
-
-        for i in 0..<expectedSize {
-            let val = data[i]
-            if options.channelMode == .shaderResource {
-                rgba[i * 4] = val
-                rgba[i * 4 + 1] = val
-                rgba[i * 4 + 2] = val
-                rgba[i * 4 + 3] = 255
-            } else {
-                rgba[i * 4] = 255
-                rgba[i * 4 + 1] = 255
-                rgba[i * 4 + 2] = 255
-                rgba[i * 4 + 3] = val
+        var rgba = Data(count: expectedSize * 4)
+        let opaque = Data(repeating: 255, count: expectedSize)
+        let result = data.withUnsafeBytes { input in
+            opaque.withUnsafeBytes { white in
+                rgba.withUnsafeMutableBytes { output in
+                    let gray = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: input.baseAddress!),
+                        height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width)
+                    let constant = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: white.baseAddress!),
+                        height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width)
+                    var destination = vImage_Buffer(data: output.baseAddress!, height: vImagePixelCount(height),
+                        width: vImagePixelCount(width), rowBytes: width * 4)
+                    // The converter interleaves its four arguments in order. Our
+                    // destination is RGBA, so channel names in the API are unused.
+                    var red = options.channelMode == .shaderResource ? gray : constant
+                    var green = red
+                    var blue = red
+                    var alpha = options.channelMode == .shaderResource ? constant : gray
+                    return vImageConvert_Planar8toARGB8888(&red, &green, &blue, &alpha,
+                        &destination, vImage_Flags(kvImageNoFlags))
+                }
             }
         }
-
-        return createImage(from: Data(rgba), width: width, height: height, options: options)
+        guard result == kvImageNoError else { return nil }
+        return createImage(from: rgba, width: width, height: height, options: options)
     }
 
     private nonisolated static func decodeRG88(_ data: Data, width: Int, height: Int, options: Options)

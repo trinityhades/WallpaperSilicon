@@ -55,6 +55,8 @@ final class WallpaperDesktopPlayer: ObservableObject {
 
     private var controllers: [NSWindowController] = []
     private var observers: [NSObjectProtocol] = []
+    /// The displays the current windows were made for.
+    private var builtLayout: [String: CGRect] = [:]
 
     private init() {
         let center = NotificationCenter.default
@@ -65,22 +67,12 @@ final class WallpaperDesktopPlayer: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.rebuildForActiveProject()
+                    self?.rebuildIfDisplaysChanged()
                 }
             }
         )
-
-        observers.append(
-            NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.activeSpaceDidChangeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.rebuildForActiveProject()
-                }
-            }
-        )
+        // Switching desktops needs nothing: the windows join every space, and rebuilding them
+        // would restart the scene and its sound.
     }
 
     func start(project: WallpaperProject) {
@@ -88,7 +80,10 @@ final class WallpaperDesktopPlayer: ObservableObject {
     }
 
     private func start(project: WallpaperProject, restoreState: Saved?) {
-        SceneMouseTracker.shared.start(requireClickInteraction: false)
+        // Scene shaders consume both live pointer position and button state.
+        // Restore the pre-Metal renderer behavior for cursor ripple and other
+        // click/drag-driven effects on desktop wallpaper windows.
+        SceneMouseTracker.shared.start(requireClickInteraction: true)
         activeProject = project
         closeAllWindows()
 
@@ -162,6 +157,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
         }
 
         isActive = !controllers.isEmpty
+        builtLayout = Self.currentLayout()
 
         if let restoreState {
             persistSavedProject(restoreState)
@@ -382,7 +378,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
                 for: project.packageURL ?? project.rootURL,
                 source: source)
             else { return }
-            try? await WallpaperLibraryStore.shared.upsert(record)
+            try? await WallpaperLibraryStore.shared.addIfMissing(record)
             try? await WallpaperLibraryStore.shared.savePlaybackSnapshot(
                 PlaybackSnapshot(
                     isActive: isActive,
@@ -394,8 +390,15 @@ final class WallpaperDesktopPlayer: ObservableObject {
         }
     }
 
-    private func rebuildForActiveProject() {
-        guard let activeProject else { return }
+    private static func currentLayout() -> [String: CGRect] {
+        Dictionary(
+            NSScreen.screens.map { (WallpaperDisplayAssignments.shared.id(for: $0), $0.frame) },
+            uniquingKeysWith: { first, _ in first })
+    }
+
+    /// macOS also sends the display notification for the Dock, brightness and waking up.
+    private func rebuildIfDisplaysChanged() {
+        guard let activeProject, Self.currentLayout() != builtLayout else { return }
         start(project: activeProject)
     }
 

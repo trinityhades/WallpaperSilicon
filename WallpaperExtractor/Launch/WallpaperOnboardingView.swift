@@ -1,306 +1,285 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
+/// First-run setup. Every step can be skipped, and Help › Setup Assistant opens it again.
 struct WallpaperOnboardingView: View {
-    @ObservedObject var steamManager: SteamCMDManager
-    @Binding var isPresented: Bool
-    @Binding var completed: Bool
+    let finish: (_ syncsSubscriptions: Bool) -> Void
+
+    @ObservedObject private var steam = SteamCMDManager.shared
     @EnvironmentObject private var library: WallpaperLibraryModel
-
-    @State private var step = 0
-    @State private var username = ""
-    @State private var password = ""
-    @State private var steamGuardCode = ""
-    @State private var storePassword = false
+    @State private var step: Step = .welcome
     @State private var confirmsOwnership = false
-    @State private var isWorking = false
-    @State private var errorMessage: String?
+    @State private var assetError: String?
+    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
-    private let steps = ["Welcome", "Steam", "Sign In", "Assets", "Ready"]
+    private enum Step: Int, CaseIterable {
+        case welcome, steam, files, ready
+
+        var title: String {
+            switch self {
+            case .welcome: return "Welcome"
+            case .steam: return "Steam"
+            case .files: return "Scene files"
+            case .ready: return "Ready"
+            }
+        }
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            progressHeader
-            Divider()
-            Group {
-                switch step {
-                case 0: welcomeStep
-                case 1: steamStep
-                case 2: signInStep
-                case 3: assetStep
-                default: readyStep
+        HStack(spacing: 0) {
+            sidePanel.frame(width: 220)
+            VStack(spacing: 0) {
+                ScrollView {
+                    Group {
+                        switch step {
+                        case .welcome: welcome
+                        case .steam: steamStep
+                        case .files: filesStep
+                        case .ready: ready
+                        }
+                    }
+                    .frame(maxWidth: 420, minHeight: 400)
+                    .padding(.horizontal, 40)
+                    .padding(.vertical, 24)
+                    .frame(maxWidth: .infinity)
                 }
+                .scrollBounceBehavior(.basedOnSize)
+                Divider()
+                footer.padding(16)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
-            footer
         }
-        .frame(width: 720, height: 560)
-        .interactiveDismissDisabled(step < steps.count - 1)
-        .onAppear {
-            username = Keychain.loadString(service: "WallpaperSilicon", account: "steam.username")
-                ?? Keychain.loadString(service: "WallpaperExtractor", account: "steam.username")
-                ?? steamManager.username
-        }
+        .frame(width: 780, height: 540)
+        .interactiveDismissDisabled()
     }
 
-    private var progressHeader: some View {
-        HStack(spacing: 8) {
-            ForEach(Array(steps.enumerated()), id: \.offset) { index, title in
-                HStack(spacing: 6) {
-                    Image(systemName: index < step ? "checkmark.circle.fill" : "\(index + 1).circle.fill")
-                        .foregroundStyle(index <= step ? Color.brandPrimary : Color.secondary)
-                    Text(title)
-                        .font(.caption.weight(index == step ? .semibold : .regular))
-                        .foregroundStyle(index <= step ? .primary : .secondary)
-                }
-                if index < steps.count - 1 {
-                    Rectangle().fill(.separator).frame(height: 1)
+    // MARK: Side panel
+
+    private var sidePanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            AppIconView(size: 72)
+            Text("Wallpaper Silicon").font(.title3.bold()).padding(.top, 10)
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(Step.allCases, id: \.self) { item in
+                    HStack(spacing: 10) {
+                        Image(systemName: item.rawValue < step.rawValue ? "checkmark.circle.fill"
+                            : item == step ? "circle.inset.filled" : "circle")
+                            .font(.body)
+                        Text(item.title).fontWeight(item == step ? .semibold : .regular)
+                    }
+                    .opacity(item.rawValue <= step.rawValue ? 1 : 0.55)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(item == step ? .isSelected : [])
                 }
             }
+            .padding(.top, 36)
+            Spacer()
         }
-        .padding(18)
+        .foregroundStyle(.white)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.10, green: 0.27, blue: 0.78), .brandDeep],
+                startPoint: .top, endPoint: .bottom))
     }
 
-    private var welcomeStep: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "sparkles.rectangle.stack.fill")
-                .font(.system(size: 76))
-                .symbolRenderingMode(.palette)
-                .foregroundStyle(Color.brandPrimary, Color.brandAccent)
-            Text("Welcome to Wallpaper Silicon")
-                .font(.largeTitle.bold())
-            Text("A native Apple Silicon player for your Wallpaper Engine library.")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 10) {
-                Label("Metal-accelerated scene, video, web, and image wallpapers", systemImage: "cpu")
-                Label("Independent wallpapers and playlists for each display", systemImage: "display.2")
-                Label("Adaptive performance for battery and thermal conditions", systemImage: "gauge.with.dots.needle.50percent")
+    // MARK: Steps
+
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Your desktop, in motion").font(.largeTitle.bold())
+                Text("Play your Wallpaper Engine library on this Mac.")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
             }
-            .padding(.top, 8)
+            VStack(alignment: .leading, spacing: 18) {
+                feature("sparkles", "Scenes, videos, web pages and images",
+                    "Drawn by Metal, with cursor and sound effects.")
+                feature("display.2", "A different wallpaper on each display",
+                    "Or a playlist that changes through the day.")
+                feature("leaf", "Easy on your battery",
+                    "Slows down or pauses when your Mac needs the power.")
+            }
         }
-        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+
+    private func feature(_ symbol: String, _ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: symbol)
+                .font(.title2)
+                .foregroundStyle(Color.brandPrimary)
+                .frame(width: 32)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline)
+                Text(detail).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var steamStep: some View {
-        VStack(spacing: 18) {
-            Image(systemName: steamManager.isSteamCMDInstalled ? "checkmark.seal.fill" : "shippingbox.fill")
-                .font(.system(size: 58))
-                .foregroundStyle(steamManager.isSteamCMDInstalled ? .green : Color.brandPrimary)
-            Text(steamManager.isSteamCMDInstalled ? "SteamCMD is Ready" : "Connect to Steam")
-                .font(.largeTitle.bold())
-            Text(steamManager.isSteamCMDInstalled
-                ? (steamManager.effectiveSteamCMDURL?.path ?? "SteamCMD detected")
-                : "Wallpaper Silicon uses Valve's SteamCMD to authenticate and download wallpapers you own.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 520)
-            if !steamManager.isSteamCMDInstalled {
-                Button {
-                    installSteamCMD()
-                } label: {
-                    if isWorking { ProgressView().controlSize(.small) }
-                    else { Label("Install SteamCMD", systemImage: "arrow.down.circle") }
+        SteamConnectView { step = .files }
+            .frame(maxHeight: .infinity)
+    }
+
+    private var filesStep: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Get the scene files").font(.title2.bold())
+                Text("Many scene wallpapers borrow textures and effects from Wallpaper Engine itself. Videos, web pages and images play without them.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if steam.hasWallpaperEngineAssets {
+                InlineMessage("The scene files are on this Mac. You’re all set.", style: .success)
+            } else if let activity = steam.activity {
+                SteamActivityView(activity: activity) {
+                    Task { await steam.cancelCurrentOperation() }
+                }
+                .padding(12)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+                Text("This can take several minutes.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                if let assetError { InlineMessage(assetError) }
+                if steam.isLoggedIn {
+                    Toggle("I own Wallpaper Engine on Steam", isOn: $confirmsOwnership)
+                } else {
+                    InlineMessage("Sign in to Steam first to download these files.", style: .info)
+                }
+                Button(action: downloadAssets) {
+                    Text("Download from Steam").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isWorking)
+                .controlSize(.large)
+                .disabled(!confirmsOwnership || !steam.isLoggedIn)
+                Button("Use a Wallpaper Engine folder on this Mac…", action: chooseAssets)
+                    .buttonStyle(.link)
+                    .frame(maxWidth: .infinity)
             }
-            statusOrError
         }
-        .padding(40)
+        .frame(maxHeight: .infinity)
     }
 
-    private var signInStep: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Sign in to Steam")
-                .font(.largeTitle.bold())
-            Text("Your password is sent only to SteamCMD. It is stored in Keychain only if you opt in below.")
-                .foregroundStyle(.secondary)
-
-            TextField("Steam username", text: $username)
-                .textFieldStyle(.roundedBorder)
-                .textContentType(.username)
-                .privacySensitive()
-            SecureField("Steam password", text: $password)
-                .textFieldStyle(.roundedBorder)
-                .textContentType(.password)
-                .privacySensitive()
-            TextField("Steam Guard code, if requested", text: $steamGuardCode)
-                .textFieldStyle(.roundedBorder)
-                .textContentType(.oneTimeCode)
-                .privacySensitive()
-            Toggle("Store password securely in Keychain", isOn: $storePassword)
-            HStack {
-                Button("Use saved Steam session") { useSavedSession() }
-                    .disabled(username.isEmpty || isWorking)
-                Spacer()
-                Button("Sign In") { signIn() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(username.isEmpty || password.isEmpty || isWorking)
-            }
-            statusOrError
-        }
-        .frame(maxWidth: 520)
-        .padding(40)
-    }
-
-    private var assetStep: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Prepare Wallpaper Engine Assets")
-                .font(.largeTitle.bold())
-            Text("Wallpaper Silicon does not redistribute Wallpaper Engine resources. It can download the Windows app assets from your licensed Steam account and keep them in its managed support folder.")
-                .foregroundStyle(.secondary)
-            Toggle("I own a licensed copy of Wallpaper Engine", isOn: $confirmsOwnership)
-            Button {
-                acquireAssets()
-            } label: {
-                if isWorking { ProgressView().controlSize(.small) }
-                else { Label("Download Required Assets", systemImage: "square.and.arrow.down") }
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!confirmsOwnership || isWorking || !steamManager.isLoggedIn)
-
-            if steamManager.defaultWallpaperAssetRoot != nil {
-                Label("Wallpaper Engine assets are ready", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-            }
-            statusOrError
-        }
-        .frame(maxWidth: 560)
-        .padding(40)
-    }
-
-    private var readyStep: some View {
-        VStack(spacing: 20) {
+    private var ready: some View {
+        VStack(spacing: 18) {
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 72))
+                .font(.system(size: 60))
                 .foregroundStyle(.green)
-            Text("You're Ready")
-                .font(.largeTitle.bold())
-            Text("Sync your subscriptions in Discover, or import a local project from Library.")
+                .accessibilityHidden(true)
+            Text("You’re ready").font(.largeTitle.bold())
+            Text(readyDetail)
+                .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
-            if library.isLoading {
-                ProgressView("Indexing wallpapers…")
-            } else {
-                Text("\(library.wallpapers.count) wallpaper\(library.wallpapers.count == 1 ? "" : "s") indexed")
-                    .font(.headline)
-            }
+            Toggle("Open Wallpaper Silicon when I log in", isOn: $launchAtLogin)
+                .onChange(of: launchAtLogin) { _, enabled in
+                    do {
+                        if enabled { try SMAppService.mainApp.register() }
+                        else { try SMAppService.mainApp.unregister() }
+                    } catch {
+                        launchAtLogin = SMAppService.mainApp.status == .enabled
+                    }
+                }
+                .padding(.top, 8)
         }
-        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    @ViewBuilder
-    private var statusOrError: some View {
-        if let errorMessage {
-            Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                .font(.caption)
-                .foregroundStyle(.red)
-                .textSelection(.enabled)
-        } else if isWorking || !steamManager.downloadProgress.isEmpty {
-            Text(steamManager.downloadProgress)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    private var readyDetail: String {
+        let count = library.wallpapers.count
+        if count > 0 {
+            return "\(count) wallpaper\(count == 1 ? " is" : "s are") already in your library."
         }
+        return steam.isLoggedIn
+            ? "Sync your subscriptions to fill your library, or browse the Workshop in Discover."
+            : "Import a wallpaper folder to get started. You can connect Steam at any time in Settings."
     }
+
+    // MARK: Footer
 
     private var footer: some View {
         HStack {
-            if step > 0 && step < steps.count - 1 {
-                Button("Back") { step -= 1 }
-            }
-            if step > 0 && step < 4 {
-                Button("Skip for Now") { step += 1 }
-                    .foregroundStyle(.secondary)
+            if step == .welcome {
+                Button("Set Up Later") { finish(false) }
+            } else {
+                Button("Back") { step = Step(rawValue: step.rawValue - 1) ?? .welcome }
+                    .disabled(steam.activity != nil || steam.loginPhase != .idle)
             }
             Spacer()
-            if step == steps.count - 1 {
-                Button("Open Library") { finish() }
+            switch step {
+            case .welcome:
+                Button("Get Started") { step = .steam }
                     .buttonStyle(.borderedProminent)
-            } else {
-                Button("Continue") { step += 1 }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(step == 1 && !steamManager.isSteamCMDInstalled)
-            }
-        }
-        .padding(16)
-    }
-
-    private func installSteamCMD() {
-        isWorking = true
-        errorMessage = nil
-        Task {
-            do {
-                _ = try await steamManager.installSteamCMD(
-                    to: try WallpaperLibraryStore.applicationSupportRoot()
-                        .appendingPathComponent("SteamCMD", isDirectory: true))
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isWorking = false
-        }
-    }
-
-    private func useSavedSession() {
-        isWorking = true
-        errorMessage = nil
-        Task {
-            do {
-                try await steamManager.loginWithCachedCredentials(username: username)
-                try? Keychain.saveString(service: "WallpaperSilicon", account: "steam.username", value: username)
-                step = 3
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isWorking = false
-        }
-    }
-
-    private func signIn() {
-        isWorking = true
-        errorMessage = nil
-        Task {
-            do {
-                try await steamManager.login(
-                    username: username,
-                    password: password,
-                    steamGuardCode: steamGuardCode.isEmpty ? nil : steamGuardCode)
-                try? Keychain.saveString(service: "WallpaperSilicon", account: "steam.username", value: username)
-                if storePassword {
-                    try? Keychain.saveString(service: "WallpaperSilicon", account: "steam.password", value: password)
-                } else {
-                    Keychain.delete(service: "WallpaperSilicon", account: "steam.password")
+                    .keyboardShortcut(.defaultAction)
+            case .steam:
+                continueButton(isComplete: steam.isSteamCMDInstalled && steam.isLoggedIn)
+            case .files:
+                continueButton(isComplete: steam.hasWallpaperEngineAssets)
+            case .ready:
+                if steam.isLoggedIn {
+                    Button("Sync Subscriptions") { finish(true) }
                 }
-                password = ""
-                steamGuardCode = ""
-                step = 3
-            } catch {
-                errorMessage = error.localizedDescription
+                Button("Open Library") { finish(false) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
             }
-            isWorking = false
+        }
+        .controlSize(.large)
+    }
+
+    @ViewBuilder private func continueButton(isComplete: Bool) -> some View {
+        let advance = { step = Step(rawValue: step.rawValue + 1) ?? .ready }
+        if isComplete {
+            Button("Continue", action: advance)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+        } else {
+            Button("Skip for Now", action: advance)
+                .disabled(steam.activity != nil || steam.loginPhase != .idle)
         }
     }
 
-    private func acquireAssets() {
-        isWorking = true
-        errorMessage = nil
+    // MARK: Actions
+
+    private func downloadAssets() {
+        assetError = nil
         Task {
             do {
-                let support = try WallpaperLibraryStore.applicationSupportRoot()
-                let destination = support.appendingPathComponent("Assets", isDirectory: true)
-                _ = try await steamManager.downloadAppAndExtractAssets(
-                    appID: steamManager.workshopAppID,
-                    destination: destination)
+                let destination = try WallpaperLibraryStore.applicationSupportRoot()
+                    .appendingPathComponent("Assets", isDirectory: true)
+                _ = try await steam.downloadAppAndExtractAssets(
+                    appID: steam.workshopAppID, destination: destination)
+            } catch SteamProcessRunnerError.cancelled {
             } catch {
-                errorMessage = error.localizedDescription
+                assetError = error.localizedDescription
             }
-            isWorking = false
         }
     }
 
-    private func finish() {
-        completed = true
-        isPresented = false
-        library.load()
+    private func chooseAssets() {
+        guard let url = FolderPicker.choose(message: "Choose your wallpaper_engine folder.") else { return }
+        do {
+            try steam.useExistingAssets(at: url)
+            assetError = nil
+        } catch {
+            assetError = error.localizedDescription
+        }
+    }
+}
+
+@MainActor
+enum FolderPicker {
+    static func choose(message: String, startingAt directory: URL? = nil) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.message = message
+        panel.prompt = "Choose"
+        panel.directoryURL = directory
+        return panel.runModal() == .OK ? panel.url : nil
     }
 }

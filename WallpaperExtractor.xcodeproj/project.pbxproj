@@ -145,6 +145,7 @@
 				76CEE93C2EB87CAA0062A37F /* Frameworks */,
 				BB30000C0000000000000001 /* Embed XPC Services */,
 				BB30000E0000000000000001 /* ShellScript */,
+				BB30000F0000000000000001 /* Compile App Icon */,
 			);
 			buildRules = (
 			);
@@ -239,10 +240,15 @@
 			files = (
 			);
 			inputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/ShaderCompiler.xpc/Contents/MacOS/ShaderCompiler",
+				"$(SRCROOT)/WallpaperExtractor/ShaderCompiler/bin/glslang",
+				"$(SRCROOT)/WallpaperExtractor/ShaderCompiler/bin/spirv-cross",
 			);
 			name = "Embed Shader Compiler Tools";
 			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/XPCServices/ShaderCompiler.xpc/Contents/MacOS/ShaderCompiler",
 				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/XPCServices/ShaderCompiler.xpc/Contents/Resources/bin/glslang",
+				"$(BUILT_PRODUCTS_DIR)/$(CONTENTS_FOLDER_PATH)/XPCServices/ShaderCompiler.xpc/Contents/Resources/bin/spirv-cross",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
@@ -257,6 +263,23 @@ SIGN_IDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:--}\"
 codesign --force --sign \"$SIGN_IDENTITY\" --timestamp=none \"$DEST_DIR/\"*
 codesign --force --sign \"$SIGN_IDENTITY\" --timestamp=none --preserve-metadata=entitlements \"$DEST_XPC\"
 ";
+		};
+		BB30000F0000000000000001 /* Compile App Icon */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/WallpaperExtractor/new_icon.icon/icon.json",
+			);
+			name = "Compile App Icon";
+			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Assets.car",
+				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/new_icon.icns",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# This target has no Resources phase on purpose: the synchronized folder also holds the\n# proprietary Wallpaper Engine files, which must never ship. Only the icon is compiled in.\nset -e\nDEST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\nmkdir -p \"$DEST\"\nxcrun actool \"$SRCROOT/WallpaperExtractor/new_icon.icon\" --compile \"$DEST\" --app-icon new_icon --platform macosx --minimum-deployment-target \"$MACOSX_DEPLOYMENT_TARGET\" --output-partial-info-plist \"$TARGET_TEMP_DIR/icon.plist\" --output-format human-readable-text\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 /* Begin PBXSourcesBuildPhase section */

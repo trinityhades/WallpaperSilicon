@@ -3,114 +3,44 @@ import SwiftUI
 struct AboutView: View {
     @Environment(\.dismiss) private var dismiss
 
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? ""
+        let build = info?["CFBundleVersion"] as? String ?? ""
+        return "Version \(version) (\(build))"
+    }
+
     var body: some View {
-        VStack(spacing: 10) {
-            // App Icon and Title
-            Image(systemName: "photo.stack")
-                .font(.system(size: 60))
-                .foregroundColor(.brandAccent)
-
-            Text("Wallpaper Silicon")
-                .font(.title)
-                .fontWeight(.bold)
-
-            Text("Version 1.0")
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-
-            Divider()
-                .padding(.horizontal)
-
-            // Description
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Download and extract Wallpaper Engine projects from Steam Workshop")
-                    .font(.body)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal)
-
-                Text("Features:")
-                    .font(.headline)
-                    .padding(.top, 8)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    FeatureRow(icon: "photo", text: "Convert .tex textures to PNG")
-                    FeatureRow(icon: "play.rectangle", text: "Extract MP4 videos")
-                    FeatureRow(icon: "arrow.down.circle", text: "Download from Steam Workshop")
-                    FeatureRow(icon: "folder", text: "Export entire packages")
-                }
-                .padding(.horizontal)
+        VStack(spacing: 6) {
+            AppIconView(size: 112)
+            Text("Wallpaper Silicon").font(.title.bold()).padding(.top, 6)
+            Text(version).foregroundStyle(.secondary).monospacedDigit().textSelection(.enabled)
+            Text("Plays your Wallpaper Engine library on Apple silicon.")
+                .multilineTextAlignment(.center)
+                .padding(.top, 8)
+            Link(destination: URL(string: "https://buymeacoffee.com/trinityhades")!) {
+                Label("Buy me 1 MB of Mac RAM", systemImage: "cup.and.saucer.fill")
+                    .padding(.horizontal, 6)
             }
-
-            Divider()
-                .padding(.horizontal)
-
-            // Credits
-            VStack(spacing: 8) {
-                Text("Created by")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .padding(.vertical, 14)
+            HStack(spacing: 4) {
+                Text("Made by")
                 Link("TrinityHades", destination: URL(string: "https://github.com/TrinityHades")!)
-                    .font(.body)
-
-                Text("Inspired by")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
-                Link("RePKG by notscuffed", destination: URL(string: "https://github.com/notscuffed/repkg")!)
-                    .font(.body)
+                Text("· Inspired by")
+                Link("RePKG", destination: URL(string: "https://github.com/notscuffed/repkg")!)
             }
-
-            // Support Button
-            VStack(spacing: 8) {
-                Text("Support Development")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-
-                Link(destination: URL(string: "https://buymeacoffee.com/trinityhades")!) {
-                    HStack {
-                        Image(systemName: "cup.and.saucer.fill")
-                        Text("Buy me 1mb of Mac Ram")
-                    }
-                    .font(.body)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(Color.brandHighlight)
-                    .foregroundColor(.primary)
-                    .cornerRadius(8)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.top, 8)
-
-
-            // Close Button
-            Button("Close") {
-                dismiss()
-            }
-            .keyboardShortcut(.defaultAction)
-            .padding(.bottom)
+            .font(.callout)
+            Text("Not affiliated with Wallpaper Engine, Valve or Steam.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 2)
+            Button("Close") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+                .padding(.top, 14)
         }
-        .frame(width: 450, height: 600)
-        .padding()
+        .padding(28)
+        .frame(width: 380)
     }
-}
-
-struct FeatureRow: View {
-    let icon: String
-    let text: String
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .foregroundColor(.brandAccent)
-                .frame(width: 20)
-            Text(text)
-                .font(.body)
-        }
-    }
-}
-
-#Preview {
-    AboutView()
 }

@@ -149,6 +149,10 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
         result = rewriteFloatArrayIndices(result)
         result = rewriteBooleanArithmetic(result)
         result = rewriteVectorToScalarAssignments(result)
+        result = rewriteIntegerBuiltinAssignments(result)
+        result = rewriteIntegerModuloAssignments(result)
+        result = rewriteFloatingModuloAssignments(result)
+        result = rewriteIntegerLoopBounds(result)
 
         // Wallpaper Engine declares scalar/vector uniforms individually. Metal has a
         // maximum of 31 discrete buffer indices, and SPIRV-Cross otherwise assigns one
@@ -156,6 +160,7 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
         // Consolidate ordinary uniforms into one std140 block. Samplers remain discrete
         // texture resources and retain their reflection bindings.
         result = consolidateUniformBlock(in: result)
+        result = hoistSamplerDeclarations(in: result)
 
         // `sample` is a reserved keyword in GLSL 4.50 — rename to avoid parser errors.
         // Only rename standalone identifiers, not substrings of other names.
@@ -168,6 +173,12 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
         // supplied a real mul overload. Rewriting a function declaration corrupts it.
         if !definesFunctionOrMacro("mul", in: result) {
             result = rewriteMulCalls(result)
+        } else if result.range(of: #"\bvec4\s+mul\s*\(\s*vec4\s+\w+\s*,\s*mat4\s+\w+\s*\)"#,
+            options: .regularExpression) == nil,
+            result.range(of: #"(?m)^\s*#define\s+mul\b"#, options: .regularExpression) == nil {
+            // Some fragment headers expose only mat3 overloads, while fluid
+            // simulation calls the engine's vector-first mat4 overload too.
+            result = "vec4 mul(vec4 value, mat4 matrix) { return matrix * value; }\n" + result
         }
 
         var needsFragmentOutput = false
@@ -181,11 +192,13 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
                 of: #"(?m)^\s*varying\s+"#,
                 with: "out ",
                 options: .regularExpression)
+            result = rewriteAssignedFragmentInputs(result)
         case .fragment:
             result = result.replacingOccurrences(
                 of: #"(?m)^\s*varying\s+"#,
                 with: "in ",
                 options: .regularExpression)
+            result = rewriteAssignedFragmentInputs(result)
             if result.contains("gl_FragColor") {
                 needsFragmentOutput = true
                 result = result.replacingOccurrences(
@@ -296,6 +309,17 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             """)
         }
 
+        // HLSL broadcasts a scalar exponent.
+        if result.range(of: #"\bpow\s*\("#, options: .regularExpression) != nil,
+            !definesFunctionOrMacro("pow", in: result) {
+            preambleParts.append((2...4).map {
+                "vec\($0) wpPow(vec\($0) value, vec\($0) power) { return pow(value, power); }\n"
+                    + "vec\($0) wpPow(vec\($0) value, float power) { return pow(value, vec\($0)(power)); }"
+            }.joined(separator: "\n") + "\nfloat wpPow(float value, float power) { return pow(value, power); }")
+            result = result.replacingOccurrences(
+                of: #"\bpow(?=\s*\()"#, with: "wpPow", options: .regularExpression)
+        }
+
         let preamble = preambleParts.joined(separator: "\n") + "\n"
         // SPIR-V generation requires modern GLSL. Replace legacy version directives
         // instead of leaving declarations before #version or asking glslang to emit
@@ -361,6 +385,20 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
         return block + output
     }
 
+    private func hoistSamplerDeclarations(in source: String) -> String {
+        let pattern = #"(?m)^\s*(?:layout\s*\([^\n]*\)\s*)?uniform\s+sampler\w*\s+[A-Za-z_]\w*(?:\s*\[\s*\d+\s*\])?\s*;[^\n]*"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return source }
+        let matches = regex.matches(in: source, range: NSRange(source.startIndex..<source.endIndex, in: source))
+        var output = source
+        let declarations = matches.compactMap { Range($0.range, in: source).map { String(source[$0]) } }
+        guard !declarations.isEmpty else { return source }
+        for match in matches.reversed() {
+            if let range = Range(match.range, in: output) { output.removeSubrange(range) }
+        }
+        let block = declarations.joined(separator: "\n") + "\n"
+        return block + output
+    }
+
     /// Wallpaper Engine accepts several HLSL-style conversions that desktop GLSL
     /// deliberately rejects. Resolve them from the declarations in the expanded
     /// source instead of applying filename-specific patches.
@@ -371,27 +409,53 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
         }
         let sourceRange = NSRange(source.startIndex..<source.endIndex, in: source)
         var dimensions: [String: Int] = [:]
+        var ambiguous: Set<String> = []
         for match in declarationRegex.matches(in: source, range: sourceRange) {
             guard let typeRange = Range(match.range(at: 1), in: source),
                 let nameRange = Range(match.range(at: 2), in: source)
             else { continue }
-            dimensions[String(source[nameRange])] = vectorDimension(String(source[typeRange]))
+            let name = String(source[nameRange])
+            let dimension = vectorDimension(String(source[typeRange]))
+            if let known = dimensions[name], known != dimension { ambiguous.insert(name) }
+            dimensions[name] = dimension
         }
 
-        var lines = source.components(separatedBy: .newlines)
+        var broadcastSource = source
+        // Convert literal-first calls only when the second operand's vector
+        // width is known. Adding overloads named min/max changes GLSL's builtin
+        // overload resolution even for unrelated scalar calls.
+        for (name, dimension) in dimensions where dimension > 1 {
+            let escaped = NSRegularExpression.escapedPattern(for: name)
+            let pattern = #"\b(min|max)\s*\(\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)\s*,\s*(abs\s*\(\s*"#
+                + escaped + #"\s*\)|"# + escaped + #")\s*\)"#
+            broadcastSource = broadcastSource.replacingOccurrences(of: pattern,
+                with: "$1(vec\(dimension)($2), $3)", options: .regularExpression)
+        }
+        var lines = broadcastSource.components(separatedBy: .newlines)
         let initializerRegex = try? NSRegularExpression(
-            pattern: #"^(\s*)(float|vec[234])\s+([A-Za-z_]\w*)\s*=\s*(.+);\s*$"#)
+            pattern: #"^(\s*)(?:(float|vec[234])\s+)?([A-Za-z_]\w*)\s*=\s*(.+);\s*$"#)
         for index in lines.indices {
             let line = lines[index]
             guard let initializerRegex,
                 let match = initializerRegex.firstMatch(
                     in: line,
                     range: NSRange(line.startIndex..<line.endIndex, in: line)),
-                let typeRange = Range(match.range(at: 2), in: line),
+                let targetRange = Range(match.range(at: 3), in: line),
                 let expressionRange = Range(match.range(at: 4), in: line)
             else { continue }
 
-            let targetDimension = vectorDimension(String(line[typeRange]))
+            let targetDimension: Int
+            if let typeRange = Range(match.range(at: 2), in: line) {
+                targetDimension = vectorDimension(String(line[typeRange]))
+            } else {
+                // Plain assignment: narrow only a bare, unambiguous wider variable.
+                let target = String(line[targetRange])
+                let value = String(line[expressionRange]).trimmingCharacters(in: .whitespaces)
+                guard let width = dimensions[target], let valueWidth = dimensions[value],
+                    valueWidth > width, !ambiguous.contains(target), !ambiguous.contains(value)
+                else { continue }
+                targetDimension = width
+            }
             var expression = String(line[expressionRange])
             if expression.range(of: #"^\s*texture(?:Lod)?\s*\("#, options: .regularExpression) != nil,
                 let close = matchingCallClose(in: expression)
@@ -414,6 +478,9 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
                 expression.insert(
                     contentsOf: swizzle(for: targetDimension),
                     at: identifierRange.upperBound)
+            } else if targetDimension == 1,
+                isComponentwiseVectorExpression(expression, dimensions: dimensions) {
+                expression = "(\(expression)).x"
             }
             if expression != String(line[expressionRange]) {
                 var rewritten = line
@@ -425,6 +492,9 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
         var result = lines.joined(separator: "\n")
         for (name, dimension) in dimensions where dimension > 2 {
             let escaped = NSRegularExpression.escapedPattern(for: name)
+            result = result.replacingOccurrences(
+                of: #"\brotateVec2\s*\(\s*"# + escaped + #"\s*,"#,
+                with: "rotateVec2(\(name).xy,", options: .regularExpression)
             let pattern = #"\b(texture(?:Lod)?)\s*\(\s*([A-Za-z_]\w*)\s*,\s*"#
                 + escaped + #"\s*([,)])"#
             result = result.replacingOccurrences(
@@ -437,6 +507,22 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             with: "($1 != 0) ?",
             options: .regularExpression)
         return result
+    }
+
+    private func isComponentwiseVectorExpression(_ expression: String, dimensions: [String: Int]) -> Bool {
+        guard expression.range(of: #"\.[xyzwrgba]\s*$"#, options: .regularExpression) == nil else { return false }
+        let functions = ["abs", "min", "max", "clamp", "mix", "step", "smoothstep", "pow",
+            "sqrt", "exp", "exp2", "log", "log2", "sin", "cos", "tan", "floor", "ceil",
+            "round", "fract", "mod", "sign", "saturate", "vec2", "vec3", "vec4"]
+        guard let calls = try? NSRegularExpression(pattern: #"\b([A-Za-z_]\w*)\s*\("#) else { return false }
+        for call in calls.matches(in: expression, range: NSRange(expression.startIndex..<expression.endIndex, in: expression)) {
+            guard let range = Range(call.range(at: 1), in: expression), functions.contains(String(expression[range])) else { return false }
+        }
+        guard let identifiers = try? NSRegularExpression(pattern: #"(?<![\w.])[A-Za-z_]\w*\b(?!\s*[.\[])"#) else { return false }
+        return identifiers.matches(in: expression, range: NSRange(expression.startIndex..<expression.endIndex, in: expression)).contains { match in
+            guard let range = Range(match.range, in: expression) else { return false }
+            return (dimensions[String(expression[range])] ?? 1) > 1
+        }
     }
 
     private func vectorDimension(_ typeName: String) -> Int {
@@ -479,6 +565,23 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             with: "$1 float$2",
             options: .regularExpression)
 
+        // The legacy dialect also treats named boolean flags as 0/1 in
+        // arithmetic. GLSL requires an explicit scalar conversion, including
+        // compound assignments such as `bar *= isLeftChannel`.
+        if let declarations = try? NSRegularExpression(pattern: #"\bbool\s+([A-Za-z_]\w*)\s*(?:=|;)"#) {
+            let names = Set(declarations.matches(in: source, range: NSRange(source.startIndex..<source.endIndex, in: source))
+                .compactMap { Range($0.range(at: 1), in: source).map { String(source[$0]) } })
+            for name in names {
+                let escaped = NSRegularExpression.escapedPattern(for: name)
+                result = result.replacingOccurrences(
+                    of: #"(\*=|/=|\*|/)\s*\b"# + escaped + #"\b"#,
+                    with: "$1 float(" + name + ")", options: .regularExpression)
+                result = result.replacingOccurrences(
+                    of: #"\b"# + escaped + #"\b\s*([*/])(?!=)"#,
+                    with: "float(" + name + ") $1", options: .regularExpression)
+            }
+        }
+
         return result
     }
 
@@ -507,6 +610,146 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             }
         }
         return lines.joined(separator: "\n")
+    }
+
+    private func rewriteIntegerBuiltinAssignments(_ source: String) -> String {
+        // Legacy shaders allow floating built-in results in integer masks.
+        // Cast the complete call, retaining the declared integer type downstream.
+        source.replacingOccurrences(
+            of: #"\b(u?int)\s+([A-Za-z_]\w*)\s*=\s*((?:step|smoothstep|floor|ceil|round|trunc|fract)\s*\([^;\n]+\))\s*;"#,
+            with: "$1 $2 = $1($3);", options: .regularExpression)
+    }
+
+    /// Wallpaper Engine's shader dialect permits `%` between a floating-point
+    /// expression and an integer combo when the result is assigned to an integer.
+    /// Modern GLSL requires both operands to be integer typed.
+    private func rewriteIntegerModuloAssignments(_ source: String) -> String {
+        let pattern = #"(?m)^(\s*)(u?int)\s+([A-Za-z_]\w*)\s*=\s*([^;\n]+?)\s*%\s*([A-Za-z_]\w*|\d+)\s*;"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return source }
+        var result = source
+        for match in regex.matches(
+            in: source,
+            range: NSRange(source.startIndex..<source.endIndex, in: source)
+        ).reversed() {
+            guard let fullRange = Range(match.range, in: result),
+                let indentRange = Range(match.range(at: 1), in: source),
+                let typeRange = Range(match.range(at: 2), in: source),
+                let nameRange = Range(match.range(at: 3), in: source),
+                let lhsRange = Range(match.range(at: 4), in: source),
+                let rhsRange = Range(match.range(at: 5), in: source)
+            else { continue }
+            let indent = source[indentRange]
+            let type = source[typeRange]
+            let name = source[nameRange]
+            let lhs = source[lhsRange].trimmingCharacters(in: .whitespaces)
+            let rhs = source[rhsRange]
+            result.replaceSubrange(
+                fullRange,
+                with: "\(indent)\(type) \(name) = \(type)(\(lhs)) % \(type)(\(rhs));")
+        }
+        return result
+    }
+
+    private func rewriteFloatingModuloAssignments(_ source: String) -> String {
+        var result = source
+        for name in declaredNames(of: "float", in: source) {
+            let escaped = NSRegularExpression.escapedPattern(for: name)
+            result = result.replacingOccurrences(
+                of: #"\b"# + escaped + #"\s*%=\s*([^;\n]+);"#,
+                with: "\(name) = mod(\(name), float($1));", options: .regularExpression)
+        }
+        return result
+    }
+
+    /// Workshop shaders sometimes expose loop bounds as float uniforms even
+    /// though Wallpaper Engine accepts them as integer loop limits.
+    private func rewriteIntegerLoopBounds(_ source: String) -> String {
+        let floatNames = declaredNames(of: "float", in: source)
+        guard !floatNames.isEmpty else { return source }
+        var result = source
+        for name in floatNames {
+            let escaped = NSRegularExpression.escapedPattern(for: name)
+            result = result.replacingOccurrences(
+                of: #"(for\s*\(\s*(?:u?int)\s+[A-Za-z_]\w*\s*=\s*)"# + escaped + #"\b"#,
+                with: "$1int(\(name))",
+                options: .regularExpression)
+            result = result.replacingOccurrences(
+                of: #"(for\s*\([^;]+;\s*[A-Za-z_]\w*\s*(?:<|<=|>|>=)\s*)"# + escaped + #"\b"#,
+                with: "$1int(\(name))",
+                options: .regularExpression)
+        }
+        return result
+    }
+
+    private func declaredNames(of type: String, in source: String) -> [String] {
+        let pattern = #"(?m)(?:^|[;{}]\s*|\n\s*)(?:(?:uniform|const)\s+)?"#
+            + NSRegularExpression.escapedPattern(for: type)
+            + #"\s+([A-Za-z_]\w*)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return regex.matches(
+            in: source,
+            range: NSRange(source.startIndex..<source.endIndex, in: source)
+        ).compactMap { match in
+            Range(match.range(at: 1), in: source).map { String(source[$0]) }
+        }
+    }
+
+    /// Stage inputs are immutable in Vulkan GLSL. Wallpaper Engine's
+    /// legacy dialect lets shaders reuse a varying as local scratch storage, so
+    /// retain the linked input under a private name and initialize a mutable local.
+    private func rewriteAssignedFragmentInputs(_ source: String) -> String {
+        let declarationPattern = #"(?m)^(\s*(?:layout\s*\([^\n;]+\)\s*)?in\s+)([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*;"#
+        guard let regex = try? NSRegularExpression(pattern: declarationPattern) else {
+            return source
+        }
+        struct MutableInput {
+            let type: String
+            let name: String
+        }
+        var mutableInputs: [MutableInput] = []
+        var result = source
+        let mainBody = source.range(of: #"\bvoid\s+main\s*\(\s*\)\s*\{"#,
+            options: .regularExpression).map { String(source[$0.upperBound...]) } ?? ""
+        for match in regex.matches(
+            in: source,
+            range: NSRange(source.startIndex..<source.endIndex, in: source)
+        ).reversed() {
+            guard let fullRange = Range(match.range, in: result),
+                let prefixRange = Range(match.range(at: 1), in: source),
+                let typeRange = Range(match.range(at: 2), in: source),
+                let nameRange = Range(match.range(at: 3), in: source)
+            else { continue }
+            let type = String(source[typeRange])
+            let name = String(source[nameRange])
+            let escapedName = NSRegularExpression.escapedPattern(for: name)
+            // A local declaration shadows the stage input legitimately. It is
+            // not an assignment to the immutable input (and may have a different
+            // type), so do not inject another local with the same name.
+            let localDeclaration = #"\b(?:float|int|uint|bool|[biu]?vec[234]|mat[234])\s+"#
+                + escapedName + #"\s*(?:[=;\[])"#
+            if mainBody.range(of: localDeclaration, options: .regularExpression) != nil {
+                continue
+            }
+            let assignmentPattern = #"\b"# + escapedName
+                + #"\s*(?:\.[A-Za-z_]+|\[[^\]]+\])?\s*(?:[+\-*/%]=|=(?!=)|\+\+|--)"#
+            guard source.range(of: assignmentPattern, options: .regularExpression) != nil else {
+                continue
+            }
+            let privateName = "_wp_input_\(name)"
+            result.replaceSubrange(
+                fullRange,
+                with: "\(source[prefixRange])\(type) \(privateName);")
+            mutableInputs.append(MutableInput(type: type, name: name))
+        }
+        guard !mutableInputs.isEmpty else { return result }
+        let declarations = mutableInputs.reversed().map {
+            "    \($0.type) \($0.name) = _wp_input_\($0.name);"
+        }.joined(separator: "\n")
+        return result.replacingOccurrences(
+            of: #"\bvoid\s+main\s*\(\s*\)\s*\{"#,
+            with: "$0\n\(declarations)",
+            options: .regularExpression,
+            range: result.startIndex..<result.endIndex)
     }
 
     private func swizzle(for dimension: Int) -> String {
@@ -601,10 +844,9 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             let replacement = "(\(argB) * \(argA))"
             result.replaceSubrange(mulRange.lowerBound...idx, with: replacement)
 
-            // Continue searching after the replacement
-            let newStart = result.index(mulRange.lowerBound, offsetBy: replacement.count,
-                                        limitedBy: result.endIndex) ?? result.endIndex
-            searchRange = newStart..<result.endIndex
+            // The replacement can still contain nested mul calls from either
+            // argument. Revisit it so every call is converted.
+            searchRange = mulRange.lowerBound..<result.endIndex
         }
         return result
     }
@@ -656,7 +898,7 @@ private nonisolated final class ShaderCompileCompletion: @unchecked Sendable {
 
 actor WallpaperShaderCompilerClient {
     static let shared = WallpaperShaderCompilerClient()
-    private static let compilerABI = "glslang-16.3.0_spirv-cross-1.4.350.0_xpc_pipeline-5"
+    private static let compilerABI = "glslang-16.3.0_spirv-cross-1.4.350.0_xpc_pipeline-8"
 
     private let preprocessor = WallpaperShaderPreprocessor()
     private let encoder = JSONEncoder()

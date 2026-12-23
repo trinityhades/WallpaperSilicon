@@ -1,11 +1,13 @@
 import AppKit
 import Foundation
 import SwiftUI
+import simd
 
 struct ScenePuppetLayerContent {
     let textureImage: NSImage
     let textureCGImage: CGImage
     let model: ScenePuppetModel
+    var dragInteraction: ScenePuppetDragInteraction? = nil
 }
 
 enum ScenePuppetEffectKind {
@@ -51,11 +53,25 @@ struct ScenePuppetModel {
         let c: Int
     }
 
+    struct Attachment {
+        let bone: Int
+        let matrix: simd_float4x4
+    }
+    var attachments: [String: Attachment] = [:]
+
     struct Bone {
         let index: Int
         let parentIndex: Int?
         let translation: CGPoint
         let metadata: String
+        var bindMatrix: simd_float4x4 = matrix_identity_float4x4
+        var name: String? = nil
+    }
+
+    struct Keyframe {
+        let translation: SIMD3<Float>
+        let rotation: simd_quatf
+        let scale: SIMD3<Float>
     }
 
     struct Clip {
@@ -65,6 +81,7 @@ struct ScenePuppetModel {
         let frameRate: Double?
         let channelCount: Int?
         let sampleCount: Int?
+        var tracks: [[Keyframe]] = []
 
         var isLooping: Bool {
             loopMode.lowercased().contains("loop")
@@ -83,6 +100,8 @@ struct ScenePuppetModel {
     let bones: [Bone]
     let clips: [Clip]
     let bounds: CGRect
+    var hasDecodedSkinning = false
+    var animationDecodeFailed = false
 
     fileprivate enum Version: String {
         case mdlv0021 = "MDLV0021"
@@ -179,6 +198,7 @@ struct ScenePuppetModel {
     }
 
     static func decode(_ data: Data, textureSize: CGSize) -> ScenePuppetModel? {
+        if let model = decodeSkinned(data) { return model }
         if let packedModel = decodePackedMDLV0023(data, textureSize: textureSize) {
             return packedModel
         }
@@ -229,6 +249,266 @@ struct ScenePuppetModel {
             bones: bones,
             clips: clips,
             bounds: bounds)
+    }
+
+    /// Reads the dense, skinned MDLV stream. Legacy non-skinned layouts remain
+    /// separate so an unknown animation layout cannot masquerade as a valid rig.
+    private static func decodeSkinned(_ data: Data) -> ScenePuppetModel? {
+        guard let version = data.string(at: 0, length: 8), Version(rawValue: version) != nil,
+            let material = data.cString(startingAt: 21), !material.isEmpty else { return nil }
+        let block = 21 + material.utf8.count + 1 + 28
+        guard data.uint32LE(at: block) == 0x0180000F,
+            let byteCount = data.uint32LE(at: block + 4).map(Int.init),
+            byteCount > 0, byteCount % 80 == 0, block + 8 + byteCount + 4 <= data.count else { return nil }
+        let count = byteCount / 80
+        var vertices: [Vertex] = []
+        for index in 0..<count {
+            let offset = block + 8 + index * 80
+            let values = [0, 4, 8, 56, 60, 64, 68, 72, 76].compactMap { data.float32LE(at: offset + $0) }
+            guard values.count == 9, values.allSatisfy(\.isFinite) else { return nil }
+            let indices = [40, 44, 48, 52].compactMap { data.uint32LE(at: offset + $0).map(Int.init) }
+            vertices.append(Vertex(index: index, position: CGPoint(x: CGFloat(values[0]), y: CGFloat(values[1])),
+                uv: CGPoint(x: CGFloat(values[7]), y: CGFloat(values[8])), boneIndices: indices,
+                boneWeights: normalize(weights: values[3...6].map { CGFloat(max(0, $0)) })))
+        }
+        let indexHeader = block + 8 + byteCount
+        guard let indexBytes = data.uint32LE(at: indexHeader).map(Int.init), indexBytes > 0,
+            indexBytes % 6 == 0, indexHeader + 4 + indexBytes <= data.count else { return nil }
+        var triangles: [Triangle] = []
+        for offset in stride(from: indexHeader + 4, to: indexHeader + 4 + indexBytes, by: 6) {
+            let indices = [0, 2, 4].compactMap { data.uint16LE(at: offset + $0).map(Int.init) }
+            guard indices.count == 3, indices.allSatisfy({ $0 < count }) else { return nil }
+            triangles.append(Triangle(a: indices[0], b: indices[1], c: indices[2]))
+        }
+        guard let skeletonRange = data.range(of: Data("MDLS".utf8), in: (indexHeader + 4 + indexBytes)..<data.count),
+            let header = data.cString(startingAt: skeletonRange.lowerBound) else { return nil }
+        var cursor = skeletonRange.lowerBound + header.utf8.count + 1
+        guard let next = data.uint32LE(at: cursor).map(Int.init), next <= data.count,
+            let boneCount = data.uint32LE(at: cursor + 4).map(Int.init), boneCount > 0, boneCount <= 4096 else { return nil }
+        cursor += 9
+        var bones: [Bone] = []
+        for index in 0..<boneCount {
+            guard let parent = data.uint32LE(at: cursor + 4),
+                let size = data.uint32LE(at: cursor + 8).map(Int.init), size == 64,
+                cursor + 12 + size <= next else { return nil }
+            cursor += 12
+            let floats = (0..<16).compactMap { data.float32LE(at: cursor + $0 * 4) }
+            guard floats.count == 16, floats.allSatisfy(\.isFinite) else { return nil }
+            let matrix = simd_float4x4(columns: (SIMD4(floats[0], floats[1], floats[2], floats[3]),
+                SIMD4(floats[4], floats[5], floats[6], floats[7]),
+                SIMD4(floats[8], floats[9], floats[10], floats[11]),
+                SIMD4(floats[12], floats[13], floats[14], floats[15])))
+            cursor += size
+            guard let info = data.cString(startingAt: cursor) else { return nil }
+            cursor += info.utf8.count + 1
+            guard let name = data.cString(startingAt: cursor) else { return nil }
+            cursor += name.utf8.count + 1
+            guard cursor <= next, parent == UInt32.max || Int(parent) < boneCount else { return nil }
+            bones.append(Bone(index: index, parentIndex: parent == UInt32.max ? nil : Int(parent),
+                translation: CGPoint(x: CGFloat(floats[12]), y: CGFloat(floats[13])), metadata: info, bindMatrix: matrix, name: name))
+        }
+        // Validate the hierarchy before inversion or recursive world transforms.
+        for bone in bones {
+            var seen = Set<Int>()
+            var node: Int? = bone.index
+            while let index = node {
+                guard seen.insert(index).inserted else { return nil }
+                node = bones[index].parentIndex
+            }
+        }
+        let clips = decodeDenseClips(data, startingAt: next, boneCount: boneCount)
+        let animationSection = next < data.count ? data.range(of: Data("MDLA".utf8), in: next..<data.count) : nil
+        let animationCount = animationSection.flatMap { range -> UInt32? in
+            guard let header = data.cString(startingAt: range.lowerBound) else { return nil }
+            return data.uint32LE(at: range.lowerBound + header.utf8.count + 5)
+        } ?? 0
+        let bounds = CGRect(x: vertices.map(\.position.x).min() ?? 0, y: vertices.map(\.position.y).min() ?? 0,
+            width: (vertices.map(\.position.x).max() ?? 0) - (vertices.map(\.position.x).min() ?? 0),
+            height: (vertices.map(\.position.y).max() ?? 0) - (vertices.map(\.position.y).min() ?? 0))
+        var model = ScenePuppetModel(version: version, materialPath: material, vertices: vertices,
+            triangles: triangles, bones: bones, clips: clips, bounds: bounds, hasDecodedSkinning: true, animationDecodeFailed: animationCount > 0 && clips.isEmpty)
+        if let marker = data.range(of: Data("MDAT0001\0".utf8), in: next..<data.count),
+            let end = data.uint32LE(at: marker.upperBound).map(Int.init), end <= data.count,
+            let count = data.uint16LE(at: marker.upperBound + 4).map(Int.init) {
+            var cursor = marker.upperBound + 6
+            for _ in 0..<count {
+                guard let bone = data.uint16LE(at: cursor).map(Int.init), bone < bones.count,
+                    let name = data.cString(startingAt: cursor + 2), !name.isEmpty else { break }
+                cursor += 2 + name.utf8.count + 1
+                guard cursor + 64 <= end else { break }
+                let f = (0..<16).compactMap { data.float32LE(at: cursor + $0 * 4) }
+                guard f.count == 16, f.allSatisfy(\.isFinite) else { break }
+                model.attachments[name] = Attachment(bone: bone, matrix: simd_float4x4(columns: (
+                    SIMD4(f[0],f[1],f[2],f[3]), SIMD4(f[4],f[5],f[6],f[7]),
+                    SIMD4(f[8],f[9],f[10],f[11]), SIMD4(f[12],f[13],f[14],f[15]))))
+                cursor += 64
+            }
+        }
+        return model
+    }
+
+    private static func decodeDenseClips(_ data: Data, startingAt start: Int, boneCount: Int) -> [Clip] {
+        guard start < data.count,
+            let range = data.range(of: Data("MDLA".utf8), in: start..<data.count),
+            let header = data.cString(startingAt: range.lowerBound) else { return [] }
+        var cursor = range.lowerBound + header.utf8.count + 1
+        guard let end = data.uint32LE(at: cursor).map(Int.init), end <= data.count,
+            let clipCount = data.uint32LE(at: cursor + 4).map(Int.init), (1...64).contains(clipCount) else { return [] }
+        cursor += 16
+        func readClip(at offset: Int) -> (Clip, Int)? {
+            var position = offset
+            guard let name = data.cString(startingAt: position), !name.isEmpty,
+                !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+            position += name.utf8.count + 1
+            guard let mode = data.cString(startingAt: position), mode.utf8.count < 32 else { return nil }
+            position += mode.utf8.count + 1
+            guard let fps = data.float32LE(at: position), fps.isFinite, fps > 0, fps <= 1000,
+                let frames = data.uint32LE(at: position + 4).map(Int.init), frames > 0, frames <= 1_000_000,
+                data.uint32LE(at: position + 12) == UInt32(boneCount) else { return nil }
+            position += 16
+            var tracks: [[Keyframe]] = []
+            for _ in 0..<boneCount {
+                guard data.uint32LE(at: position + 4) == UInt32((frames + 1) * 36),
+                    position + 8 + (frames + 1) * 36 <= end else { return nil }
+                position += 8
+                var track: [Keyframe] = []
+                track.reserveCapacity(frames + 1)
+                for _ in 0...frames {
+                    let f = (0..<9).compactMap { data.float32LE(at: position + $0 * 4) }
+                    guard f.count == 9, f.allSatisfy(\.isFinite) else { return nil }
+                    track.append(Keyframe(translation: SIMD3(f[0], f[1], f[2]),
+                        rotation: rotationQuaternion(SIMD3(f[3], f[4], f[5])), scale: SIMD3(f[6], f[7], f[8])))
+                    position += 36
+                }
+                tracks.append(track)
+            }
+            return (Clip(name: name, loopMode: mode, frameCount: frames, frameRate: Double(fps),
+                channelCount: boneCount, sampleCount: frames + 1, tracks: tracks), position)
+        }
+        var clips: [Clip] = []
+        for index in 0..<clipCount {
+            if index > 0 {
+                // Section trailers can introduce alignment and up to two words.
+                var found = false
+                for _ in 0..<3 {
+                    while cursor < end && data[cursor] == 0 { cursor += 1 }
+                    if readClip(at: cursor) != nil { found = true; break }
+                    cursor += 4
+                }
+                guard found else { return [] }
+            }
+            guard let (clip, next) = readClip(at: cursor) else { return [] }
+            clips.append(clip)
+            cursor = next
+        }
+        return clips
+    }
+
+    private static func rotationQuaternion(_ rotation: SIMD3<Float>) -> simd_quatf {
+        simd_quatf(angle: rotation.x, axis: SIMD3(1, 0, 0))
+            * simd_quatf(angle: rotation.y, axis: SIMD3(0, 1, 0))
+            * simd_quatf(angle: rotation.z, axis: SIMD3(0, 0, 1))
+    }
+
+    var usesBonePhysics: Bool {
+        bones.contains { bone in
+            guard let data = bone.metadata.data(using: .utf8),
+                let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+            return values["t"] as? Bool == true || values["r"] as? Bool == true
+        }
+    }
+
+    var hasAuthoredAnimation: Bool { !bones.isEmpty && clips.contains { $0.tracks.count == bones.count } }
+
+    /// Blends local poses before composing the bone hierarchy; world-space
+    /// skinning is relative to the bind pose, never relative to mesh bounds.
+    func animatedBoneTransforms(at time: TimeInterval, layers: [SceneObjectAnimationLayer],
+        boneOffsets: [Int: SIMD3<Float>] = [:], settings: SceneRenderDebugSettings? = nil) -> [simd_float4x4] {
+        guard hasDecodedSkinning else { return [] }
+        let bind = bones.map(\.bindMatrix)
+        var locals = bind
+        var selections: [(Clip, Double, Float, Bool, Double)] = []
+        if layers.isEmpty, let clip = clips.first {
+            selections = [(clip, 1, 1, false, 0)]
+        } else {
+            for layer in layers where layer.visible != false {
+                let clipIndex = clips.firstIndex(where: { $0.name == layer.name })
+                    ?? layer.animation.flatMap { clips.indices.contains($0) ? $0 : nil } ?? 0
+                guard clips.indices.contains(clipIndex) else { continue }
+                let rate = layer.rateSource?.sampledDouble(at: time, settings: settings) ?? layer.rate ?? 1
+                selections.append((clips[clipIndex], rate, Float(min(1, max(0, layer.blend ?? 1))), layer.additive ?? false, layer.initialProgress))
+            }
+        }
+        func pose(_ matrix: simd_float4x4) -> Keyframe {
+            var scale = SIMD3(simd_length(matrix.columns.0.xyz), simd_length(matrix.columns.1.xyz), simd_length(matrix.columns.2.xyz))
+            if simd_determinant(matrix) < 0 { scale.x = -scale.x }
+            let rotation = simd_float3x3(columns: (matrix.columns.0.xyz / (abs(scale.x) < 0.000001 ? 0.000001 : scale.x),
+                matrix.columns.1.xyz / max(scale.y, 0.000001), matrix.columns.2.xyz / max(scale.z, 0.000001)))
+            return Keyframe(translation: matrix.columns.3.xyz, rotation: simd_quatf(rotation), scale: scale)
+        }
+        func blend(_ a: Keyframe, _ b: Keyframe, _ weight: Float) -> Keyframe {
+            Keyframe(translation: simd_mix(a.translation, b.translation, SIMD3(repeating: weight)),
+                rotation: simd_slerp(a.rotation, b.rotation, weight),
+                scale: simd_mix(a.scale, b.scale, SIMD3(repeating: weight)))
+        }
+        func matrix(_ key: Keyframe) -> simd_float4x4 {
+            var m = simd_float4x4(key.rotation)
+            m.columns.0 *= key.scale.x; m.columns.1 *= key.scale.y; m.columns.2 *= key.scale.z
+            m.columns.3 = SIMD4(key.translation, 1)
+            return m
+        }
+        for (clip, rate, weight, additive, initialProgress) in selections where weight > 0 && clip.tracks.count == bones.count {
+            let rawFrame = time * rate * (clip.frameRate ?? 30) + initialProgress * Double(clip.frameCount)
+            let frame = clip.isLooping ? (rawFrame.truncatingRemainder(dividingBy: Double(clip.frameCount)) + Double(clip.frameCount)).truncatingRemainder(dividingBy: Double(clip.frameCount))
+                : min(Double(clip.frameCount), max(0, rawFrame))
+            let index = Int(frame), fraction = Float(frame - Double(index))
+            for bone in bones.indices {
+                let track = clip.tracks[bone]
+                guard track.indices.contains(index) else { continue }
+                let sample = blend(track[index], track[min(index + 1, track.count - 1)], fraction)
+                if additive {
+                    let delta = pose(simd_inverse(bind[bone]) * matrix(sample))
+                    let identity = Keyframe(translation: .zero, rotation: simd_quatf(angle: 0, axis: SIMD3(0, 0, 1)), scale: SIMD3(repeating: 1))
+                    locals[bone] = locals[bone] * matrix(blend(identity, delta, weight))
+                } else {
+                    locals[bone] = matrix(blend(pose(locals[bone]), sample, weight))
+                }
+            }
+        }
+        for (index, offset) in boneOffsets where locals.indices.contains(index) {
+            locals[index].columns.3 += SIMD4(offset, 0)
+        }
+        return worldTransforms(locals)
+    }
+
+    private func worldTransforms(_ local: [simd_float4x4]) -> [simd_float4x4] {
+        var result: [Int: simd_float4x4] = [:]
+        func world(_ index: Int) -> simd_float4x4 {
+            if let cached = result[index] { return cached }
+            let transform = bones[index].parentIndex.map { world($0) * local[index] } ?? local[index]
+            result[index] = transform
+            return transform
+        }
+        return bones.indices.map(world)
+    }
+
+    func animatedPositions(at time: TimeInterval, layers: [SceneObjectAnimationLayer],
+        boneOffsets: [Int: SIMD3<Float>] = [:], settings: SceneRenderDebugSettings? = nil) -> [CGPoint] {
+        guard hasDecodedSkinning else { return vertices.map(\.position) }
+        let bind = bones.map(\.bindMatrix)
+        let animatedWorld = animatedBoneTransforms(at: time, layers: layers, boneOffsets: boneOffsets, settings: settings)
+        let bindWorld = worldTransforms(bind)
+        let skin = bones.indices.map { animatedWorld[$0] * simd_inverse(bindWorld[$0]) }
+        return vertices.map { vertex in
+            let rest = SIMD4(Float(vertex.position.x), Float(vertex.position.y), 0, 1)
+            var position = SIMD4<Float>.zero, weight: Float = 0
+            for (index, influence) in zip(vertex.boneIndices, vertex.boneWeights) where skin.indices.contains(index) && influence > 0 {
+                position += (skin[index] * rest) * Float(influence)
+                weight += Float(influence)
+            }
+            guard weight > 0 else { return vertex.position }
+            return CGPoint(x: CGFloat(position.x / weight), y: CGFloat(position.y / weight))
+        }
     }
 
     private static func decodePackedMDLV0023(_ data: Data, textureSize: CGSize)
@@ -1022,4 +1302,113 @@ private func clampDouble(_ value: Double, min minimum: Double, max maximum: Doub
 
 private func clampCGFloat(_ value: CGFloat, min minimum: CGFloat, max maximum: CGFloat) -> CGFloat {
     Swift.max(minimum, Swift.min(maximum, value))
+}
+
+private extension SIMD4 where Scalar == Float {
+    var xyz: SIMD3<Float> { SIMD3(x, y, z) }
+}
+
+/// Shares sampled bone matrices between all attachments for the current frame.
+final class ScenePuppetAttachmentPose {
+    let model: ScenePuppetModel
+    let layers: [SceneObjectAnimationLayer]
+    private var time: Double?
+    private var serial: UInt64?
+    private var matrices: [simd_float4x4] = []
+    private var runtimeIdentity: ObjectIdentifier?
+    init(model: ScenePuppetModel, layers: [SceneObjectAnimationLayer]) {
+        self.model = model; self.layers = layers
+    }
+    func matrix(bone: Int, at time: Double, settings: SceneRenderDebugSettings?) -> simd_float4x4? {
+        let serial = settings?.scriptRuntime?.nativeFrameSerial ?? 0
+        let identity = settings?.scriptRuntime.map(ObjectIdentifier.init)
+        if self.time != time || self.serial != serial || runtimeIdentity != identity {
+            runtimeIdentity = identity
+            matrices = model.animatedBoneTransforms(at: time, layers: layers, settings: settings)
+            self.time = time; self.serial = serial
+        }
+        return matrices.indices.contains(bone) ? matrices[bone] : nil
+    }
+}
+
+/// Adapter for the Workshop's nearest-bone drag script. It consumes only the
+/// authored drag constants; arbitrary SceneScript remains a separate feature.
+struct ScenePuppetDragInteraction {
+    let maximumDistance: Float
+    let maximumRadius: Float
+
+    static func decode(script: String?) -> ScenePuppetDragInteraction? {
+        guard let script, script.contains("setBoneTransform"), script.contains("getBoneCount"),
+            script.contains("cursorDown"), script.contains("cursorUp"),
+            script.contains("DRAG_MAX_DISTANCE"), script.contains("DRAG_MAX_RADIUS") else { return nil }
+        func constant(_ name: String) -> Float? {
+            let pattern = #"\b(?:const|let|var)\s+"# + name + #"\s*=\s*([0-9]+(?:\.[0-9]+)?)"#
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                let match = regex.firstMatch(in: script, range: NSRange(script.startIndex..., in: script)),
+                let range = Range(match.range(at: 1), in: script), let value = Float(script[range]), value.isFinite else { return nil }
+            return value
+        }
+        guard let distance = constant("DRAG_MAX_DISTANCE"), let radius = constant("DRAG_MAX_RADIUS") else { return nil }
+        return ScenePuppetDragInteraction(maximumDistance: max(0, distance), maximumRadius: max(0, radius))
+    }
+}
+
+struct ScenePuppetPhysicsState {
+    private var activeBone: Int?
+    private var dragStart = SIMD2<Float>.zero
+    private var dragOffset = SIMD2<Float>.zero
+    private var wasDown = false
+    private var lastTime: TimeInterval?
+    private var offsets: [Int: SIMD2<Float>] = [:]
+    private var velocities: [Int: SIMD2<Float>] = [:]
+
+    mutating func sample(model: ScenePuppetModel, interaction: ScenePuppetDragInteraction,
+        cursor: SIMD2<Float>, isDown: Bool, time: TimeInterval, worldScale: Float) -> [Int: SIMD3<Float>] {
+        if let lastTime, time < lastTime { self = ScenePuppetPhysicsState() }
+        let delta = min(1, max(0, time - (lastTime ?? time)))
+        lastTime = time
+        let scale = max(0.001, worldScale)
+        if isDown && !wasDown {
+            var closest = interaction.maximumRadius / scale
+            activeBone = nil
+            for bone in model.bones where bone.parentIndex == nil {
+                let position = SIMD2(Float(bone.translation.x), Float(bone.translation.y)) + (offsets[bone.index] ?? .zero)
+                let distance = simd_distance(cursor, position)
+                if distance < closest { closest = distance; activeBone = bone.index }
+            }
+            dragStart = cursor
+            dragOffset = activeBone.flatMap { offsets[$0] } ?? .zero
+        }
+        if isDown, let activeBone {
+            let displacement = cursor - dragStart
+            let distance = simd_length(displacement)
+            let limit = interaction.maximumDistance / scale
+            offsets[activeBone] = dragOffset + displacement * (distance > limit && distance > 0 ? limit / distance : 1)
+            velocities[activeBone] = .zero
+        } else {
+            activeBone = nil
+        }
+        wasDown = isDown
+        if delta > 0 {
+            let steps = max(1, Int(ceil(delta * 120)))
+            let step = Float(delta / Double(steps))
+            for index in Array(offsets.keys) where index != activeBone {
+                let metadata = model.bones[index].metadata.data(using: .utf8)
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                guard metadata["t"] as? Bool == true else { continue }
+                let mass = max(0.1, (metadata["m"] as? NSNumber)?.floatValue ?? 1)
+                let stiffness = max(0, (metadata["ts"] as? NSNumber)?.floatValue ?? 0)
+                let damping = max(0, (metadata["tf"] as? NSNumber)?.floatValue ?? 0)
+                var offset = offsets[index] ?? .zero, velocity = velocities[index] ?? .zero
+                for _ in 0..<steps {
+                    velocity += (-stiffness * offset - damping * velocity) / mass * step
+                    offset += velocity * step
+                }
+                if simd_length(offset) < 0.001 && simd_length(velocity) < 0.001 { offset = .zero; velocity = .zero }
+                offsets[index] = offset
+                velocities[index] = velocity
+            }
+        }
+        return offsets.mapValues { SIMD3($0.x, $0.y, 0) }
+    }
 }

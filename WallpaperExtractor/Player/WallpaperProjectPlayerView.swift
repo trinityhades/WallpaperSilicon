@@ -13,6 +13,7 @@ struct WallpaperProjectPlayerView: View {
     let forceMuted: Bool?
     let scriptRuntime: SceneScriptRuntime?
     let displayID: String?
+    @State private var showsSceneOptions = false
     @AppStorage("wallpaperPlayerMuted") private var muted = false
     @AppStorage("sceneRenderWallpaperSchemeColor") private var wallpaperSchemeColorRaw = "0.12 0.08 1.0"
     @AppStorage("sceneRenderWallpaperScaleMode") private var wallpaperScaleModeRaw =
@@ -59,13 +60,23 @@ struct WallpaperProjectPlayerView: View {
                         Image(systemName: effectiveMuted ? "speaker.slash" : "speaker.wave.2")
                     }
                     .help(effectiveMuted ? "Unmute" : "Mute")
+                    .accessibilityLabel(effectiveMuted ? "Unmute" : "Mute")
 
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([project.rootURL])
                     } label: {
                         Image(systemName: "folder")
                     }
-                    .help("Reveal Project")
+                    .help("Show in Finder")
+                    .accessibilityLabel("Show in Finder")
+
+                    if project.kind == .scene {
+                        Toggle(isOn: $showsSceneOptions) {
+                            Label("Options", systemImage: "slider.horizontal.3")
+                        }
+                        .toggleStyle(.button)
+                        .help("Adjust this wallpaper")
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -114,7 +125,8 @@ struct WallpaperProjectPlayerView: View {
                         muted: effectiveMuted,
                         showDebugUI: showChrome,
                         scriptRuntime: scriptRuntime,
-                        displayID: displayID
+                        displayID: displayID,
+                        showsOptions: $showsSceneOptions
                     )
                 case .preset:
                     WallpaperAlignedContent(
@@ -328,9 +340,9 @@ private struct WebWallpaperView: NSViewRepresentable {
                     var ny = (data.normalized && data.normalized.y) || 0;
                     var lx = (data.local && data.local.x) || 0;
                     var ly = (data.local && data.local.y) || 0;
-                    var scale = window.devicePixelRatio || 1;
-                    var cssX = lx / scale;
-                    var cssY = ly / scale;
+                    // Window points are CSS pixels, also on Retina displays.
+                    var cssX = lx;
+                    var cssY = ly;
                     var target = document.elementFromPoint(cssX, cssY) || document;
                     // Custom event for scripts that opt-in
                     try { window.dispatchEvent(new CustomEvent('desktoppointer', { detail: data })); } catch(e) {}
@@ -442,8 +454,9 @@ private struct WebWallpaperView: NSViewRepresentable {
             guard state.count >= 4 else { return }
             let normalizedX = state[0]
             let normalizedY = state[1]
-            let localX = (normalizedX + 1) * 0.5 * Double(screenRect.width)
-            let localY = (1 - normalizedY) * 0.5 * Double(screenRect.height)
+            // Already 0...1 from the top left corner.
+            let localX = normalizedX * Double(screenRect.width)
+            let localY = normalizedY * Double(screenRect.height)
             let jsonObject: [String: Any] = [
                 "normalized": ["x": normalizedX, "y": normalizedY],
                 "local": ["x": localX, "y": localY],

@@ -38,6 +38,15 @@ nonisolated struct WallpaperProject: Identifiable, Hashable, Sendable {
         ].joined(separator: "::")
     }
 
+    /// Identifies the wallpaper's saved settings. The desktop may play an extracted copy from
+    /// another folder, so this does not depend on where the files are.
+    var settingsKey: String {
+        if let projectJSONURL, let data = try? Data(contentsOf: projectJSONURL),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let id = root["workshopid"].map({ "\($0)" }), !id.isEmpty, id != "0" { return id }
+        return kind.rawValue + ":" + title
+    }
+
     var playableFileURL: URL? {
         guard let projectFile, !projectFile.isEmpty else { return nil }
         return rootURL.appendingPathComponentsSafe(projectFile)
@@ -51,6 +60,7 @@ nonisolated enum WallpaperProjectError: LocalizedError {
     case noScenePackage(URL)
     case missingPlayableFile(URL)
     case unsupportedProjectType(String)
+    case effectAsset(String)
 
     var errorDescription: String? {
         switch self {
@@ -64,6 +74,8 @@ nonisolated enum WallpaperProjectError: LocalizedError {
             return "No scene package was found in \(url.lastPathComponent)."
         case .missingPlayableFile(let url):
             return "The wallpaper file is missing: \(url.lastPathComponent)."
+        case .effectAsset(let title):
+            return "\(title) is a Wallpaper Engine effect asset, not a standalone wallpaper. It is used by wallpapers that include this effect."
         case .unsupportedProjectType(let type):
             return "Unsupported Wallpaper Engine project type: \(type)."
         }
@@ -84,6 +96,11 @@ nonisolated enum WallpaperProjectLoader {
             let metadata = try? JSONDecoder().decode(ProjectMetadata.self, from: data)
         else {
             throw WallpaperProjectError.unreadableProjectJSON(projectJSONURL)
+        }
+
+        if metadata.category?.lowercased() == "asset",
+            (metadata.file ?? "").replacingOccurrences(of: "\\", with: "/").lowercased().hasSuffix("/effect.json") {
+            throw WallpaperProjectError.effectAsset(metadata.title ?? folderURL.lastPathComponent)
         }
 
         // Detect legacy "preset"-style projects (many workshop items place

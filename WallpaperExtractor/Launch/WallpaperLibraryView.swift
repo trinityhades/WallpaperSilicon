@@ -1,298 +1,526 @@
 import AppKit
-import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct WallpaperLibraryView: View {
     @EnvironmentObject private var library: WallpaperLibraryModel
+    @EnvironmentObject private var router: AppRouter
+    @ObservedObject private var steam = SteamCMDManager.shared
+    @ObservedObject private var player = WallpaperDesktopPlayer.shared
     @State private var search = ""
-    @State private var kindFilter: WallpaperProjectKind?
-    @State private var showingImporter = false
-    @State private var actionError: String?
-    @State private var showingError = false
+    @State private var filter: Filter = .all
+    @AppStorage("WallpaperSilicon.librarySort") private var sort: LibrarySort = .title
+    @AppStorage("WallpaperSilicon.libraryShowsDetails") private var showsDetails = true
+    @State private var previewProject: WallpaperProject?
+    @State private var pendingDeletion: WallpaperRecord?
 
-    private var filteredWallpapers: [WallpaperRecord] {
-        library.wallpapers.filter { record in
-            let matchesSearch = search.isEmpty
-                || record.title.localizedCaseInsensitiveContains(search)
-                || (record.author?.localizedCaseInsensitiveContains(search) ?? false)
-            let matchesKind = kindFilter == nil || record.kind == kindFilter
-            return matchesSearch && matchesKind
+    private enum Filter: Hashable {
+        case all, favorites
+        case kind(WallpaperProjectKind)
+    }
+
+    enum LibrarySort: String, CaseIterable, Identifiable {
+        case title = "Title", newest = "Recently Added", recent = "Recently Played"
+        var id: String { rawValue }
+    }
+
+    private func matches(_ record: WallpaperRecord, _ filter: Filter) -> Bool {
+        switch filter {
+        case .all: return true
+        case .favorites: return record.isFavorite
+        case .kind(let kind): return record.kind == kind
         }
+    }
+
+    private var visibleWallpapers: [WallpaperRecord] {
+        library.wallpapers.filter { record in
+            matches(record, filter)
+                && (search.isEmpty || record.title.localizedCaseInsensitiveContains(search)
+                    || (record.author?.localizedCaseInsensitiveContains(search) ?? false))
+        }.sorted { lhs, rhs in
+            switch sort {
+            case .title: return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            case .newest: return lhs.dateAdded > rhs.dateAdded
+            case .recent: return (lhs.lastPlayedAt ?? .distantPast) > (rhs.lastPlayedAt ?? .distantPast)
+            }
+        }
+    }
+
+    private var selection: WallpaperRecord? {
+        library.wallpapers.first { $0.id == router.selectedWallpaperID }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            content
-        }
-        .fileImporter(
-            isPresented: $showingImporter,
-            allowedContentTypes: [.folder, .data],
-            allowsMultipleSelection: false
-        ) { result in
-            guard case .success(let urls) = result, let url = urls.first else {
-                if case .failure(let error) = result { present(error) }
-                return
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("Library")
+            .navigationSubtitle(library.wallpapers.isEmpty ? "" : "\(library.wallpapers.count) wallpapers")
+            .searchable(text: $search, placement: .toolbar, prompt: "Title or author")
+            .toolbar { toolbar }
+            .onChange(of: library.wallpapers.isEmpty, initial: true) { selectDefault() }
+            .inspector(isPresented: Binding(
+                get: { showsDetails && !library.wallpapers.isEmpty },
+                set: { showsDetails = $0 })) {
+                WallpaperInspector(
+                    record: selection,
+                    preview: preview,
+                    delete: { pendingDeletion = $0 })
+                    .inspectorColumnWidth(min: 260, ideal: 290, max: 360)
             }
-            Task {
-                do {
-                    try await library.importWallpaper(
-                        at: url,
-                        source: url.pathExtension.lowercased() == "pkg" ? .package : .localProject)
-                } catch {
-                    present(error)
-                }
-            }
-        }
-        .alert("Wallpaper Error", isPresented: $showingError) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(actionError ?? "Unknown error")
-        }
-    }
-
-    private var header: some View {
-        VStack(spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Your Wallpapers")
-                        .font(.largeTitle.bold())
-                    Text("Preview, personalize, and set wallpapers on each display.")
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if library.isLoading { ProgressView().controlSize(.small) }
-                Button {
-                    library.load()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                Button {
-                    showingImporter = true
-                } label: {
-                    Label("Import", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-            }
-
-            HStack(spacing: 10) {
-                TextField("Search wallpapers", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 360)
-                Picker("Type", selection: $kindFilter) {
-                    Text("All Types").tag(WallpaperProjectKind?.none)
-                    Text("Scene").tag(WallpaperProjectKind?.some(.scene))
-                    Text("Video").tag(WallpaperProjectKind?.some(.video))
-                    Text("Web").tag(WallpaperProjectKind?.some(.web))
-                    Text("Image").tag(WallpaperProjectKind?.some(.image))
-                }
-                .frame(width: 150)
-                Spacer()
-                Text("\(filteredWallpapers.count) wallpaper\(filteredWallpapers.count == 1 ? "" : "s")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(20)
-    }
-
-    @ViewBuilder
-    private var content: some View {
-        if let error = library.errorMessage, library.wallpapers.isEmpty {
-            ContentUnavailableView(
-                "Library Unavailable",
-                systemImage: "exclamationmark.triangle",
-                description: Text(error))
-        } else if filteredWallpapers.isEmpty {
-            ContentUnavailableView {
-                Label(search.isEmpty ? "Build Your Library" : "No Results", systemImage: "photo.on.rectangle.angled")
-            } description: {
-                Text(search.isEmpty
-                    ? "Import a project or open Discover to sync your Steam Workshop wallpapers."
-                    : "Try another title, author, or wallpaper type.")
-            } actions: {
-                if search.isEmpty {
-                    Button("Import Wallpaper") { showingImporter = true }
+            .sheet(item: $previewProject) { project in
+                VStack(spacing: 0) {
+                    WallpaperProjectPlayerView(project: project)
+                    Divider()
+                    HStack {
+                        Text("Preview").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Done") { previewProject = nil }.keyboardShortcut(.cancelAction)
+                        Button("Set as Wallpaper") {
+                            previewProject = nil
+                            if let selection { router.apply(selection) }
+                        }
                         .buttonStyle(.borderedProminent)
+                    }
+                    .padding(12)
                 }
+                .frame(minWidth: 860, idealWidth: 1000, minHeight: 580, idealHeight: 660)
+            }
+            .confirmationDialog(
+                "Move “\(pendingDeletion?.title ?? "")” to the Trash?",
+                isPresented: Binding(
+                    get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
+                presenting: pendingDeletion
+            ) { record in
+                Button("Move to Trash", role: .destructive) { delete(record) }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("If you’re still subscribed on Steam, the next sync downloads it again.")
+            }
+    }
+
+    // MARK: Toolbar
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Menu {
+                Picker("Sort By", selection: $sort) {
+                    ForEach(LibrarySort.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.inline)
+                Divider()
+                Button("Refresh Library") { refresh() }
+            } label: {
+                Label("Sort", systemImage: "arrow.up.arrow.down")
+            }
+            .help("Sort and refresh")
+
+            Menu {
+                Button("Import Folder or Package…", systemImage: "folder") { router.importWallpaper() }
+                Button("Add from Workshop Link…", systemImage: "link") { router.sheet = .addByLink }
+                Divider()
+                Button("Sync Subscriptions", systemImage: "arrow.triangle.2.circlepath") {
+                    router.syncSubscriptions()
+                }
+                .disabled(steam.isDownloading)
+            } label: {
+                Label("Add Wallpapers", systemImage: "plus")
+            }
+            .help("Add wallpapers")
+
+            Button { showsDetails.toggle() } label: {
+                Label("Details", systemImage: "sidebar.trailing")
+            }
+            .help(showsDetails ? "Hide details" : "Show details")
+            .disabled(library.wallpapers.isEmpty)
+        }
+    }
+
+    // MARK: Content
+
+    @ViewBuilder private var content: some View {
+        if library.isLoading && library.wallpapers.isEmpty {
+            ProgressView("Loading your wallpapers…")
+        } else if let error = library.errorMessage, library.wallpapers.isEmpty {
+            ContentUnavailableView {
+                Label("Your library couldn’t be opened", systemImage: "exclamationmark.triangle")
+            } description: { Text(error) } actions: { Button("Try Again") { refresh() } }
+        } else if library.wallpapers.isEmpty {
+            emptyLibrary
+        } else {
+            VStack(spacing: 0) {
+                filters
+                if visibleWallpapers.isEmpty { noMatches } else { grid }
+            }
+        }
+    }
+
+    private var emptyLibrary: some View {
+        ContentUnavailableView {
+            Label("Your library is empty", systemImage: "photo.on.rectangle.angled")
+        } description: {
+            Text("Bring in the wallpapers you’re subscribed to on Steam, or add ones already on this Mac.")
+        } actions: {
+            Button("Sync Steam Subscriptions") { router.syncSubscriptions() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(steam.isDownloading)
+            HStack {
+                Button("Browse the Workshop") { router.show(.discover) }
+                Button("Import from This Mac…") { router.importWallpaper() }
+            }
+        }
+    }
+
+    @ViewBuilder private var noMatches: some View {
+        if !search.isEmpty {
+            ContentUnavailableView {
+                Label("No results for “\(search)”", systemImage: "magnifyingglass")
+            } description: {
+                Text(filter == .all ? "Check the spelling or try another word." : "Only the chosen filter was searched.")
+            } actions: {
+                if filter != .all { Button("Search All Wallpapers") { filter = .all } }
             }
         } else {
+            ContentUnavailableView {
+                Label("No favorites yet", systemImage: "heart")
+            } description: {
+                Text("Click the heart on a wallpaper to keep it here.")
+            } actions: {
+                Button("Show All Wallpapers") { filter = .all }
+            }
+        }
+    }
+
+    private var filters: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                chip("All", .all)
+                chip("Favorites", .favorites, systemImage: "heart.fill")
+                ForEach([WallpaperProjectKind.scene, .video, .web, .image, .preset], id: \.self) { kind in
+                    if library.wallpapers.contains(where: { $0.kind == kind }) {
+                        chip(kind.pluralName, .kind(kind), systemImage: kind.systemImage)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+        }
+    }
+
+    private func chip(_ title: String, _ value: Filter, systemImage: String? = nil) -> some View {
+        FilterChip(
+            title: title, systemImage: systemImage,
+            count: library.wallpapers.count { matches($0, value) },
+            isSelected: filter == value
+        ) { filter = value }
+    }
+
+    private var grid: some View {
+        ScrollViewReader { proxy in
             ScrollView {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 250, maximum: 360), spacing: 18)],
-                    spacing: 18
-                ) {
-                    ForEach(filteredWallpapers) { record in
-                        WallpaperLibraryCard(record: record) { error in
-                            present(error)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170, maximum: 300), spacing: 14)], spacing: 18) {
+                    ForEach(visibleWallpapers) { record in
+                        WallpaperCard(
+                            record: record,
+                            isSelected: router.selectedWallpaperID == record.id,
+                            isOnDesktop: player.isShowing(record),
+                            select: { router.selectedWallpaperID = record.id },
+                            preview: { preview(record) })
+                            .contextMenu { menu(for: record) }
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 4)
+                .padding(.bottom, 20)
+            }
+            .onChange(of: router.selectedWallpaperID, initial: true) { _, id in
+                guard let id else { return }
+                proxy.scrollTo(id)
+            }
+        }
+    }
+
+    @ViewBuilder private func menu(for record: WallpaperRecord) -> some View {
+        Button("Set as Wallpaper", systemImage: "display") { router.apply(record) }
+        if NSScreen.screens.count > 1, player.isActive {
+            Menu("Set on One Display") {
+                ForEach(NSScreen.screens, id: \.self) { screen in
+                    Button(screen.localizedName) { router.apply(record, to: screen) }
+                }
+            }
+        }
+        Button("Preview", systemImage: "play.rectangle") { preview(record) }
+        Divider()
+        Button(record.isFavorite ? "Remove from Favorites" : "Add to Favorites",
+            systemImage: record.isFavorite ? "heart.slash" : "heart") {
+            library.setFavorite(record, value: !record.isFavorite)
+        }
+        if !library.playlists.isEmpty {
+            Menu("Add to Playlist") {
+                ForEach(library.playlists) { playlist in
+                    Button(playlist.name) {
+                        var updated = playlist
+                        updated.wallpaperIDs.append(record.id)
+                        library.save(updated)
+                        router.notify("Added to “\(playlist.name)”")
+                    }
+                    .disabled(playlist.wallpaperIDs.contains(record.id))
+                }
+            }
+        }
+        Divider()
+        if let id = record.workshopID,
+            let url = URL(string: "https://steamcommunity.com/sharedfiles/filedetails/?id=\(id)") {
+            Button("Open Workshop Page") { NSWorkspace.shared.open(url) }
+        }
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([record.rootURL]) }
+        if let packagePath = record.packagePath {
+            Button("Inspect Package") { router.packageToInspect = URL(fileURLWithPath: packagePath) }
+        }
+        if record.source == .steamWorkshop {
+            Divider()
+            Button("Move to Trash…", systemImage: "trash", role: .destructive) { pendingDeletion = record }
+        }
+    }
+
+    // MARK: Actions
+
+    /// Opens on the wallpaper that is playing, so the details panel starts with something useful.
+    private func selectDefault() {
+        guard selection == nil else { return }
+        router.selectedWallpaperID = (library.wallpapers.first(where: player.isShowing)
+            ?? visibleWallpapers.first)?.id
+    }
+
+    private func refresh() {
+        library.load(roots: steam.workshopContentRoots)
+    }
+
+    private func preview(_ record: WallpaperRecord) {
+        router.selectedWallpaperID = record.id
+        do { previewProject = try record.loadProject() } catch { router.present(error) }
+    }
+
+    private func delete(_ record: WallpaperRecord) {
+        do {
+            try steam.deleteWorkshopItem(at: record.rootURL)
+            if router.selectedWallpaperID == record.id { router.selectedWallpaperID = nil }
+            refresh()
+            router.notify("Moved “\(record.title)” to the Trash", symbol: "trash")
+        } catch {
+            router.present(error)
+        }
+    }
+}
+
+extension WallpaperDesktopPlayer {
+    func isShowing(_ record: WallpaperRecord) -> Bool {
+        guard isActive else { return false }
+        let assignments = WallpaperDisplayAssignments.shared
+        let paths = NSScreen.screens.map { assignments.projectPath(for: $0) }
+        if paths.contains(record.rootPath) { return true }
+        // Every display has its own wallpaper, so the default one is not on screen.
+        guard paths.contains(nil), let activeProject else { return false }
+        // A restored wallpaper may play from an extracted copy, so fall back to its name.
+        return activeProject.rootURL.path == record.rootPath
+            || (activeProject.title == record.title && activeProject.kind == record.kind)
+    }
+}
+
+private struct WallpaperCard: View {
+    let record: WallpaperRecord
+    let isSelected: Bool
+    let isOnDesktop: Bool
+    let select: () -> Void
+    let preview: () -> Void
+
+    @EnvironmentObject private var library: WallpaperLibraryModel
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: select) {
+            VStack(alignment: .leading, spacing: 8) {
+                WallpaperThumbnailView(url: record.previewURL, isAnimating: isHovering)
+                    .aspectRatio(16 / 10, contentMode: .fit)
+                    .overlay(alignment: .topLeading) {
+                        if isOnDesktop {
+                            Label("On desktop", systemImage: "display")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.brandPrimary, in: Capsule())
+                                .padding(8)
                         }
                     }
-                }
-                .padding(20)
-            }
-        }
-    }
-
-    private func present(_ error: Error) {
-        actionError = error.localizedDescription
-        showingError = true
-    }
-}
-
-private struct WallpaperLibraryCard: View {
-    let record: WallpaperRecord
-    let onError: (Error) -> Void
-    @EnvironmentObject private var library: WallpaperLibraryModel
-    @State private var showingPreview = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ZStack(alignment: .topTrailing) {
-                WallpaperThumbnailView(url: record.previewURL)
-                    .frame(height: 155)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                HStack(spacing: 6) {
-                    compatibilityBadge
-                    Button {
-                        library.setFavorite(record, value: !record.isFavorite)
-                    } label: {
-                        Image(systemName: record.isFavorite ? "heart.fill" : "heart")
-                            .symbolRenderingMode(.hierarchical)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(3)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 13)
+                            .strokeBorder(isSelected ? Color.brandPrimary : .clear, lineWidth: 2.5)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityLabel(record.isFavorite ? "Remove from Favorites" : "Add to Favorites")
-                }
-                .padding(8)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(record.title)
-                    .font(.headline)
-                    .lineLimit(1)
-                Text([record.author, record.kind.displayName].compactMap { $0 }.joined(separator: " · "))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(record.title).fontWeight(.medium).lineLimit(1)
+                    HStack(spacing: 4) {
+                        Image(systemName: record.kind.systemImage)
+                        Text(record.kind.displayName)
+                        if record.compatibility == .failed {
+                            Text("· Can’t be played").foregroundStyle(Color.brandHighlight)
+                        }
+                    }
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                }
+                .padding(.horizontal, 5)
             }
-
-            HStack {
-                Button("Preview") { showingPreview = true }
-                Spacer()
-                Button("Set Wallpaper") { setWallpaper() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(record.compatibility == .failed)
-            }
-            .controlSize(.small)
+            .contentShape(Rectangle())
         }
-        .padding(12)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(.separator.opacity(0.45), lineWidth: 1)
-        }
-        .contextMenu {
-            Button(record.isFavorite ? "Remove from Favorites" : "Add to Favorites") {
-                library.setFavorite(record, value: !record.isFavorite)
-            }
-            Button("Reveal in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([record.rootURL])
+        .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture(count: 2).onEnded(preview))
+        .overlay(alignment: .topTrailing) {
+            if isHovering || record.isFavorite {
+                Button { library.setFavorite(record, value: !record.isFavorite) } label: {
+                    Image(systemName: record.isFavorite ? "heart.fill" : "heart")
+                        .foregroundStyle(record.isFavorite ? Color.pink : .white)
+                        .frame(width: 28, height: 28)
+                        .background(.black.opacity(0.55), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(11)
+                .help(record.isFavorite ? "Remove from Favorites" : "Add to Favorites")
+                .accessibilityLabel(record.isFavorite ? "Remove from Favorites" : "Add to Favorites")
             }
         }
-        .sheet(isPresented: $showingPreview) {
-            if let project = try? record.loadProject() {
-                WallpaperProjectPlayerView(project: project)
-                    .frame(minWidth: 800, minHeight: 520)
-            } else {
-                ContentUnavailableView(
-                    "Preview Unavailable", systemImage: "exclamationmark.triangle",
-                    description: Text("The project could not be loaded."))
-                    .frame(width: 520, height: 320)
-            }
-        }
-    }
-
-    private var compatibilityBadge: some View {
-        Text(record.compatibility.title)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .background(compatibilityColor.opacity(0.88), in: Capsule())
-            .foregroundStyle(.white)
-            .help(record.compatibilityMessage ?? record.compatibility.title)
-    }
-
-    private var compatibilityColor: Color {
-        switch record.compatibility {
-        case .ready: return .green
-        case .degraded: return .orange
-        case .failed: return .red
-        }
-    }
-
-    private func setWallpaper() {
-        do {
-            let project = try record.loadProject()
-            WallpaperDesktopPlayer.shared.start(project: project)
-            library.markPlayed(record)
-        } catch {
-            onError(error)
-        }
+        .onHover { isHovering = $0 }
+        .help(record.title)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(record.title), \(record.kind.displayName)\(isOnDesktop ? ", on desktop" : "")")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
-private struct WallpaperThumbnailView: View {
-    let url: URL?
-    @State private var image: NSImage?
+private struct WallpaperInspector: View {
+    let record: WallpaperRecord?
+    let preview: (WallpaperRecord) -> Void
+    let delete: (WallpaperRecord) -> Void
+
+    @EnvironmentObject private var library: WallpaperLibraryModel
+    @EnvironmentObject private var router: AppRouter
+    @ObservedObject private var player = WallpaperDesktopPlayer.shared
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [.brandPrimary.opacity(0.35), .brandAccent.opacity(0.24), .black.opacity(0.35)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing)
-            if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .transition(.opacity)
-            } else {
-                Image(systemName: "sparkles.rectangle.stack")
-                    .font(.system(size: 38))
-                    .foregroundStyle(.white.opacity(0.75))
-            }
-        }
-        .clipped()
-        .task(id: url) {
-            guard let url else { return }
-            image = await WallpaperThumbnailLoader.shared.thumbnail(for: url)
+        if let record {
+            ScrollView { details(record).padding(16) }
+        } else {
+            ContentUnavailableView("No selection", systemImage: "rectangle.dashed",
+                description: Text("Click a wallpaper to see its details. Double-click to preview it."))
         }
     }
-}
 
-private actor WallpaperThumbnailLoader {
-    static let shared = WallpaperThumbnailLoader()
-    private let cache = NSCache<NSURL, NSImage>()
+    private func details(_ record: WallpaperRecord) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Button { preview(record) } label: {
+                WallpaperThumbnailView(url: record.previewURL, isAnimating: true)
+                    .aspectRatio(16 / 10, contentMode: .fit)
+                    .overlay {
+                        Image(systemName: "play.fill")
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(.black.opacity(0.5), in: Circle())
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+            .help("Preview")
+            .accessibilityLabel("Preview \(record.title)")
+            .id(record.id)
 
-    func thumbnail(for url: URL) -> NSImage? {
-        if let cached = cache.object(forKey: url as NSURL) { return cached }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-            let cgImage = CGImageSourceCreateThumbnailAtIndex(
-                source,
-                0,
-                [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 720,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceShouldCacheImmediately: false,
-                ] as CFDictionary)
-        else { return nil }
-        let image = NSImage(cgImage: cgImage, size: .zero)
-        cache.setObject(image, forKey: url as NSURL, cost: cgImage.bytesPerRow * cgImage.height)
-        cache.totalCostLimit = 96 * 1_024 * 1_024
-        return image
+            VStack(alignment: .leading, spacing: 4) {
+                Text(record.title).font(.title3.bold()).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text([record.author, record.kind.displayName].compactMap { $0 }.joined(separator: " · "))
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(spacing: 8) {
+                applyButton(record)
+                HStack(spacing: 8) {
+                    Button { preview(record) } label: {
+                        Label("Preview", systemImage: "play.rectangle").frame(maxWidth: .infinity)
+                    }
+                    Button { library.setFavorite(record, value: !record.isFavorite) } label: {
+                        Label(record.isFavorite ? "Favorited" : "Favorite",
+                            systemImage: record.isFavorite ? "heart.fill" : "heart")
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .controlSize(.large)
+
+            if player.isShowing(record) {
+                Button("Adjust Display & Playback…") { router.sheet = .displaySettings }
+                    .buttonStyle(.link)
+            }
+
+            if record.compatibility == .failed {
+                InlineMessage(
+                    record.compatibilityMessage ?? "This wallpaper can’t be played.", style: .warning)
+            } else if record.kind == .scene {
+                Text("Some scene effects may look different than on Windows. Preview it to check.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 6) {
+                row("Added", record.dateAdded.formatted(date: .abbreviated, time: .omitted))
+                if let played = record.lastPlayedAt {
+                    row("Last played", played.formatted(.relative(presentation: .named)))
+                }
+                row("Source", record.workshopID == nil ? "This Mac" : "Steam Workshop")
+            }
+            .font(.callout)
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([record.rootURL]) }
+                .buttonStyle(.link)
+            if let packagePath = record.packagePath {
+                Button("Inspect Package") { router.packageToInspect = URL(fileURLWithPath: packagePath) }
+                    .buttonStyle(.link)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func applyButton(_ record: WallpaperRecord) -> some View {
+        let screens = NSScreen.screens
+        if screens.count > 1, player.isActive {
+            Menu {
+                Button("All Displays") { router.apply(record) }
+                Divider()
+                ForEach(screens, id: \.self) { screen in
+                    Button("Only \(screen.localizedName)") { router.apply(record, to: screen) }
+                }
+            } label: {
+                Label("Set as Wallpaper", systemImage: "display").frame(maxWidth: .infinity)
+            } primaryAction: {
+                router.apply(record)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(record.compatibility == .failed)
+        } else {
+            Button { router.apply(record) } label: {
+                Label("Set as Wallpaper", systemImage: "display").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(record.compatibility == .failed)
+        }
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(.secondary)
+            Text(value)
+        }
     }
 }

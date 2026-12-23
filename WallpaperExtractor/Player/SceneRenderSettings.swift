@@ -234,6 +234,7 @@ struct SceneSceneSettings {
     let skylightColor: Color?
     private let bloomStrengthSource: SceneJSONValue?
     private let bloomThresholdSource: SceneJSONValue?
+    private let cameraParallaxEnabledSource: SceneJSONValue?
     private let cameraParallaxAmountSource: SceneJSONValue?
     private let cameraParallaxMouseInfluenceSource: SceneJSONValue?
     private let cameraShakeAmplitudeSource: SceneJSONValue?
@@ -265,6 +266,7 @@ struct SceneSceneSettings {
         skylightColor: Color? = nil,
         bloomStrengthSource: SceneJSONValue? = nil,
         bloomThresholdSource: SceneJSONValue? = nil,
+        cameraParallaxEnabledSource: SceneJSONValue? = nil,
         cameraParallaxAmountSource: SceneJSONValue? = nil,
         cameraParallaxMouseInfluenceSource: SceneJSONValue? = nil,
         cameraShakeAmplitudeSource: SceneJSONValue? = nil,
@@ -295,6 +297,7 @@ struct SceneSceneSettings {
         self.skylightColor = skylightColor
         self.bloomStrengthSource = bloomStrengthSource
         self.bloomThresholdSource = bloomThresholdSource
+        self.cameraParallaxEnabledSource = cameraParallaxEnabledSource
         self.cameraParallaxAmountSource = cameraParallaxAmountSource
         self.cameraParallaxMouseInfluenceSource = cameraParallaxMouseInfluenceSource
         self.cameraShakeAmplitudeSource = cameraShakeAmplitudeSource
@@ -305,14 +308,14 @@ struct SceneSceneSettings {
 
     init(general: SceneGeneral?) {
         bloomEnabled = general?.bloom ?? false
-        bloomStrength = general?.bloomstrength?.doubleValue ?? 0
-        bloomThreshold = general?.bloomthreshold?.doubleValue ?? 0
+        bloomStrength = general?.bloomstrength?.doubleValue ?? 2
+        bloomThreshold = general?.bloomthreshold?.doubleValue ?? 0.65
         bloomHdrFeather = general?.bloomhdrfeather?.doubleValue ?? 0
         bloomHdrIterations = Int(general?.bloomhdriterations?.doubleValue ?? 0)
         bloomHdrScatter = general?.bloomhdrscatter?.doubleValue ?? 0
         bloomHdrStrength = general?.bloomhdrstrength?.doubleValue ?? 0
         bloomHdrThreshold = general?.bloomhdrthreshold?.doubleValue ?? 0
-        cameraParallaxEnabled = general?.cameraparallax ?? false
+        cameraParallaxEnabled = general?.cameraparallax?.boolValue ?? false
         cameraParallaxAmount = general?.cameraparallaxamount?.doubleValue ?? 0
         cameraParallaxDelay = general?.cameraparallaxdelay?.doubleValue ?? 0
         cameraParallaxMouseInfluence = general?.cameraparallaxmouseinfluence?.doubleValue ?? 0
@@ -327,6 +330,7 @@ struct SceneSceneSettings {
         skylightColor = general?.skylightColor
         bloomStrengthSource = general?.bloomstrength
         bloomThresholdSource = general?.bloomthreshold
+        cameraParallaxEnabledSource = general?.cameraparallax
         cameraParallaxAmountSource = general?.cameraparallaxamount
         cameraParallaxMouseInfluenceSource = general?.cameraparallaxmouseinfluence
         cameraShakeAmplitudeSource = general?.camerashakeamplitude
@@ -362,29 +366,29 @@ struct SceneSceneSettings {
         return CGSize(width: x, height: y)
     }
 
-    func parallaxOffset(
-        for layer: SceneRenderLayer,
-        canvasSize: CGSize,
-        at time: TimeInterval,
-        settings: SceneRenderDebugSettings
-    ) -> CGSize {
-        guard cameraParallaxEnabled, cameraParallaxAmount > 0 else { return .zero }
-        let pointer = sceneNormalizedPointerPosition()
-        let influence = max(
-            0,
-            cameraParallaxMouseInfluenceSource?.sampledDouble(at: time, settings: settings)
-                ?? cameraParallaxMouseInfluence)
-        let amount = max(
-            0,
-            cameraParallaxAmountSource?.sampledDouble(at: time, settings: settings)
-                ?? cameraParallaxAmount)
-        let depth = layer.parallaxDepth
-        let cursorScale = max(0, settings.cursorParallaxStrength)
-        let width = canvasSize.width * 0.012 * amount * influence * depth.width * cursorScale
-        let height = canvasSize.height * 0.012 * amount * influence * depth.height * cursorScale
-        return CGSize(
-            width: -pointer.x * width,
-            height: -pointer.y * height)
+    func isParallaxEnabled(at time: TimeInterval, settings: SceneRenderDebugSettings) -> Bool {
+        cameraParallaxEnabledSource?.sampledDouble(at: time, settings: settings)
+            .map { $0 != 0 } ?? cameraParallaxEnabled
+    }
+
+    /// Where the camera leans, following the pointer by the authored mouse influence.
+    /// A negative influence leans away from the pointer.
+    func parallaxDisplacement(at time: TimeInterval, settings: SceneRenderDebugSettings,
+        pointerPosition: CGPoint) -> CGPoint {
+        guard isParallaxEnabled(at: time, settings: settings) else { return .zero }
+        let influence = (cameraParallaxMouseInfluenceSource?.sampledDouble(at: time, settings: settings)
+            ?? cameraParallaxMouseInfluence) * max(0, settings.cursorParallaxStrength)
+        return CGPoint(x: pointerPosition.x * influence, y: pointerPosition.y * influence)
+    }
+
+    /// Canvas offset (y down) of something at the given parallax depth.
+    func parallaxOffset(depth: CGSize, canvasSize: CGSize, at time: TimeInterval,
+        settings: SceneRenderDebugSettings, displacement: CGPoint) -> CGSize {
+        guard displacement != .zero, depth != .zero else { return .zero }
+        let amount = 0.5 * (cameraParallaxAmountSource?.sampledDouble(at: time, settings: settings)
+            ?? cameraParallaxAmount)
+        return CGSize(width: -displacement.x * amount * canvasSize.width * depth.width,
+            height: displacement.y * amount * canvasSize.height * depth.height)
     }
 
     func bloomParameters(
@@ -405,13 +409,10 @@ struct SceneSceneSettings {
         let opacity = clamp((currentBloomStrength * 0.12) * (1 - threshold * 0.65), 0.02, 0.55)
         return (blurRadius, opacity)
     }
+
+    func bloomShaderParameters(at time: TimeInterval, settings: SceneRenderDebugSettings) -> SIMD2<Float> {
+        SIMD2(Float(max(0, bloomStrengthSource?.sampledDouble(at: time, settings: settings) ?? bloomStrength)),
+            Float(clamp(bloomThresholdSource?.sampledDouble(at: time, settings: settings) ?? bloomThreshold, 0, 1)))
+    }
 }
 
-private func sceneNormalizedPointerPosition() -> CGPoint {
-    let location = NSEvent.mouseLocation
-    let screen = NSScreen.screens.first { $0.frame.contains(location) } ?? NSScreen.main
-    let frame = screen?.frame ?? CGRect(x: 0, y: 0, width: 1, height: 1)
-    let x = ((location.x - frame.minX) / max(frame.width, 1)) * 2 - 1
-    let y = ((location.y - frame.minY) / max(frame.height, 1)) * 2 - 1
-    return CGPoint(x: x, y: y)
-}

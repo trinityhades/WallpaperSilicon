@@ -1,142 +1,24 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
-struct DesktopWallpaperSettingsView: View {
-    @Binding var isPresented: Bool
+/// Everything about how the current wallpaper is shown, for all displays or for one.
+/// The main window shows it as a sheet, the menu-bar panel as a page of its own.
+struct DisplaySettingsView: View {
+    enum Style { case sheet, panel }
 
-    var body: some View {
-        DesktopWallpaperControlPanel(placement: .sheet) {
-            isPresented = false
-        }
-        .padding(16)
-        .frame(minWidth: 430, idealWidth: 460)
-    }
-}
-
-struct DesktopWallpaperMenuBarView: View {
+    let style: Style
+    let close: () -> Void
+    @ObservedObject private var library = WallpaperLibraryModel.shared
+    private let router = AppRouter.shared
     @ObservedObject private var desktopPlayer = WallpaperDesktopPlayer.shared
-    @ObservedObject private var playlistPlayback = PlaylistPlaybackCoordinator.shared
-    @AppStorage("wallpaperPlayerMuted") private var muted = false
+    @ObservedObject private var runtime = WallpaperDesktopPlayer.shared.sceneScriptRuntime
 
-    var body: some View {
-        VStack(spacing: 10) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Wallpaper Silicon")
-                        .font(.headline)
-                    Text(desktopPlayer.activeProject?.title ?? "No wallpaper is active")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Circle()
-                    .fill(desktopPlayer.isActive ? Color.green : Color.secondary)
-                    .frame(width: 9, height: 9)
-            }
-
-            HStack(spacing: 8) {
-                Button { playlistPlayback.previous() } label: {
-                    Image(systemName: "backward.fill")
-                }
-                .disabled(playlistPlayback.activePlaylistID == nil)
-                Button { playlistPlayback.next() } label: {
-                    Image(systemName: "forward.fill")
-                }
-                .disabled(playlistPlayback.activePlaylistID == nil)
-                Button { muted.toggle() } label: {
-                    Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                }
-                Spacer()
-                Button(desktopPlayer.isActive ? "Stop" : "Open Library") {
-                    if desktopPlayer.isActive {
-                        desktopPlayer.stop()
-                    } else {
-                        openMainWindow()
-                    }
-                }
-                if desktopPlayer.isActive {
-                    Button("Open Library") { openMainWindow() }
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Divider()
-
-            DesktopWallpaperControlPanel(placement: .menuBar) {
-                openMainWindow()
-            }
-        }
-        .padding(8)
-        .frame(width: 360)
-    }
-
-    private func openMainWindow() {
-        NSApp.activate(ignoringOtherApps: true)
-        NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
-    }
-}
-
-private struct DesktopWallpaperControlPanel: View {
-    enum Placement {
-        case sheet
-        case menuBar
-    }
-
-    let placement: Placement
-    let primaryAction: () -> Void
-
-    @State private var selectedScreenIndex: Int? = nil // nil == Both/Mirrored
-
-    private var selectedDisplayID: String? {
-        guard let idx = selectedScreenIndex, idx >= 0, idx < NSScreen.screens.count else { return nil }
-        return WallpaperDisplayAssignments.shared.id(for: NSScreen.screens[idx])
-    }
-
-    private func colorBindingFromStringBinding(_ b: Binding<String>) -> Binding<Color> {
-        Binding(
-            get: { desktopSceneColor(from: b.wrappedValue) },
-            set: { new in b.wrappedValue = desktopSceneColorString(from: new) }
-        )
-    }
-
-    private func boolBindingForSelected(_ key: String, global: Binding<Bool>) -> Binding<Bool> {
-        Binding(
-            get: { selectedDisplayID.flatMap { WallpaperDisplaySettings.shared.bool(forKey: key, displayID: $0) } ?? global.wrappedValue },
-            set: { new in
-                if let id = selectedDisplayID {
-                    WallpaperDisplaySettings.shared.setBool(new, forKey: key, displayID: id)
-                } else {
-                    global.wrappedValue = new
-                }
-            })
-    }
-
-    private func doubleBindingForSelected(_ key: String, global: Binding<Double>) -> Binding<Double> {
-        Binding(
-            get: { selectedDisplayID.flatMap { WallpaperDisplaySettings.shared.double(forKey: key, displayID: $0) } ?? global.wrappedValue },
-            set: { new in
-                if let id = selectedDisplayID {
-                    WallpaperDisplaySettings.shared.setDouble(new, forKey: key, displayID: id)
-                } else {
-                    global.wrappedValue = new
-                }
-            })
-    }
-
-    private func stringBindingForSelected(_ key: String, global: Binding<String>) -> Binding<String> {
-        Binding(
-            get: { selectedDisplayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: key, displayID: $0) } ?? global.wrappedValue },
-            set: { new in
-                if let id = selectedDisplayID {
-                    WallpaperDisplaySettings.shared.setString(new, forKey: key, displayID: id)
-                } else {
-                    global.wrappedValue = new
-                }
-            })
-    }
+    /// Nil edits the settings every display shares.
+    @State private var selectedDisplayID: String?
+    /// Per-display values live in UserDefaults, so views are told when one changes.
+    @State private var revision = 0
+    @State private var showsWallpaperPicker = false
+    @State private var pickerSearch = ""
 
     @AppStorage("sceneRenderShowBaseContent") private var showBaseContent = true
     @AppStorage("sceneRenderShowEffectOverlays") private var showEffectOverlays = true
@@ -160,342 +42,294 @@ private struct DesktopWallpaperControlPanel: View {
     @AppStorage("sceneRenderTextureSelectionMode") private var textureSelectionModeRaw =
         SceneTextureSelectionMode.automatic.rawValue
 
-    @ObservedObject private var desktopPlayer = WallpaperDesktopPlayer.shared
-    @ObservedObject private var sceneScriptRuntime: SceneScriptRuntime
-    @ObservedObject private var playbackPolicy = WallpaperPlaybackPolicyController.shared
-    @StateObject private var steamManager = SteamCMDManager()
-    @State private var showAssignPopover = false
-    @EnvironmentObject private var extractor: PackageExtractor
+    init(style: Style, close: @escaping () -> Void) {
+        self.style = style
+        self.close = close
+    }
 
-    init(placement: Placement, primaryAction: @escaping () -> Void) {
-        self.placement = placement
-        self.primaryAction = primaryAction
-        _sceneScriptRuntime = ObservedObject(
-            wrappedValue: WallpaperDesktopPlayer.shared.sceneScriptRuntime)
+    private var selectedScreen: NSScreen? {
+        NSScreen.screens.first { WallpaperDisplayAssignments.shared.id(for: $0) == selectedDisplayID }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-
-            ScrollView {
-                generalSettings
-                    .padding(.top, 8)
-                    .padding(.horizontal, 2)
-            }
-            .frame(minHeight: placement == .menuBar ? 520 : 560)
-        }
-        // Assign popover presented from the Assign button in the header.
-    }
-
-    private var generalSettings: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if placement == .sheet {
-                Text("These controls apply to Set Wallpaper mode. Scene sidebar, Layer Lab, and Hover Inspector are always hidden on the desktop wallpaper.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Picker("Performance", selection: $playbackPolicy.policy) {
-                    ForEach(WallpaperPerformancePolicy.allCases) { policy in
-                        Text(policy.title).tag(policy)
+        VStack(spacing: 0) {
+            if style == .panel { panelHeader }
+            if NSScreen.screens.count > 1 {
+                Picker("Display", selection: $selectedDisplayID) {
+                    Text("All Displays").tag(String?.none)
+                    ForEach(NSScreen.screens, id: \.self) { screen in
+                        Text(screen.localizedName)
+                            .tag(Optional(WallpaperDisplayAssignments.shared.id(for: screen)))
                     }
                 }
                 .pickerStyle(.segmented)
-                Text(playbackPolicy.policy.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(playbackPolicy.budget.isSuspended
-                    ? "Playback is paused while the display is unavailable."
-                    : "Current target: \(playbackPolicy.budget.framesPerSecond) fps at \(Int(playbackPolicy.budget.resolutionScale * 100))% effect resolution")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                .labelsHidden()
+                .padding([.horizontal, .top], 16)
             }
-
-            Divider()
-
-            SceneWallpaperPropertiesSection(
-                schemeColor: colorBindingFromStringBinding(stringBindingForSelected("sceneRenderWallpaperSchemeColor", global: $wallpaperSchemeColorRaw)),
-                playbackSpeed: doubleBindingForSelected("sceneRenderPlaybackSpeed", global: $playbackSpeed),
-                scaleMode: Binding(
-                    get: {
-                        let raw = selectedDisplayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperScaleMode", displayID: $0) } ?? wallpaperScaleModeRaw
-                        return (SceneWallpaperScaleMode(rawValue: raw) ?? .cover).normalizedForDisplay
-                    },
-                    set: { (new: SceneWallpaperScaleMode) in
-                        if let id = selectedDisplayID {
-                            WallpaperDisplaySettings.shared.setString(new.rawValue, forKey: "sceneRenderWallpaperScaleMode", displayID: id)
-                        } else {
-                                wallpaperScaleModeRaw = new.rawValue
-                        }
-                    }),
-                position: doubleBindingForSelected("sceneRenderWallpaperPosition", global: $wallpaperPosition),
-                flipHorizontally: boolBindingForSelected("sceneRenderWallpaperFlipHorizontally", global: $wallpaperFlipHorizontally),
-                imageFilter: Binding(
-                    get: {
-                        let raw = selectedDisplayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperImageFilter", displayID: $0) } ?? wallpaperImageFilterRaw
-                        return SceneWallpaperImageFilter(rawValue: raw) ?? .none
-                    },
-                    set: { (new: SceneWallpaperImageFilter) in
-                        if let id = selectedDisplayID {
-                            WallpaperDisplaySettings.shared.setString(new.rawValue, forKey: "sceneRenderWallpaperImageFilter", displayID: id)
-                        } else {
-                            wallpaperImageFilterRaw = new.rawValue
-                        }
-                    }),
-                showColorOptions: boolBindingForSelected("sceneRenderWallpaperShowColorOptions", global: $wallpaperShowColorOptions),
-                runtime: sceneScriptRuntime)
-
-            Divider()
-
-            DisclosureGroup("Advanced Renderer Controls") {
-                VStack(alignment: .leading, spacing: 12) {
-                    Picker("Texture", selection: Binding(
-                        get: {
-                            let raw = selectedDisplayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderTextureSelectionMode", displayID: $0) } ?? textureSelectionModeRaw
-                            return SceneTextureSelectionMode(rawValue: raw) ?? .automatic
-                        },
-                        set: { (new: SceneTextureSelectionMode) in
-                            if let id = selectedDisplayID {
-                                WallpaperDisplaySettings.shared.setString(new.rawValue, forKey: "sceneRenderTextureSelectionMode", displayID: id)
-                            } else {
-                                textureSelectionModeRaw = new.rawValue
-                            }
-                        })) {
-                        ForEach(SceneTextureSelectionMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.menu)
-
-                SceneDebugSliderRow(
-                    title: "Overlay strength",
-                    value: doubleBindingForSelected("sceneRenderOverlayStrength", global: $overlayStrength),
-                    range: 0...1,
-                    format: "%.2f")
-
-                SceneDebugSliderRow(
-                    title: "Ray blur",
-                    value: doubleBindingForSelected("sceneRenderRayBlur", global: $rayBlur),
-                    range: 0...1,
-                    format: "%.2f")
-
-                SceneDebugSliderRow(
-                    title: "Cursor parallax",
-                    value: doubleBindingForSelected("sceneRenderCursorParallaxStrength", global: $cursorParallaxStrength),
-                    range: 0...2,
-                    format: "%.2f")
-
-                SceneDebugSliderRow(
-                    title: "Color adjustments",
-                    value: doubleBindingForSelected("sceneRenderColorAdjustmentStrength", global: $colorAdjustmentStrength),
-                    range: 0...1,
-                    format: "%.2f")
-
-                SceneDebugSliderRow(
-                    title: "Text size",
-                    value: doubleBindingForSelected("sceneRenderTextScale", global: $textScale),
-                    range: 0.5...3,
-                    format: "%.2f")
-
-                SceneDebugSliderRow(
-                    title: "FPS cap",
-                    value: doubleBindingForSelected("sceneRenderWallpaperFPS", global: $wallpaperFPS),
-                    range: 12...60,
-                    format: "%.0f")
-                }
-                .padding(.top, 8)
+            Form {
+                // The panel already shows the wallpaper and performance on its first page.
+                if style == .sheet { wallpaperSection }
+                propertiesSection
+                layoutSection
+                appearanceSection
+                if style == .sheet { Section("Performance") { PerformancePicker() } }
+                if isScene { advancedSection }
             }
-
+            .formStyle(.grouped)
+            .environment(\.editsColorsInline, style == .panel)
+            .id(revision)
             Divider()
-
             HStack {
-                Button {
-                    self.resetSettings()
-                } label: {
-                    Label("Reset", systemImage: "arrow.counterclockwise")
+                Button(selectedDisplayID == nil ? "Reset to Defaults" : "Use Shared Settings", action: reset)
+                    .help("Resets layout, appearance and rendering")
+                Spacer()
+                if style == .sheet {
+                    Button("Done", action: close)
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: style == .sheet ? 520 : nil, height: style == .sheet ? 640 : 520)
+        .sheet(isPresented: $showsWallpaperPicker) { wallpaperPicker }
+    }
+
+    private var isScene: Bool {
+        guard let kind = currentWallpaper?.kind else { return true }
+        return kind == .scene || kind == .preset
+    }
+
+    private var panelHeader: some View {
+        HStack(spacing: 10) {
+            Button(action: close) { Image(systemName: "chevron.left").frame(width: 18) }
+                .help("Back")
+                .accessibilityLabel("Back")
+                .keyboardShortcut(.cancelAction)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Adjust").font(.headline)
+                Text(currentWallpaper?.title ?? "No wallpaper playing")
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding([.horizontal, .top], 14)
+        .padding(.bottom, 4)
+    }
+
+    // MARK: Sections
+
+    @ViewBuilder private var wallpaperSection: some View {
+        Section {
+            HStack(spacing: 12) {
+                WallpaperThumbnailView(url: currentWallpaper?.previewURL)
+                    .frame(width: 80, height: 50)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(currentWallpaper?.title ?? "No wallpaper").fontWeight(.medium).lineLimit(1)
+                    if let selectedScreen {
+                        Text(hasOwnWallpaper ? "Only on \(selectedScreen.localizedName)" : "Same as other displays")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text(currentWallpaper?.kind.displayName ?? "Choose one from your library.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
-                if placement == .menuBar {
-                    Button {
-                        primaryAction()
-                    } label: {
-                        Label("Open App", systemImage: "macwindow")
-                    }
+                if hasOwnWallpaper {
+                    Button("Match Others", action: clearAssignment)
                 }
-                Button(role: .destructive) {
-                    desktopPlayer.stop()
-                } label: {
-                    Label("Stop", systemImage: "stop.circle")
-                }
-                .disabled(!desktopPlayer.isActive)
+                Button("Choose…") { showsWallpaperPicker = true }
+                    .disabled(selectedScreen != nil && !desktopPlayer.isActive)
             }
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 10) {
-            Image(systemName: desktopPlayer.isActive ? "display" : "display.trianglebadge.exclamationmark")
-                .font(.system(size: 20, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(desktopPlayer.isActive ? .green : .secondary)
-                .frame(width: 28, height: 28)
-
-            VStack(alignment: .leading, spacing: 6) {
-                // Monitor selector: "Both" (nil) + one button per physical screen
-                HStack(spacing: 8) {
-                    Button(action: {
-                        print("[DesktopWallpaperSettings] selectedScreenIndex -> nil (Both)")
-                        selectedScreenIndex = nil
-                    }) {
-                        Text("Both")
-                            .font(.subheadline)
-                            .padding(6)
-                            .background(selectedScreenIndex == nil ? Color.accentColor.opacity(0.14) : Color.clear)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(BorderlessButtonStyle())
-                    .contentShape(Rectangle())
-
-                    ForEach(Array(NSScreen.screens.enumerated()), id: \.0) { idx, screen in
-                        let title = "Display \(idx + 1)"
-                        Button(action: {
-                            print("[DesktopWallpaperSettings] selectedScreenIndex -> \(idx) for screen id=\(WallpaperDisplayAssignments.shared.id(for: screen))")
-                            selectedScreenIndex = idx
-                        }) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(title)
-                                    .font(.subheadline)
-                                Text("\(Int(screen.frame.width))×\(Int(screen.frame.height))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(6)
-                            .background(selectedScreenIndex == idx ? Color.accentColor.opacity(0.14) : Color.clear)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                        }
-                        .buttonStyle(BorderlessButtonStyle())
-                        .contentShape(Rectangle())
-                    }
-                }
-
-                Text(statusText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+    private var layoutSection: some View {
+        Section("Layout") {
+            Picker(selection: scaleMode) {
+                ForEach(SceneWallpaperScaleMode.allCases) { Text($0.title).tag($0) }
+            } label: {
+                Text("Fit")
+                Text(scaleMode.wrappedValue.detail)
             }
-
-            // Debug: show current assignments for quick verification
-            HStack(spacing: 8) {
-                Text("Assignments:")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                let assigns = WallpaperDisplayAssignments.shared.allAssignments()
-                if assigns.isEmpty {
-                    Text("(none)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(Array(assigns.keys), id: \.self) { key in
-                                Text("\(key)")
-                                    .font(.caption2)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
-                                    .background(Color.brandSurface(ColorScheme.light).opacity(0.6))
-                                    .cornerRadius(6)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: 420)
-                }
-
-                // Assign button should be visible in both sheet and menu-bar placements.
-                if placement == .menuBar {
-                    Button(action: {
-                        print("[DesktopWallpaperSettings] Assign (menu) tapped; selectedScreenIndex=\(String(describing: selectedScreenIndex))")
-                        showAssignPopover.toggle()
-                    }) {
-                        Image(systemName: "tray.and.arrow.down")
-                            .font(.subheadline)
-                            .padding(6)
-                            .background(selectedDisplayID == nil ? Color.clear : Color.accentColor.opacity(0.14))
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(BorderlessButtonStyle())
-                    .disabled(selectedDisplayID == nil)
-                    .contentShape(Rectangle())
-                    .popover(isPresented: $showAssignPopover, arrowEdge: .bottom) {
-                        let screenToAssign: NSScreen? = {
-                            guard let idx = selectedScreenIndex, idx >= 0, idx < NSScreen.screens.count else { return nil }
-                            return NSScreen.screens[idx]
-                        }()
-                        let popoverSize = placement == .menuBar ? CGSize(width: 520, height: 420) : CGSize(width: 760, height: 520)
-                        WorkshopManagerView(
-                            steamManager: steamManager,
-                            compact: true,
-                            onClose: { showAssignPopover = false },
-                            assignScreen: screenToAssign
-                        )
-                        .environmentObject(extractor)
-                        .frame(width: popoverSize.width, height: popoverSize.height)
-                    }
-                }
+            slider("Horizontal position", double("sceneRenderWallpaperPosition", $wallpaperPosition), 0...100) {
+                "\(Int($0))%"
             }
-            Spacer()
+            Toggle("Flip horizontally", isOn: bool("sceneRenderWallpaperFlipHorizontally", $wallpaperFlipHorizontally))
+        }
+    }
 
-            if placement == .sheet {
-                HStack(spacing: 8) {
-                    Button(action: {
-                        print("[DesktopWallpaperSettings] Assign button tapped; selectedScreenIndex=\(String(describing: selectedScreenIndex))")
-                        showAssignPopover.toggle()
-                    }) {
-                        Label("Assign", systemImage: "tray.and.arrow.down")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(selectedDisplayID == nil)
-                    .popover(isPresented: $showAssignPopover, arrowEdge: .bottom) {
-                        // Compute the actual NSScreen to assign (nil shouldn't happen because button is disabled)
-                        let screenToAssign: NSScreen? = {
-                            guard let idx = selectedScreenIndex, idx >= 0, idx < NSScreen.screens.count else { return nil }
-                            return NSScreen.screens[idx]
-                        }()
-                        let popoverSize = placement == .menuBar ? CGSize(width: 520, height: 420) : CGSize(width: 760, height: 520)
-                        WorkshopManagerView(
-                            steamManager: steamManager,
-                            compact: true,
-                            onClose: { showAssignPopover = false },
-                            assignScreen: screenToAssign
-                        )
-                        .environmentObject(extractor)
-                        .frame(width: popoverSize.width, height: popoverSize.height)
-                    }
+    private var appearanceSection: some View {
+        Section("Appearance") {
+            Picker("Filter", selection: Binding(
+                get: {
+                    SceneWallpaperImageFilter(rawValue: string(
+                        "sceneRenderWallpaperImageFilter", $wallpaperImageFilterRaw).wrappedValue) ?? .none
+                },
+                set: { string("sceneRenderWallpaperImageFilter", $wallpaperImageFilterRaw).wrappedValue = $0.rawValue }
+            )) {
+                ForEach(SceneWallpaperImageFilter.allCases) { Text($0.title).tag($0) }
+            }
+            slider("Speed", double("sceneRenderPlaybackSpeed", $playbackSpeed), 0...3) {
+                $0.formatted(.number.precision(.fractionLength(0...2))) + "×"
+            }
+            SettingColorRow(title: "Scheme color", color: Binding(
+                get: {
+                    desktopSceneColor(from: string(
+                        "sceneRenderWallpaperSchemeColor", $wallpaperSchemeColorRaw).wrappedValue)
+                },
+                set: {
+                    string("sceneRenderWallpaperSchemeColor", $wallpaperSchemeColorRaw).wrappedValue =
+                        desktopSceneColorString(from: $0)
+                }))
+            Toggle("Tint with this color", isOn: bool("sceneRenderWallpaperShowColorOptions", $wallpaperShowColorOptions))
+        }
+    }
 
-                    Button("Done", action: primaryAction)
+    @ViewBuilder private var propertiesSection: some View {
+        let controls = runtime.controls.filter { $0.id == "project-user-properties" }
+        if !controls.isEmpty {
+            Section {
+                ForEach(controls) { control in
+                    ForEach(control.properties.filter { $0.isVisible(runtime: runtime) }) { property in
+                        SceneScriptPropertyControl(groupID: control.id, property: property, runtime: runtime)
+                    }
                 }
-                .controlSize(.small)
+            } header: {
+                HStack {
+                    Text("This wallpaper’s own options")
+                    Spacer()
+                    Button("Reset") { runtime.resetControlValues() }
+                        .buttonStyle(.link)
+                        .font(.callout)
+                        .help("Put these back to what the wallpaper’s author chose")
+                }
             }
         }
     }
 
-    // Note: assignment UI shown via popover from the Assign button in header.
-
-    private var statusText: String {
-        guard desktopPlayer.isActive else {
-            return "No wallpaper is currently active"
+    private var advancedSection: some View {
+        Section {
+            DisclosureGroup("Scene rendering") {
+                Picker("Textures", selection: Binding(
+                    get: {
+                        SceneTextureSelectionMode(rawValue: string(
+                            "sceneRenderTextureSelectionMode", $textureSelectionModeRaw).wrappedValue) ?? .automatic
+                    },
+                    set: { string("sceneRenderTextureSelectionMode", $textureSelectionModeRaw).wrappedValue = $0.rawValue }
+                )) {
+                    ForEach(SceneTextureSelectionMode.allCases) { Text($0.title).tag($0) }
+                }
+                slider("Frame rate limit", double("sceneRenderWallpaperFPS", $wallpaperFPS), 12...60) {
+                    "\(Int($0)) fps"
+                }
+                slider("Effect strength", double("sceneRenderOverlayStrength", $overlayStrength), 0...1, percent)
+                slider("Light ray blur", double("sceneRenderRayBlur", $rayBlur), 0...1, percent)
+                slider("Cursor movement",
+                    double("sceneRenderCursorParallaxStrength", $cursorParallaxStrength), 0...2, percent)
+                slider("Color adjustment",
+                    double("sceneRenderColorAdjustmentStrength", $colorAdjustmentStrength), 0...1, percent)
+                slider("Text size", double("sceneRenderTextScale", $textScale), 0.5...3, percent)
+            }
         }
-        guard let project = desktopPlayer.activeProject else {
-            return "Wallpaper is active"
-        }
-        return "\(project.title) · \(project.kind.displayName)"
     }
 
-    private func resetSettings() {
+    private var wallpaperPicker: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(selectedScreen.map { "Choose for \($0.localizedName)" } ?? "Choose a wallpaper")
+                    .font(.title3.bold())
+                Spacer()
+                TextField("Search", text: $pickerSearch).textFieldStyle(.roundedBorder).frame(width: 200)
+            }
+            .padding(16)
+            Divider()
+            WallpaperPickerGrid(search: pickerSearch, isSelected: { $0.id == currentRecord?.id }) { record in
+                router.apply(record, to: selectedScreen)
+                showsWallpaperPicker = false
+            }
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel") { showsWallpaperPicker = false }.keyboardShortcut(.cancelAction)
+            }
+            .padding(14)
+        }
+        .frame(width: 640, height: 540)
+        .environmentObject(library)
+    }
+
+    // MARK: Wallpaper on the selected display
+
+    private var assignedPath: String? {
+        selectedScreen.flatMap { WallpaperDisplayAssignments.shared.projectPath(for: $0) }
+    }
+
+    private var hasOwnWallpaper: Bool { desktopPlayer.isActive && assignedPath != nil }
+
+    private var currentRecord: WallpaperRecord? {
+        guard let project = desktopPlayer.activeProject else { return nil }
+        let path = assignedPath ?? project.rootURL.path
+        return library.wallpapers.first { $0.rootPath == path }
+            ?? (assignedPath == nil ? library.wallpapers.first { $0.title == project.title } : nil)
+    }
+
+    private var currentWallpaper: (title: String, previewURL: URL?, kind: WallpaperProjectKind)? {
+        if let record = currentRecord { return (record.title, record.previewURL, record.kind) }
+        return desktopPlayer.activeProject.map { ($0.title, $0.previewURL, $0.kind) }
+    }
+
+    private func clearAssignment() {
+        guard let selectedScreen, let active = desktopPlayer.activeProject else { return }
+        WallpaperDisplayAssignments.shared.setProjectPath(nil, for: selectedScreen)
+        desktopPlayer.start(project: active)
+    }
+
+    // MARK: Bindings
+
+    private var scaleMode: Binding<SceneWallpaperScaleMode> {
+        let raw = string("sceneRenderWallpaperScaleMode", $wallpaperScaleModeRaw)
+        return Binding(
+            get: { (SceneWallpaperScaleMode(rawValue: raw.wrappedValue) ?? .cover).normalizedForDisplay },
+            set: { raw.wrappedValue = $0.rawValue })
+    }
+
+    private func percent(_ value: Double) -> String { "\(Int((value * 100).rounded()))%" }
+
+    private func slider(
+        _ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>,
+        _ text: @escaping (Double) -> String
+    ) -> some View {
+        DisplaySettingSlider(title: title, value: value, range: range, isStacked: style == .panel, text: text)
+    }
+
+    private func bool(_ key: String, _ shared: Binding<Bool>) -> Binding<Bool> {
+        let settings = WallpaperDisplaySettings.shared
+        guard let id = selectedDisplayID else { return shared }
+        return Binding(
+            get: { settings.bool(forKey: key, displayID: id) ?? shared.wrappedValue },
+            set: { settings.setBool($0, forKey: key, displayID: id); revision += 1 })
+    }
+
+    private func double(_ key: String, _ shared: Binding<Double>) -> Binding<Double> {
+        let settings = WallpaperDisplaySettings.shared
+        guard let id = selectedDisplayID else { return shared }
+        // The slider tracks its own value, so dragging does not need a refresh here.
+        return Binding(
+            get: { settings.double(forKey: key, displayID: id) ?? shared.wrappedValue },
+            set: { settings.setDouble($0, forKey: key, displayID: id) })
+    }
+
+    private func string(_ key: String, _ shared: Binding<String>) -> Binding<String> {
+        let settings = WallpaperDisplaySettings.shared
+        guard let id = selectedDisplayID else { return shared }
+        return Binding(
+            get: { settings.string(forKey: key, displayID: id) ?? shared.wrappedValue },
+            set: { settings.setString($0, forKey: key, displayID: id); revision += 1 })
+    }
+
+    private func reset() {
         if let id = selectedDisplayID {
             WallpaperDisplaySettings.shared.removeAll(for: id)
         } else {
@@ -518,6 +352,256 @@ private struct DesktopWallpaperControlPanel: View {
             wallpaperShowColorOptions = false
             textureSelectionModeRaw = SceneTextureSelectionMode.automatic.rawValue
         }
+        revision += 1
+    }
+}
+
+private struct DisplaySettingSlider: View {
+    let title: String
+    let value: Binding<Double>
+    let range: ClosedRange<Double>
+    /// Puts the slider under its title, for narrow places.
+    let isStacked: Bool
+    let text: (Double) -> String
+    @State private var current: Double
+
+    init(
+        title: String, value: Binding<Double>, range: ClosedRange<Double>, isStacked: Bool,
+        text: @escaping (Double) -> String
+    ) {
+        self.title = title
+        self.value = value
+        self.range = range
+        self.isStacked = isStacked
+        self.text = text
+        _current = State(initialValue: value.wrappedValue)
+    }
+
+    var body: some View {
+        Group {
+            if isStacked {
+                VStack(alignment: .leading, spacing: 4) {
+                    LabeledContent(title) { Text(text(current)).monospacedDigit() }
+                    Slider(value: $current, in: range).labelsHidden().accessibilityLabel(title)
+                }
+            } else {
+                LabeledContent(title) {
+                    HStack(spacing: 10) {
+                        Slider(value: $current, in: range).frame(width: 170).accessibilityLabel(title)
+                        Text(text(current))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 52, alignment: .trailing)
+                    }
+                }
+            }
+        }
+        .onChange(of: current) { _, new in if new != value.wrappedValue { value.wrappedValue = new } }
+        .onChange(of: value.wrappedValue) { _, new in if new != current { current = new } }
+    }
+}
+
+extension EnvironmentValues {
+    /// Edits colors in place instead of in the system color window. The menu-bar panel closes
+    /// when another window takes over, so it needs this.
+    @Entry var editsColorsInline = false
+}
+
+/// A color setting: the system picker, or sliders under the row where that cannot be used.
+struct SettingColorRow: View {
+    let title: String
+    @Binding var color: Color
+    @Environment(\.editsColorsInline) private var editsInline
+    @State private var isExpanded = false
+    /// Kept while editing: a gray or black color has no hue of its own to read back.
+    @State private var hue = 0.0
+    @State private var saturation = 0.0
+    @State private var brightness = 0.0
+
+    var body: some View {
+        if editsInline {
+            VStack(alignment: .leading, spacing: 8) {
+                Button(action: toggle) {
+                    HStack {
+                        Text(title)
+                        Spacer()
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(color)
+                            .strokeBorder(.separator)
+                            .frame(width: 38, height: 20)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityHint(isExpanded ? "Hides the color sliders" : "Shows the color sliders")
+                if isExpanded {
+                    slider("Hue", $hue)
+                    slider("Saturation", $saturation)
+                    slider("Brightness", $brightness)
+                }
+            }
+        } else {
+            ColorPicker(title, selection: $color, supportsOpacity: false)
+        }
+    }
+
+    private func slider(_ name: String, _ value: Binding<Double>) -> some View {
+        HStack {
+            Text(name).font(.callout).foregroundStyle(.secondary).frame(width: 72, alignment: .leading)
+            Slider(value: Binding(get: { value.wrappedValue }, set: {
+                value.wrappedValue = $0
+                color = Color(hue: hue, saturation: saturation, brightness: brightness)
+            }), in: 0...1)
+                .labelsHidden()
+                .accessibilityLabel("\(title) \(name.lowercased())")
+        }
+    }
+
+    private func toggle() {
+        if let current = NSColor(color).usingColorSpace(.deviceRGB) {
+            hue = Double(current.hueComponent)
+            saturation = Double(current.saturationComponent)
+            brightness = Double(current.brightnessComponent)
+        }
+        isExpanded.toggle()
+    }
+}
+
+/// The menu-bar panel: what is playing, quick switches, and a way back to the app.
+struct MenuBarPanel: View {
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var desktopPlayer = WallpaperDesktopPlayer.shared
+    @ObservedObject private var playlistPlayback = PlaylistPlaybackCoordinator.shared
+    @ObservedObject private var library = WallpaperLibraryModel.shared
+    @AppStorage("wallpaperPlayerMuted") private var muted = false
+    /// Stays on the adjustments while the panel is closed, to look at the desktop and come back.
+    @State private var isAdjusting = false
+
+    /// Favorites first, then whatever played last.
+    private var quickPicks: [WallpaperRecord] {
+        let recent = library.wallpapers.filter { $0.lastPlayedAt != nil }
+            .sorted { ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast) }
+        var seen = Set<String>()
+        return Array((library.wallpapers.filter(\.isFavorite) + recent + library.wallpapers)
+            .filter { seen.insert($0.id).inserted }.prefix(6))
+    }
+
+    var body: some View {
+        Group {
+            if isAdjusting, desktopPlayer.isActive {
+                DisplaySettingsView(style: .panel) { isAdjusting = false }
+            } else {
+                overview
+            }
+        }
+        .frame(width: 320)
+        .onChange(of: desktopPlayer.isActive) { _, isActive in if !isActive { isAdjusting = false } }
+    }
+
+    private var overview: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            nowPlaying
+            if !quickPicks.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Favorites and recents").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                        ForEach(quickPicks) { quickPick($0) }
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Performance").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                PerformancePicker()
+            }
+            Divider()
+            HStack {
+                Button("Open Library") { openMainWindow { AppRouter.shared.show(.library) } }
+                Spacer()
+                icon("Adjust this wallpaper", "slider.horizontal.3") { isAdjusting = true }
+                    .disabled(!desktopPlayer.isActive)
+                icon("Settings", "gearshape") {
+                    dismiss()
+                    NSApp.activate(ignoringOtherApps: true)
+                    openSettings()
+                }
+                icon("Quit Wallpaper Silicon", "power") { NSApp.terminate(nil) }
+            }
+        }
+        .padding(14)
+    }
+
+    private var nowPlaying: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if desktopPlayer.isActive {
+                WallpaperThumbnailView(url: desktopPlayer.activeProject?.previewURL)
+                    .frame(height: 130)
+                    .overlay(alignment: .bottomLeading) {
+                        Text(desktopPlayer.activeProject?.title ?? "Wallpaper")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(LinearGradient(
+                                colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                HStack {
+                    if playlistPlayback.activePlaylistID != nil {
+                        icon("Previous wallpaper", "backward.fill") { playlistPlayback.previous() }
+                        icon("Next wallpaper", "forward.fill") { playlistPlayback.next() }
+                    }
+                    icon(muted ? "Unmute" : "Mute", muted ? "speaker.slash.fill" : "speaker.wave.2.fill") {
+                        muted.toggle()
+                    }
+                    Spacer()
+                    Button("Stop Wallpaper") {
+                        playlistPlayback.stop()
+                        desktopPlayer.stop()
+                    }
+                }
+            } else {
+                Text("No wallpaper playing").font(.headline)
+                Text(quickPicks.isEmpty
+                    ? "Open the library to add your first wallpaper." : "Choose one to put it on your desktop.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func quickPick(_ record: WallpaperRecord) -> some View {
+        Button { AppRouter.shared.apply(record) } label: {
+            WallpaperThumbnailView(url: record.previewURL)
+                .aspectRatio(16 / 10, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6).strokeBorder(
+                        desktopPlayer.isShowing(record) ? Color.brandPrimary : .clear, lineWidth: 2.5)
+                }
+        }
+        .buttonStyle(.plain)
+        .help(record.title)
+        .accessibilityLabel("Set \(record.title) as wallpaper")
+    }
+
+    private func icon(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: symbol).frame(width: 18) }
+            .help(title)
+            .accessibilityLabel(title)
+    }
+
+    private func openMainWindow(_ action: () -> Void) {
+        dismiss()
+        openWindow(id: "library")
+        NSApp.activate(ignoringOtherApps: true)
+        action()
     }
 }
 

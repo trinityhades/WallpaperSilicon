@@ -13,6 +13,7 @@ struct SceneShaderPropertySpec {
 
 struct SceneShaderMetadata {
     private var propertiesByLookupKey: [String: SceneShaderPropertySpec] = [:]
+    private var uniforms: [String: SceneShaderPropertySpec] = [:]
 
     static let empty = SceneShaderMetadata()
 
@@ -50,6 +51,7 @@ struct SceneShaderMetadata {
             for (key, value) in item.propertiesByLookupKey {
                 merged.propertiesByLookupKey[key] = value
             }
+            merged.uniforms.merge(item.uniforms) { _, new in new }
         }
         return merged
     }
@@ -68,16 +70,17 @@ struct SceneShaderMetadata {
             if let spec = propertiesByLookupKey[normalized] {
                 return spec
             }
-            if let match = propertiesByLookupKey.first(where: { storedKey, _ in
-                storedKey.contains(normalized) || normalized.contains(storedKey)
-            })?.value {
-                return match
-            }
         }
         return nil
     }
 
+    /// The annotation written on this uniform's own declaration.
+    func uniform(named name: String) -> SceneShaderPropertySpec? {
+        uniforms[name.lowercased()]
+    }
+
     private mutating func insert(_ spec: SceneShaderPropertySpec) {
+        uniforms[spec.name.lowercased()] = spec
         for key in lookupKeys(for: spec) {
             propertiesByLookupKey[key] = spec
         }
@@ -113,7 +116,7 @@ struct SceneShaderMetadata {
         }
 
         guard let data = jsonText.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode([String: SceneJSONValue].self, from: data)
+        return try? JSONDecoder.decodeLenient([String: SceneJSONValue].self, from: data)
     }
 
     private static func makeSpec(
@@ -165,5 +168,19 @@ struct SceneShaderMetadata {
             .filter { CharacterSet.alphanumerics.contains($0) }
             .map(String.init)
             .joined()
+    }
+}
+
+extension JSONDecoder {
+    /// Wallpaper Engine tolerates comments and trailing commas in its JSON files.
+    static func decodeLenient<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch let strictError {
+            let decoder = JSONDecoder()
+            decoder.allowsJSON5 = true
+            guard let value = try? decoder.decode(type, from: data) else { throw strictError }
+            return value
+        }
     }
 }

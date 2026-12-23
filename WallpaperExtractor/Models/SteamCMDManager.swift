@@ -3,23 +3,63 @@ import Combine
 import CryptoKit
 import Foundation
 import WebKit
-import ObjectiveC
 
-private var wkScrapeHandlersKey: UInt8 = 0
+extension Notification.Name {
+    static let workshopItemsChanged = Notification.Name("WorkshopItemsChanged")
+}
+
+/// The Steam job the app is running, described for people rather than for a log.
+struct SteamActivity: Equatable {
+    var title: String
+    var detail: String = ""
+    /// Nil while the amount of work is unknown.
+    var fraction: Double?
+}
+
+enum SteamLoginPhase: Equatable {
+    case idle
+    case contacting
+    case awaitingPhoneApproval
+}
+
+struct SteamSyncResult: Equatable {
+    var downloaded = 0
+    var alreadyInLibrary = 0
+    var failed = 0
+
+    var message: String {
+        if downloaded + alreadyInLibrary + failed == 0 {
+            return "You aren’t subscribed to any wallpapers yet."
+        }
+        var parts: [String] = []
+        if downloaded > 0 { parts.append("Added \(downloaded) wallpaper\(downloaded == 1 ? "" : "s")") }
+        if failed > 0 { parts.append("\(failed) couldn’t be downloaded") }
+        if parts.isEmpty {
+            return alreadyInLibrary == 1
+                ? "Your subscription is already in your library."
+                : "All \(alreadyInLibrary) of your subscriptions are already in your library."
+        }
+        return parts.joined(separator: ". ") + "."
+    }
+}
 
 @MainActor
 class SteamCMDManager: ObservableObject {
-    @Published var isLoggedIn: Bool = false
-    @Published var username: String = ""
-    @Published var isDownloading: Bool = false
-    @Published var downloadProgress: String = ""
+    /// Every screen shares one session, so signing in anywhere signs in everywhere.
+    static let shared = SteamCMDManager()
+
+    @Published private(set) var isLoggedIn: Bool = false
+    @Published private(set) var username: String = ""
+    @Published private(set) var loginPhase: SteamLoginPhase = .idle
+    @Published private(set) var activity: SteamActivity?
+    @Published private(set) var isDownloading: Bool = false
     @Published var lastDownloadedPath: URL?
     @Published var configuredSteamCMDPath: URL? {
         didSet {
             if let url = configuredSteamCMDPath {
-                UserDefaults.standard.set(url.path, forKey: Self.defaultsKey)
+                defaults.set(url.path, forKey: Self.defaultsKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
+                defaults.removeObject(forKey: Self.defaultsKey)
             }
             objectWillChange.send()
         }
@@ -30,14 +70,17 @@ class SteamCMDManager: ObservableObject {
     private static let assetRootDefaultsKey = "WallpaperSilicon.steamcmd.selectedAssetRoot"
     private static let keychainService = "WallpaperSilicon"
     private static let steamUsernameAccount = "steam.username"
+    private static let steamPasswordAccount = "steam.password"
+    /// Account whose SteamCMD session last worked. Steam keeps the session itself.
+    private static let sessionAccountDefaultsKey = "WallpaperSilicon.steamcmd.sessionAccount"
 
     // Optional configured base directory for app installs (root that contains per-app folders).
     @Published var configuredAppInstallBase: URL? {
         didSet {
             if let url = configuredAppInstallBase {
-                UserDefaults.standard.set(url.path, forKey: Self.installBaseDefaultsKey)
+                defaults.set(url.path, forKey: Self.installBaseDefaultsKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: Self.installBaseDefaultsKey)
+                defaults.removeObject(forKey: Self.installBaseDefaultsKey)
             }
             objectWillChange.send()
         }
@@ -47,9 +90,9 @@ class SteamCMDManager: ObservableObject {
     @Published var selectedAssetRoot: URL? {
         didSet {
             if let url = selectedAssetRoot {
-                UserDefaults.standard.set(url.path, forKey: Self.assetRootDefaultsKey)
+                defaults.set(url.path, forKey: Self.assetRootDefaultsKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: Self.assetRootDefaultsKey)
+                defaults.removeObject(forKey: Self.assetRootDefaultsKey)
             }
             objectWillChange.send()
         }
@@ -103,33 +146,39 @@ class SteamCMDManager: ObservableObject {
 
     private var steamDirectoryURL: URL { steamCMDURL.deletingLastPathComponent() }
     let workshopAppID = "431960"  // Wallpaper Engine
+    private var isCancelling = false
     // Cache for remote workshop metadata (title + image URL)
     private var remoteWorkshopCache: [String: (title: String?, imageURL: URL?)] = [:]
 
-    init() {
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        reloadSavedState()
+    }
+
+    /// Reads the saved account and folders. Runs again after settings move over from an older app.
+    func reloadSavedState() {
         if let savedUser = Keychain.loadString(
             service: Self.keychainService, account: Self.steamUsernameAccount)
         {
             username = savedUser
         }
 
-        if let saved = UserDefaults.standard.string(forKey: Self.defaultsKey) {
+        if let saved = defaults.string(forKey: Self.defaultsKey) {
             let url = URL(fileURLWithPath: saved)
             if FileManager.default.fileExists(atPath: url.path) { configuredSteamCMDPath = url }
         }
-        if let savedBase = UserDefaults.standard.string(forKey: Self.installBaseDefaultsKey) {
+        if let savedBase = defaults.string(forKey: Self.installBaseDefaultsKey) {
             let url = URL(fileURLWithPath: savedBase)
             if FileManager.default.fileExists(atPath: url.path) { configuredAppInstallBase = url }
         }
 
-        if let savedAsset = UserDefaults.standard.string(forKey: Self.assetRootDefaultsKey) {
+        if let savedAsset = defaults.string(forKey: Self.assetRootDefaultsKey) {
             let url = URL(fileURLWithPath: savedAsset)
             if FileManager.default.fileExists(atPath: url.path) { selectedAssetRoot = url }
         }
         defaultWallpaperAssetRoot = DefaultWallpaperAssetSettings.selectedRoot
-
-        
-
         checkLoginStatus()
     }
 
@@ -152,76 +201,137 @@ class SteamCMDManager: ObservableObject {
         return nil
     }
 
+    /// Trusts the last session that worked. If Steam has since expired it, the next request
+    /// reports that and the app asks for a new sign-in.
     func checkLoginStatus() {
-        // Check if there's a saved login by looking for the loginusers.vdf file
-        let steamPath = steamDirectoryURL.appendingPathComponent("steamapps").path
-        if FileManager.default.fileExists(atPath: steamPath) {
-            // Try to read config to see if logged in
-            let configPath = steamDirectoryURL.appendingPathComponent("config/config.vdf").path
-            if FileManager.default.fileExists(atPath: configPath) {
-                isLoggedIn = true
-            }
+        let account = defaults.string(forKey: Self.sessionAccountDefaultsKey) ?? ""
+        isLoggedIn = isSteamCMDInstalled && !username.isEmpty && account == username
+    }
+
+    var savedPassword: String? {
+        Keychain.loadString(service: Self.keychainService, account: Self.steamPasswordAccount)
+    }
+
+    func savePassword(_ password: String?) {
+        if let password {
+            try? Keychain.saveString(
+                service: Self.keychainService, account: Self.steamPasswordAccount, value: password)
+        } else {
+            Keychain.delete(service: Self.keychainService, account: Self.steamPasswordAccount)
         }
+        objectWillChange.send()
     }
 
     func loginWithCachedCredentials(username: String) async throws {
-        guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
-        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw SteamCMDError.notLoggedIn }
-
-        self.username = trimmed
-        downloadProgress = "Checking saved Steam login..."
-        try prepareSteamCMD()
-
-        let output = try await runSteamCMD(
-            arguments: ["+@NoPromptForPassword", "1", "+login", trimmed, "+quit"])
-        if output.indicatesSteamLoginFailure {
-            isLoggedIn = false
-            throw SteamCMDError.loginFailed("Saved Steam login expired. Please sign in again.")
-        }
-
-        isLoggedIn = true
-        downloadProgress = "Using saved Steam login"
+        try await signIn(
+            username: username,
+            arguments: { ["+@NoPromptForPassword", "1", "+login", $0, "+quit"] },
+            secrets: [], usesSavedSession: true)
     }
 
     func login(username: String, password: String, steamGuardCode: String? = nil) async throws {
-        guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
-        let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedUsername.isEmpty, !password.isEmpty else { throw SteamCMDError.notLoggedIn }
+        guard !password.isEmpty else { throw SteamCMDError.signIn(.invalidPassword) }
+        let code = steamGuardCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        try await signIn(
+            username: username,
+            arguments: { account in
+                (code.isEmpty ? [] : ["+set_steam_guard_code", code])
+                    + ["+login", account, password, "+quit"]
+            },
+            secrets: [password, code], usesSavedSession: false)
+    }
 
-        self.username = trimmedUsername
-        downloadProgress = "Signing in to Steam…"
+    private func signIn(
+        username: String,
+        arguments: (String) -> [String],
+        secrets: [String],
+        usesSavedSession: Bool
+    ) async throws {
+        guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
+        let account = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !account.isEmpty else { throw SteamCMDError.notLoggedIn }
         try prepareSteamCMD()
 
-        var arguments: [String] = []
-        if let code = steamGuardCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty {
-            arguments += ["+set_steam_guard_code", code]
-        }
-        arguments += ["+login", trimmedUsername, password, "+quit"]
+        loginPhase = .contacting
+        defer { loginPhase = .idle }
+        let output = try await runSteamCMD(
+            arguments: arguments(account), redacting: secrets,
+            onOutput: { [weak self] output in
+                guard let self, self.loginPhase != .idle,
+                    SteamOutputParser.isAwaitingPhoneApproval(output) else { return }
+                self.loginPhase = .awaitingPhoneApproval
+            })
 
-        let output: String
-        do {
-            output = try await runSteamCMD(
-                arguments: arguments,
-                redacting: [password, steamGuardCode ?? "", trimmedUsername])
-        } catch {
-            isLoggedIn = false
-            throw SteamCMDError.loginFailed(error.localizedDescription)
+        var outcome = SteamOutputParser.loginOutcome(in: output)
+        // Steam also answers "Invalid Password" when a saved session is no longer valid.
+        if usesSavedSession, outcome != .signedIn, outcome != .offline, outcome != .rateLimited {
+            outcome = .sessionExpired
         }
-
-        if output.indicatesSteamLoginFailure || output.localizedCaseInsensitiveContains("invalid password") {
-            isLoggedIn = false
-            throw SteamCMDError.loginFailed("Invalid Steam credentials or incomplete Steam Guard approval.")
-        }
-        guard output.localizedCaseInsensitiveContains("logged in ok")
-            || output.localizedCaseInsensitiveContains("user info...ok")
-        else {
-            isLoggedIn = false
-            throw SteamCMDError.loginFailed("Steam did not confirm the login.")
+        guard outcome == .signedIn else {
+            if account == self.username { markSessionExpired() }
+            throw SteamCMDError.signIn(outcome)
         }
 
+        self.username = account
         isLoggedIn = true
-        downloadProgress = "Signed in to Steam"
+        defaults.set(account, forKey: Self.sessionAccountDefaultsKey)
+        try? Keychain.saveString(
+            service: Self.keychainService, account: Self.steamUsernameAccount, value: account)
+    }
+
+    /// Forgets the account in this app. SteamCMD's own cached session is shared with other Steam
+    /// tools on this Mac, so it is left alone.
+    func signOut() async {
+        await cancelCurrentOperation()
+        Keychain.delete(service: Self.keychainService, account: Self.steamUsernameAccount)
+        Keychain.delete(service: Self.keychainService, account: Self.steamPasswordAccount)
+        defaults.removeObject(forKey: Self.sessionAccountDefaultsKey)
+        username = ""
+        isLoggedIn = false
+        await SteamWebSession.signOut()
+    }
+
+    func cancelCurrentOperation() async {
+        isCancelling = true
+        await SteamSubprocessRunner.shared.cancel()
+    }
+
+    private func markSessionExpired() {
+        isLoggedIn = false
+        defaults.removeObject(forKey: Self.sessionAccountDefaultsKey)
+    }
+
+    /// Checks the sign-in part of a download run and turns a stale session into a clear request.
+    private func requireSession(in output: String) throws {
+        let outcome = SteamOutputParser.loginOutcome(in: output)
+        guard outcome != .signedIn, outcome != .unknown else { return }
+        if outcome == .offline || outcome == .rateLimited { throw SteamCMDError.signIn(outcome) }
+        markSessionExpired()
+        throw SteamCMDError.signIn(.sessionExpired)
+    }
+
+    private func begin(_ activity: SteamActivity) throws {
+        guard !isDownloading else { throw SteamCMDError.busy }
+        isCancelling = false
+        isDownloading = true
+        self.activity = activity
+    }
+
+    private func finishActivity() {
+        isDownloading = false
+        activity = nil
+    }
+
+    nonisolated static func workshopItemID(at url: URL?) -> String? {
+        guard let url, let host = url.host?.lowercased(),
+            ["steamcommunity.com", "www.steamcommunity.com"].contains(host),
+            ["sharedfiles/filedetails", "workshop/filedetails"].contains(
+                url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))),
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+            let id = components.queryItems?.first(where: { $0.name == "id" })?.value,
+            !id.isEmpty, id.count <= 20, id.allSatisfy({ $0.isASCII && $0.isNumber })
+        else { return nil }
+        return id
     }
 
     func parseWorkshopURL(_ urlString: String) throws -> String {
@@ -232,185 +342,119 @@ class SteamCMDManager: ObservableObject {
             return trimmed
         }
 
-        // Extract workshop item ID from URL like:
-        // https://steamcommunity.com/sharedfiles/filedetails/?id=2360329512
-        guard let url = URL(string: urlString),
-            let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-            let queryItems = components.queryItems,
-            let idItem = queryItems.first(where: { $0.name == "id" }),
-            let workshopID = idItem.value
-        else {
+        // Or a page address such as https://steamcommunity.com/sharedfiles/filedetails/?id=2360329512
+        guard let id = Self.workshopItemID(at: URL(string: trimmed)) else {
             throw SteamCMDError.invalidURL
         }
-
-        return workshopID
+        return id
     }
 
-    func downloadWorkshopItem(workshopID: String) async throws -> URL {
-        guard isSteamCMDInstalled else {
-            throw SteamCMDError.notInstalled
-        }
-
-        guard isLoggedIn else {
-            throw SteamCMDError.notLoggedIn
-        }
-
-        isDownloading = true
-        downloadProgress = "Downloading workshop item \(workshopID)..."
-
-        defer {
-            isDownloading = false
-        }
-
+    @discardableResult
+    func downloadWorkshopItem(workshopID: String, title: String? = nil) async throws -> URL {
+        guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
+        guard isLoggedIn else { throw SteamCMDError.notLoggedIn }
         try prepareSteamCMD()
+        try begin(SteamActivity(title: title.map { "Downloading “\($0)”" } ?? "Downloading wallpaper",
+            detail: "Connecting to Steam…"))
+        defer { finishActivity() }
+
         let output = try await runSteamCMD(
             arguments: [
                 "+login", username,
                 "+workshop_download_item", workshopAppID, workshopID, "validate",
                 "+quit",
             ],
-            redacting: [username])
-        if output.indicatesSteamLoginFailure {
-            isLoggedIn = false
-            throw SteamCMDError.loginFailed("Your Steam session expired. Sign in again.")
+            onOutput: { [weak self] output in self?.showTransfer(output) })
+        try requireSession(in: output)
+        if let reason = SteamOutputParser.failedItems(in: output)[workshopID] {
+            throw SteamCMDError.downloadFailed(SteamOutputParser.itemFailureMessage(reason))
         }
 
-        downloadProgress = "Download complete"
-        let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Steam/steamapps/workshop/content")
-            .appendingPathComponent(workshopAppID)
-            .appendingPathComponent(workshopID)
+        // Steam says where it saved the item; fall back to its usual folder.
+        let url = SteamOutputParser.downloadedItems(in: output)[workshopID]
+            ?? steamWorkshopContentURL.appendingPathComponent(workshopID)
         guard FileManager.default.fileExists(atPath: url.path) else {
-            throw SteamCMDError.downloadFailed("Download completed but the Workshop folder was not found.")
+            throw SteamCMDError.downloadFailed(SteamOutputParser.itemFailureMessage(""))
         }
         lastDownloadedPath = url
+        NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
         return url
     }
 
-    func updateWallpaperEngineSubscriptions() async throws {
-        guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
-
-        if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            let savedUser = Keychain.loadString(
-                service: Self.keychainService, account: Self.steamUsernameAccount)
-        {
-            username = savedUser
-        }
-
-       if !isLoggedIn, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try await loginWithCachedCredentials(username: username)
-        }
-
-        guard isLoggedIn, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw SteamCMDError.notLoggedIn
-        }
-
-        isDownloading = true
-        downloadProgress = "Updating subscribed Wallpaper Engine items (scraper)..."
-        defer { isDownloading = false }
-
-        try prepareSteamCMD()
-
-        // Use the embedded WKWebView scraper as the sole method to discover
-        // subscribed workshop item IDs. The scraper requires the user to be
-        // logged into Steam in the embedded web view session.
-        downloadProgress = "Scraping subscribed items from Steam Workshop..."
-        let itemIDs: [String]
-        do {
-            itemIDs = try await scrapeSubscribedWorkshopItemIDsUsingWebView(appID: workshopAppID)
-        } catch {
-            print("[SteamCMDManager] Scraper failed: \(error.localizedDescription)")
-            downloadProgress = "Failed to scrape subscriptions: \(error.localizedDescription)"
-            NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
-            return
-        }
-
-        if itemIDs.isEmpty {
-            downloadProgress = "No subscribed items found via scraper"
-            NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
-            return
-        }
-
-        // Validate IDs and batch them so we only invoke steamcmd a few times
-        let idOnlyPattern = "^\\d{6,20}$"
-        var validIDs: [String] = []
-        for itemID in itemIDs {
-            if itemID.range(of: idOnlyPattern, options: .regularExpression) == nil {
-                print("[SteamCMDManager] Skipping invalid item id: \(itemID)")
-                continue
-            }
-            validIDs.append(itemID)
-        }
-
-        if validIDs.isEmpty {
-            downloadProgress = "No valid subscribed items to download"
-            NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
-            return
-        }
-
-        // Filter out IDs that already exist in the local Steam workshop content
-        let fm = FileManager.default
-        let steamWorkshopBase = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library")
-            .appendingPathComponent("Application Support")
-            .appendingPathComponent("Steam")
-            .appendingPathComponent("steamapps")
-            .appendingPathComponent("workshop")
-            .appendingPathComponent("content")
+    private var steamWorkshopContentURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Steam/steamapps/workshop/content")
             .appendingPathComponent(workshopAppID)
+    }
 
-        var idsToDownload: [String] = []
-        var skipped = 0
-        for id in validIDs {
-            let p = steamWorkshopBase.appendingPathComponent(id).path
-            if fm.fileExists(atPath: p) {
-                skipped += 1
-                continue
+    /// Workshop IDs whose folders are already on this Mac.
+    var downloadedWorkshopIDs: Set<String> {
+        Set(workshopContentRoots.flatMap {
+            (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? []
+        })
+    }
+
+    private func showTransfer(_ output: String) {
+        guard activity != nil else { return }
+        if let progress = SteamOutputParser.transferProgress(in: output) {
+            activity?.fraction = progress.fraction
+            if let done = progress.completedBytes, let total = progress.totalBytes, total > 0 {
+                activity?.detail = "\(Self.byteText(done)) of \(Self.byteText(total))"
+                return
             }
-            idsToDownload.append(id)
         }
+        if output.localizedCaseInsensitiveContains("downloading") {
+            activity?.detail = "Downloading from Steam…"
+        }
+    }
 
-        if !idsToDownload.isEmpty {
-            if skipped > 0 {
-                downloadProgress = "Skipping \(skipped) already-downloaded items"
-            }
-        } else {
-            downloadProgress = skipped > 0 ? "All subscribed items already downloaded" : "No subscribed items to download"
+    private static func byteText(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    /// Downloads every subscribed wallpaper that is not on this Mac yet.
+    func updateWallpaperEngineSubscriptions() async throws -> SteamSyncResult {
+        guard isSteamCMDInstalled else { throw SteamCMDError.notInstalled }
+        guard isLoggedIn else { throw SteamCMDError.notLoggedIn }
+        try prepareSteamCMD()
+        try begin(SteamActivity(title: "Syncing subscriptions", detail: "Reading your subscription list…"))
+        defer {
+            finishActivity()
             NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
-            return
         }
 
-        // Chunk size chosen to avoid extremely long command lines; tune if needed
+        let subscribed = try await scrapeSubscribedWorkshopItemIDsUsingWebView(appID: workshopAppID)
+            .filter { $0.range(of: #"^\d{6,20}$"#, options: .regularExpression) != nil }
+        let existing = downloadedWorkshopIDs
+        let missing = subscribed.filter { !existing.contains($0) }
+        var result = SteamSyncResult(alreadyInLibrary: subscribed.count - missing.count)
+
+        // Several items share one SteamCMD run; the size keeps the command line within limits.
         let chunkSize = 50
-        for start in stride(from: 0, to: idsToDownload.count, by: chunkSize) {
-            let end = min(start + chunkSize, idsToDownload.count)
-            let chunk = Array(idsToDownload[start..<end])
+        for start in stride(from: 0, to: missing.count, by: chunkSize) {
+            if isCancelling { throw SteamProcessRunnerError.cancelled }
+            let chunk = Array(missing[start..<min(start + chunkSize, missing.count)])
+            let finishedBefore = result.downloaded + result.failed
+            let total = missing.count
+            activity?.detail = "Wallpaper \(finishedBefore + 1) of \(total)"
+            activity?.fraction = Double(finishedBefore) / Double(total)
 
-            downloadProgress = "Downloading subscribed items \(start+1)-\(end) of \(idsToDownload.count)..."
-
-            var args: [String] = []
-            args.append("+login"); args.append(username)
-            args.append("+@sSteamCmdForcePlatformType"); args.append("windows")
-
-            for id in chunk {
-                args.append("+workshop_download_item"); args.append(workshopAppID); args.append(id); args.append("validate")
-            }
-
-            args.append("+quit")
-
-            let output = try await runSteamCMD(arguments: args)
-            if output.indicatesSteamLoginFailure {
-                isLoggedIn = false
-                throw SteamCMDError.loginFailed("Saved Steam login expired. Please sign in again.")
-            }
-
-            if output.range(of: #"Error! App '?\\d+'? state is 0x"#, options: .regularExpression) != nil {
-                throw SteamCMDError.downloadFailed(output)
-            }
+            let output = try await runSteamCMD(
+                arguments: ["+login", username, "+@sSteamCmdForcePlatformType", "windows"]
+                    + chunk.flatMap { ["+workshop_download_item", workshopAppID, $0, "validate"] }
+                    + ["+quit"],
+                onOutput: { [weak self] output in
+                    let done = finishedBefore + SteamOutputParser.downloadedItems(in: output).count
+                        + SteamOutputParser.failedItems(in: output).count
+                    self?.activity?.detail = "Wallpaper \(min(done + 1, total)) of \(total)"
+                    self?.activity?.fraction = Double(done) / Double(total)
+                })
+            try requireSession(in: output)
+            let saved = SteamOutputParser.downloadedItems(in: output)
+            result.downloaded += chunk.filter { saved[$0] != nil }.count
+            result.failed += chunk.filter { saved[$0] == nil }.count
         }
-
-        downloadProgress = "Subscriptions updated"
-        NotificationCenter.default.post(name: .workshopItemsChanged, object: nil)
+        return result
     }
 
     // Fetch basic metadata (title + thumbnail URL) from the Steam Workshop page
@@ -481,6 +525,8 @@ class SteamCMDManager: ObservableObject {
     }
 
     func scrapeSubscribedWorkshopItemIDsUsingWebView(appID: String) async throws -> [String] {
+        guard await SteamWebSession.isSignedIn() else { throw SteamCMDError.webSignInRequired }
+
         // Must run on main actor because WKWebView is UI-related
         let webpagePrefs = WKWebpagePreferences()
         webpagePrefs.allowsContentJavaScript = true
@@ -588,16 +634,14 @@ class SteamCMDManager: ObservableObject {
         })();
         """#
 
-        // Candidate URL patterns for the user's subscribed workshop pages
+        // Only pages that list this account's subscriptions. A general Workshop page would
+        // return popular items the user never asked for.
         let basePatterns = [
+            "https://steamcommunity.com/my/myworkshopfiles/?appid=%@&p=%d&browsefilter=mysubscriptions",
+            "https://steamcommunity.com/workshop/myfiles/?appid=%@&p=%d&browsefilter=mysubscriptions",
             "https://steamcommunity.com/workshop/myfiles/?appid=%@&p=%d&browsefilter=subscribed",
-            "https://steamcommunity.com/sharedfiles/myfiles/?appid=%@&p=%d",
-            "https://steamcommunity.com/app/%@/myworkshopfiles/?p=%d",
-            "https://steamcommunity.com/app/%@/workshop/?p=%d&browsefilter=subscribed",
-            "https://steamcommunity.com/workshop/browse/?appid=%@&p=%d&browsefilter=subscribed",
         ]
 
-        // If we can find a SteamID64 for the current username, include profile-based patterns
         var profilePatterns: [String] = []
         var steamProfileID: String? = nil
         if !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -605,10 +649,7 @@ class SteamCMDManager: ObservableObject {
         }
         if steamProfileID != nil {
             profilePatterns = [
-                "https://steamcommunity.com/profiles/%@/myworkshopfiles/?appid=%@&p=%d&browsefilter=mysubscriptions",
-                "https://steamcommunity.com/profiles/%@/myworkshopfiles?appid=%@&p=%d&browsefilter=mysubscriptions",
-                "https://steamcommunity.com/profiles/%@/myworkshopfiles/?appid=%@&p=%d",
-                "https://steamcommunity.com/profiles/%@/myworkshopfiles?appid=%@&p=%d",
+                "https://steamcommunity.com/profiles/%@/myworkshopfiles/?appid=%@&p=%d&browsefilter=mysubscriptions"
             ]
         }
 
@@ -653,40 +694,36 @@ class SteamCMDManager: ObservableObject {
             return nil
         }
 
-        for pat in basePatterns {
-            let urlStr = String(format: pat, appID, 1)
-            guard let url = URL(string: urlStr) else { continue }
-            do {
-                try await loadURL(url)
-                if let (obj, last) = try await evaluateExtraction(), let items = obj["items"] as? [[String: Any]], !items.isEmpty {
-                    chosenPatternTemplate = pat
-                    chosenPatternIsProfile = false
-                    page1Result = (items: items, lastPage: last)
-                    break
-                }
-            } catch {
-                continue
+        /// Nil means the page could not be loaded; empty items mean it loaded without any.
+        func loadList(_ urlString: String) async throws -> (items: [[String: Any]], lastPage: Int)? {
+            if isCancelling { throw SteamProcessRunnerError.cancelled }
+            guard let url = URL(string: urlString) else { return nil }
+            do { try await loadURL(url) } catch { return nil }
+            // Steam redirects here once the web session has expired.
+            if webView.url?.path.lowercased().hasPrefix("/login") == true {
+                throw SteamCMDError.webSignInRequired
             }
+            guard let (obj, last) = try? await evaluateExtraction(),
+                let items = obj["items"] as? [[String: Any]] else { return ([], 1) }
+            return (items, last)
         }
 
-        if chosenPatternTemplate == nil {
-            for pat in profilePatterns {
-                guard let sid = steamProfileID else { break }
-                let urlStr = String(format: pat, sid, appID, 1)
-                guard let url = URL(string: urlStr) else { continue }
-                do {
-                    try await loadURL(url)
-                    if let (obj, last) = try await evaluateExtraction(), let items = obj["items"] as? [[String: Any]], !items.isEmpty {
-                        chosenPatternTemplate = pat
-                        chosenPatternIsProfile = true
-                        page1Result = (items: items, lastPage: last)
-                        break
-                    }
-                } catch {
-                    continue
-                }
-            }
+        var candidates = basePatterns.map { (template: $0, isProfile: false) }
+        if steamProfileID != nil { candidates += profilePatterns.map { (template: $0, isProfile: true) } }
+        var loadedPages = 0
+        for candidate in candidates {
+            let address = candidate.isProfile
+                ? String(format: candidate.template, steamProfileID ?? "", appID, 1)
+                : String(format: candidate.template, appID, 1)
+            guard let page = try await loadList(address) else { continue }
+            loadedPages += 1
+            guard !page.items.isEmpty else { continue }
+            chosenPatternTemplate = candidate.template
+            chosenPatternIsProfile = candidate.isProfile
+            page1Result = page
+            break
         }
+        if loadedPages == 0 { throw SteamCMDError.signIn(.offline) }
 
         var foundIDs: [String] = []
 
@@ -703,6 +740,7 @@ class SteamCMDManager: ObservableObject {
 
             if lastPage > 1 {
                 for p in 2...lastPage {
+                    if isCancelling { throw SteamProcessRunnerError.cancelled }
                     let urlStr: String
                     if chosenPatternIsProfile {
                         guard let sid = steamProfileID else { continue }
@@ -725,166 +763,6 @@ class SteamCMDManager: ObservableObject {
                         print("[SteamCMDManager] Failed to load page \(p): \(error.localizedDescription)")
                     }
                 }
-            }
-        } else {
-            // Could not automatically detect the subscriptions page in the embedded web view.
-            // Present an interactive window so the user can login/ensure the session is available
-            // to this WKWebView instance, then click "Scrape" to extract the items.
-            let linksFromUser: [String] = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[String], Error>) in
-                var didResume = false
-                var cleanup: (() -> Void)? = nil
-                func resumeSuccess(_ v: [String]) {
-                    if !didResume {
-                        didResume = true
-                        cleanup?()
-                        cont.resume(returning: v)
-                    }
-                }
-                func resumeError(_ err: Error) {
-                    if !didResume {
-                        didResume = true
-                        cleanup?()
-                        cont.resume(throwing: err)
-                    }
-                }
-
-                // Build a simple window containing the WKWebView and action buttons
-                let win = NSWindow(
-                    contentRect: NSRect(x: 0, y: 0, width: 980, height: 720),
-                    styleMask: [.titled, .closable, .resizable],
-                    backing: .buffered, defer: false)
-                win.title = "Sign in to Steam — Scrape Subscriptions"
-
-                guard let content = win.contentView else {
-                    resumeError(SteamCMDError.downloadFailed("Unable to create login window"))
-                    return
-                }
-
-                webView.frame = NSRect(x: 0, y: 40, width: content.bounds.width, height: content.bounds.height - 40)
-                webView.autoresizingMask = [.width, .height]
-                content.addSubview(webView)
-
-                let bar = NSView(frame: NSRect(x: 0, y: 0, width: content.bounds.width, height: 40))
-                bar.autoresizingMask = [.width, .minYMargin]
-                content.addSubview(bar)
-
-                let scrapeButton = NSButton(title: "Scrape", target: nil, action: nil)
-                scrapeButton.bezelStyle = .rounded
-                scrapeButton.frame = NSRect(x: content.bounds.width - 200, y: 5, width: 90, height: 30)
-                scrapeButton.autoresizingMask = [.minXMargin]
-
-                let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
-                cancelButton.bezelStyle = .rounded
-                cancelButton.frame = NSRect(x: content.bounds.width - 100, y: 5, width: 90, height: 30)
-                cancelButton.autoresizingMask = [.minXMargin]
-
-                bar.addSubview(scrapeButton)
-                bar.addSubview(cancelButton)
-
-                // Load a sensible starting URL so the user can sign in if needed
-                let startURLString: String
-                if let sid = steamProfileID {
-                    startURLString = "https://steamcommunity.com/profiles/\(sid)/myworkshopfiles?appid=\(appID)&browsefilter=mysubscriptions"
-                } else {
-                    startURLString = String(format: basePatterns.first ?? "https://steamcommunity.com/workshop/myfiles/?appid=%@&p=%d&browsefilter=subscribed", appID, 1)
-                }
-                if let startURL = URL(string: startURLString) {
-                    webView.load(URLRequest(url: startURL))
-                }
-
-                class ButtonHandler: NSObject {
-                    let action: () -> Void
-                    init(_ action: @escaping () -> Void) { self.action = action }
-                    @objc func invoke(_ sender: Any?) { action() }
-                }
-
-                var strongRefs: [AnyObject] = []
-
-                let scrapeHandler = ButtonHandler {
-                    let jsToRun = "(function(){ try{ var r = " + extractScript + "; return JSON.stringify({ items: r.items, lastPage: r.lastPage, __error: null }); } catch(e) { return JSON.stringify({ items: [], lastPage: 1, __error: (e && (e.stack || e.toString())) }); } })();"
-                    webView.evaluateJavaScript(jsToRun) { result, error in
-                        if let err = error {
-                            resumeError(err)
-                            Task { @MainActor in win.close() }
-                            return
-                        }
-
-                        var jsonStr: String? = nil
-                        if let s = result as? String { jsonStr = s }
-                        else if let obj = result {
-                            if JSONSerialization.isValidJSONObject(obj) {
-                                if let d = try? JSONSerialization.data(withJSONObject: obj, options: []), let s = String(data: d, encoding: .utf8) {
-                                    jsonStr = s
-                                }
-                            }
-                        }
-
-                        guard let j = jsonStr, let data = j.data(using: .utf8) else {
-                            resumeError(SteamCMDError.downloadFailed("Failed to stringify scraped DOM"))
-                            Task { @MainActor in win.close() }
-                            return
-                        }
-
-                        if let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
-                            if let errText = obj["__error"] as? String, !errText.isEmpty {
-                                resumeError(SteamCMDError.downloadFailed("JavaScript error: \(errText)"))
-                                Task { @MainActor in win.close() }
-                                return
-                            }
-                            if let items = obj["items"] as? [[String: Any]] {
-                                resumeSuccess(items.compactMap { $0["link"] as? String })
-                                Task { @MainActor in win.close() }
-                                return
-                            } else if let arr = obj["items"] as? [Any], let itemsArr = arr as? [[String: Any]] {
-                                resumeSuccess(itemsArr.compactMap { $0["link"] as? String })
-                                Task { @MainActor in win.close() }
-                                return
-                            }
-                        }
-
-                        resumeError(SteamCMDError.downloadFailed("Unexpected scraped structure"))
-                        Task { @MainActor in win.close() }
-                    }
-                }
-
-                let cancelHandler = ButtonHandler {
-                    resumeError(SteamCMDError.downloadFailed("User cancelled login"))
-                    Task { @MainActor in win.close() }
-                }
-
-                strongRefs.append(scrapeHandler)
-                strongRefs.append(cancelHandler)
-
-                scrapeButton.target = scrapeHandler
-                scrapeButton.action = #selector(ButtonHandler.invoke(_:))
-                cancelButton.target = cancelHandler
-                cancelButton.action = #selector(ButtonHandler.invoke(_:))
-
-                class WinDelegate: NSObject, NSWindowDelegate {
-                    let onClose: () -> Void
-                    init(onClose: @escaping () -> Void) { self.onClose = onClose }
-                    func windowWillClose(_ notification: Notification) { onClose() }
-                }
-
-                let winDelegate = WinDelegate {
-                    resumeError(SteamCMDError.downloadFailed("Window closed"))
-                }
-                strongRefs.append(winDelegate)
-                win.delegate = winDelegate
-
-                // Retain handlers and delegate by associating them with the window
-                objc_setAssociatedObject(win, &wkScrapeHandlersKey, strongRefs as NSArray, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-                cleanup = {
-                    objc_setAssociatedObject(win, &wkScrapeHandlersKey, nil, .OBJC_ASSOCIATION_ASSIGN)
-                }
-
-                win.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-            }
-
-            // Convert extracted items into publishedfileids
-            for link in linksFromUser {
-                if let id = try? parseWorkshopURL(link) { foundIDs.append(id) }
             }
         }
 
@@ -980,6 +858,26 @@ class SteamCMDManager: ObservableObject {
         defaultWallpaperAssetRoot = url
     }
 
+    private static func isAssetRoot(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.appendingPathComponent("shaders/common.h").path)
+    }
+
+    /// Whether scenes can find Wallpaper Engine's shared shaders and textures.
+    var hasWallpaperEngineAssets: Bool {
+        if defaultWallpaperAssetRoot != nil { return true }
+        return [effectiveAppInstallBase, effectiveAppInstallBase.appendingPathComponent(workshopAppID)]
+            .contains { Self.isAssetRoot($0.appendingPathComponent("assets")) }
+    }
+
+    /// Uses a Wallpaper Engine folder, or its assets folder, that is already on this Mac.
+    func useExistingAssets(at url: URL) throws {
+        guard let root = [url, url.appendingPathComponent("assets")].first(where: Self.isAssetRoot) else {
+            throw SteamCMDError.downloadFailed(
+                "That folder doesn’t contain Wallpaper Engine’s files. Choose the wallpaper_engine folder or the assets folder inside it.")
+        }
+        setDefaultWallpaperAssetRoot(root)
+    }
+
     // Return the effective assets folder for a given app if present (selected override first).
     func effectiveAssetsFolder(forAppID appID: String) -> URL? {
         if let selected = selectedAssetRoot { return selected }
@@ -1006,59 +904,49 @@ class SteamCMDManager: ObservableObject {
 
     private func runSteamCMD(
         arguments: [String],
-        redacting secrets: [String] = []
+        redacting secrets: [String] = [],
+        onOutput: @escaping @MainActor (String) -> Void = { _ in }
     ) async throws -> String {
-        let result = try await SteamSubprocessRunner.shared.run(
-            executable: steamCMDURL,
-            currentDirectory: steamDirectoryURL,
-            arguments: arguments,
-            redacting: secrets
-        ) { chunk in
-            let progress = Self.friendlyProgress(from: chunk)
-            guard let progress else { return }
-            Task { @MainActor [weak self] in
-                self?.downloadProgress = progress
+        // SteamCMD exits with this code to ask for a restart after it updates itself.
+        let restartStatus: Int32 = 42
+        for _ in 0..<3 {
+            do {
+                return try await SteamSubprocessRunner.shared.run(
+                    executable: steamCMDURL,
+                    currentDirectory: steamDirectoryURL,
+                    arguments: arguments,
+                    redacting: secrets,
+                    usesTerminal: true,
+                    onOutput: { output in Task { @MainActor in onOutput(output) } },
+                    stopWhen: { SteamOutputParser.isPromptingForCode($0) }
+                ).output
+            } catch SteamProcessRunnerError.failed(let status, let output) {
+                if status == restartStatus { continue }
+                // Steam also exits with an error for a refused sign-in or a missing item.
+                // The transcript says which, so let the caller read it.
+                return output
             }
         }
-        return result.output
-    }
-
-    nonisolated private static func friendlyProgress(from chunk: String) -> String? {
-        let line = chunk.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .last { !$0.isEmpty }
-        guard let line else { return nil }
-        let lower = line.lowercased()
-        if lower.contains("checking for available updates") { return "Checking for SteamCMD updates…" }
-        if lower.contains("verifying installation") { return "Verifying Steam installation…" }
-        if lower.contains("logging in") { return "Signing in to Steam…" }
-        if lower.contains("waiting for confirmation") || lower.contains("steam guard") {
-            return "Waiting for Steam Guard confirmation…"
-        }
-        if lower.contains("downloading") || lower.contains("progress:") || lower.contains("update state") {
-            return "Downloading Workshop content…"
-        }
-        if lower.contains("success") || lower.contains("fully installed") { return "Steam operation complete" }
-        if lower.contains("error") || lower.contains("failed") { return "Steam reported an error" }
-        return line.count <= 120 ? line : String(line.prefix(117)) + "…"
+        throw SteamCMDError.downloadFailed("SteamCMD kept restarting. Try again in a moment.")
     }
 
     func installSteamCMD(to installDir: URL? = nil) async throws -> URL {
         let baseDir =
             installDir
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Steam")
+        try begin(SteamActivity(title: "Setting up SteamCMD", detail: "Downloading from Valve…"))
+        defer { finishActivity() }
         try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
 
         let archiveURL = URL(
             string: "https://steamcdn-a.akamaihd.net/client/installer/steamcmd_osx.tar.gz")!
-        downloadProgress = "Downloading SteamCMD..."
-
         let (tmpFile, response) = try await URLSession.shared.download(from: archiveURL)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw SteamCMDError.downloadFailed("Failed to download SteamCMD")
+            throw SteamCMDError.downloadFailed("Valve’s server didn’t return SteamCMD. Try again in a moment.")
         }
 
-        downloadProgress = "Validating SteamCMD…"
+        if isCancelling { throw SteamProcessRunnerError.cancelled }
+        activity?.detail = "Checking the download…"
         let listing = try await SteamSubprocessRunner.shared.run(
             executable: URL(fileURLWithPath: "/usr/bin/tar"),
             currentDirectory: nil,
@@ -1071,10 +959,10 @@ class SteamCMDManager: ObservableObject {
                     && !entry.contains("\\")
             })
         else {
-            throw SteamCMDError.downloadFailed("SteamCMD archive contains an unsafe path")
+            throw SteamCMDError.downloadFailed("The SteamCMD download looked unsafe, so it wasn’t installed.")
         }
 
-        downloadProgress = "Installing SteamCMD…"
+        activity?.detail = "Installing…"
         _ = try await SteamSubprocessRunner.shared.run(
             executable: URL(fileURLWithPath: "/usr/bin/tar"),
             currentDirectory: baseDir,
@@ -1097,6 +985,12 @@ class SteamCMDManager: ObservableObject {
             arguments: ["-d", "com.apple.quarantine", steamcmd.path])
 
         configuredSteamCMDPath = steamcmd
+
+        // The first launch downloads the rest of SteamCMD. Doing it now keeps that wait out of
+        // the sign-in step; if it fails, the next launch simply tries again.
+        activity?.detail = "Getting the latest version…"
+        _ = try await runSteamCMD(
+            arguments: ["+quit"], onOutput: { [weak self] output in self?.showTransfer(output) })
         return steamcmd
     }
 
@@ -1112,8 +1006,7 @@ class SteamCMDManager: ObservableObject {
 
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
 
-        downloadProgress = "Downloading app \(appID)..."
-
+        activity?.detail = "Connecting to Steam…"
         try prepareSteamCMD()
 
         let loginName = isLoggedIn ? username : "anonymous"
@@ -1125,15 +1018,12 @@ class SteamCMDManager: ObservableObject {
                 "+app_update", appID, "validate",
                 "+quit",
             ],
-            redacting: isLoggedIn ? [username] : [])
-
-        if output.range(
-            of: #"Error! App '?\d+'? state is 0x"#, options: .regularExpression) != nil
-        {
-            throw SteamCMDError.downloadFailed("App download failed: \(output)")
+            onOutput: { [weak self] output in self?.showTransfer(output) })
+        if isLoggedIn { try requireSession(in: output) }
+        if let message = SteamOutputParser.appFailure(in: output) {
+            throw SteamCMDError.downloadFailed(message)
         }
 
-        downloadProgress = "App download complete"
         lastDownloadedPath = base
         return base
     }
@@ -1182,10 +1072,16 @@ class SteamCMDManager: ObservableObject {
 
     // Convenience: download an app and extract asset roots into the chosen destination.
     func downloadAppAndExtractAssets(appID: String, destination: URL) async throws -> Bool {
+        guard isLoggedIn else { throw SteamCMDError.notLoggedIn }
+        try begin(SteamActivity(title: "Downloading Wallpaper Engine files"))
+        defer { finishActivity() }
         let installDir = try await downloadApp(appID: appID)
+        activity?.detail = "Preparing files…"
+        activity?.fraction = nil
         let roots = findAssetRoots(in: installDir)
         if roots.isEmpty {
-            throw SteamCMDError.downloadFailed("No asset folders found in installed app")
+            throw SteamCMDError.downloadFailed(
+                "Steam didn’t deliver the Wallpaper Engine files. Check that this account owns it.")
         }
         let version = managedAssetVersion(for: roots)
         let versionedDestination = destination.appendingPathComponent(
@@ -1314,46 +1210,28 @@ enum SteamCMDError: LocalizedError {
     case notInstalled
     case notLoggedIn
     case invalidURL
-    case loginFailed(String)
+    case busy
+    case webSignInRequired
+    case signIn(SteamLoginOutcome)
     case downloadFailed(String)
     case permissionDenied(String)
 
     var errorDescription: String? {
         switch self {
         case .notInstalled:
-            let expected1 = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-                "Steam/steamcmd"
-            ).path
-            let expected2 = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-                "Steam/steamcmd.sh"
-            ).path
-            return
-                "SteamCMD not found. Install it or choose an existing executable (expected at \(expected1) or \(expected2))."
+            return "SteamCMD isn’t set up yet. Install it from Settings › Steam."
         case .notLoggedIn:
-            return "You must be logged in to download workshop items"
+            return "Sign in to Steam to download wallpapers."
         case .invalidURL:
-            return
-                "Invalid Steam Workshop URL. Expected format: https://steamcommunity.com/sharedfiles/filedetails/?id=XXXXXXXXX"
-        case .loginFailed(let message):
-            return "Login failed: \(message)"
-        case .downloadFailed(let message):
-            return "Download failed: \(message)"
-        case .permissionDenied(let message):
-            return "Permission issue: \(message)"
+            return "That doesn’t look like a Workshop link. Paste an item’s page address or its ID number."
+        case .busy:
+            return "Another Steam task is still running. Wait for it to finish, or cancel it first."
+        case .webSignInRequired:
+            return "Sign in to Steam Community to read your subscriptions."
+        case .signIn(let outcome):
+            return outcome.message
+        case .downloadFailed(let message), .permissionDenied(let message):
+            return message
         }
-    }
-}
-
-extension String {
-    fileprivate var indicatesSteamLoginFailure: Bool {
-        contains("Invalid Password")
-            || contains("Login Failure")
-            || contains("FAILED")
-            || contains("No cached credentials")
-            || contains("No cached login")
-            || contains("Steam Guard")
-            || contains("two-factor")
-            || contains("requires password")
-            || contains("Enter the current code")
     }
 }

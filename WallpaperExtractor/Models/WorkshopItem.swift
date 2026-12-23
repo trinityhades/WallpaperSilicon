@@ -8,6 +8,7 @@ nonisolated struct ProjectMetadata: Decodable, Sendable {
     let title: String?
     let type: String?
     let author: String?
+    let category: String?
 }
 
 nonisolated struct WorkshopItem: Identifiable, Sendable {
@@ -118,20 +119,8 @@ extension SteamCMDManager {
     }
 
     func deleteWorkshopItem(at url: URL) throws {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return }
-        // Try to move to Trash first for safety
-        if let trashURL = try? fm.url(
-            for: .trashDirectory, in: .userDomainMask, appropriateFor: url, create: false)
-        {
-            let dest = trashURL.appendingPathComponent(url.lastPathComponent)
-            do {
-                try fm.moveItem(at: url, to: dest)
-                return
-            } catch {
-                // Fallback to removeItem
-            }
-        }
-        try fm.removeItem(at: url)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        // The Finder's Trash picks a free name, so a second copy never ends up erased.
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
     }
 }

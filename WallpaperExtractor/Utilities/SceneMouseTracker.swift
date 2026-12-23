@@ -2,12 +2,47 @@ import AppKit
 import Foundation
 import CoreGraphics
 
+struct ScenePointerSnapshot: Equatable {
+    let normalizedPosition: CGPoint
+    let normalizedPreviousPosition: CGPoint
+    let isMouseDown: Bool
+    let clickPulse: Double
+
+    static let center = ScenePointerSnapshot(
+        normalizedPosition: .zero,
+        normalizedPreviousPosition: .zero,
+        isMouseDown: false,
+        clickPulse: 0)
+
+    var shaderPosition: CGPoint {
+        CGPoint(
+            x: (normalizedPosition.x + 1) * 0.5,
+            y: (1 - normalizedPosition.y) * 0.5)
+    }
+
+    var shaderPreviousPosition: CGPoint {
+        CGPoint(
+            x: (normalizedPreviousPosition.x + 1) * 0.5,
+            y: (1 - normalizedPreviousPosition.y) * 0.5)
+    }
+
+    var shaderPointerState: [Double] {
+        [
+            Double(shaderPosition.x),
+            Double(shaderPosition.y),
+            isMouseDown ? 1 : 0,
+            clickPulse,
+        ]
+    }
+}
+
 final class SceneMouseTracker {
     static let shared = SceneMouseTracker()
 
     private let lock = NSLock()
     private var currentLocationStorage: CGPoint = NSEvent.mouseLocation
     private var previousLocationStorage: CGPoint = NSEvent.mouseLocation
+    private var lastRenderedLocationStorage: CGPoint = NSEvent.mouseLocation
     private var isMouseDownStorage = false
     private var lastClickTimestampStorage: TimeInterval = 0
 
@@ -107,29 +142,48 @@ final class SceneMouseTracker {
     }
 
     func normalizedPointerPosition(referenceFrame: CGRect? = nil) -> CGPoint {
-        normalizedPosition(
-            for: currentLocation,
-            referenceFrame: referenceFrame)
+        snapshot(referenceFrame: referenceFrame).normalizedPosition
     }
 
     func normalizedPointerPositionLast(referenceFrame: CGRect? = nil) -> CGPoint {
-        normalizedPosition(
-            for: previousLocation,
-            referenceFrame: referenceFrame)
+        snapshot(referenceFrame: referenceFrame).normalizedPreviousPosition
     }
 
     func pointerState(referenceFrame: CGRect? = nil) -> [Double] {
-        let position = normalizedPosition(
-            for: NSEvent.mouseLocation,
-            referenceFrame: referenceFrame)
-        let down = isMouseDown ? 1.0 : 0.0
-        let clickPulse = clickPulse()
-        return [
-            Double(position.x),
-            Double(position.y),
-            down,
-            clickPulse,
-        ]
+        snapshot(referenceFrame: referenceFrame).shaderPointerState
+    }
+
+    /// Samples the cursor at render time. Position-only scene wallpapers do not
+    /// install global event monitors, so relying only on monitor callbacks leaves
+    /// their pointer frozen at the location captured during startup.
+    func snapshot(referenceFrame: CGRect? = nil) -> ScenePointerSnapshot {
+        let sampledLocation = NSEvent.mouseLocation
+        let sampledButtonDown = NSEvent.pressedMouseButtons & 1 != 0
+        lock.lock()
+        // Previous means the previous rendered sample, not the last event.
+        // A stationary cursor must have zero movement on the following frame.
+        previousLocationStorage = lastRenderedLocationStorage
+        currentLocationStorage = sampledLocation
+        lastRenderedLocationStorage = sampledLocation
+        let currentLocation = currentLocationStorage
+        let previousLocation = previousLocationStorage
+        if sampledButtonDown != isMouseDownStorage {
+            isMouseDownStorage = sampledButtonDown
+            if !sampledButtonDown { lastClickTimestampStorage = Date().timeIntervalSinceReferenceDate }
+        }
+        let isMouseDown = isMouseDownStorage
+        let lastClickTimestamp = lastClickTimestampStorage
+        lock.unlock()
+
+        return ScenePointerSnapshot(
+            normalizedPosition: normalizedPosition(
+                for: currentLocation,
+                referenceFrame: referenceFrame),
+            normalizedPreviousPosition: normalizedPosition(
+                for: previousLocation,
+                referenceFrame: referenceFrame),
+            isMouseDown: isMouseDown,
+            clickPulse: clickPulse(since: lastClickTimestamp))
     }
 
     private func handle(_ event: NSEvent) {
@@ -214,8 +268,7 @@ final class SceneMouseTracker {
             y: min(1, max(-1, y)))
     }
 
-    private func clickPulse() -> Double {
-        let timestamp = lastClickTimestamp
+    private func clickPulse(since timestamp: TimeInterval) -> Double {
         guard timestamp > 0 else { return 0 }
         let elapsed = Date().timeIntervalSinceReferenceDate - timestamp
         guard elapsed >= 0 else { return 0 }
@@ -223,31 +276,4 @@ final class SceneMouseTracker {
         return max(0, 1 - (elapsed / duration))
     }
 
-    private var currentLocation: CGPoint {
-        lock.lock()
-        let value = currentLocationStorage
-        lock.unlock()
-        return value
-    }
-
-    private var previousLocation: CGPoint {
-        lock.lock()
-        let value = previousLocationStorage
-        lock.unlock()
-        return value
-    }
-
-    private var isMouseDown: Bool {
-        lock.lock()
-        let value = isMouseDownStorage
-        lock.unlock()
-        return value
-    }
-
-    private var lastClickTimestamp: TimeInterval {
-        lock.lock()
-        let value = lastClickTimestampStorage
-        lock.unlock()
-        return value
-    }
 }

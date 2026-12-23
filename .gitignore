@@ -13,13 +13,16 @@ DerivedData/
 xcuserdata/
 *.xcscmblueprint
 *.derived-data
+
+# Wallpaper Engine files and wallpapers are never part of this repository
 WallpaperExtractor/assets/
 examples/
 Scratch/
+scratch/
+
 # Swift Package Manager
 .build/
 Packages/
-Package.resolved
 buildServer.json
 
 # CocoaPods
@@ -40,6 +43,8 @@ fastlane/test_output/
 
 # IDE
 .idea/
+.vscode/
+*.profraw
 *.swiftsourceinfo
 
 # Playgrounds
@@ -49,9 +54,7 @@ playground.xcworkspace
 # Other
 *.moved-aside
 *.xcuserstate
-
-# Asset catalogs
-*.xcassets
+Tools/steamcmd/
 
 # Temporary files
 *.tmp
@@ -65,9 +68,6 @@ playground.xcworkspace
 
 # Test output
 Test/
-
-# App icons (if generated)
-*.appiconset
 
 # SwiftPM binary artifacts
 .artifacts/

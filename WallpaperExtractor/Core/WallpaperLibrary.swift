@@ -146,6 +146,12 @@ actor WallpaperLibraryStore {
     private nonisolated(unsafe) var database: OpaquePointer?
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    private let databaseURL: URL?
+
+    /// Tests pass a file of their own; the app uses its Application Support folder.
+    init(databaseURL: URL? = nil) {
+        self.databaseURL = databaseURL
+    }
 
     deinit {
         if let database {
@@ -243,6 +249,23 @@ actor WallpaperLibraryStore {
             }
             try stepDone(statement)
         }
+    }
+
+    /// Saves what a scan found and keeps what the user added: the favorite, the dates.
+    func saveScanned(_ record: WallpaperRecord) throws {
+        var record = record
+        if let existing = try wallpaper(id: record.id) {
+            record.isFavorite = existing.isFavorite
+            record.dateAdded = existing.dateAdded
+            record.lastPlayedAt = existing.lastPlayedAt
+        }
+        try upsert(record)
+    }
+
+    /// Playing a wallpaper must not rewrite an entry the library already has.
+    func addIfMissing(_ record: WallpaperRecord) throws {
+        try bootstrap()
+        if try wallpaper(id: record.id) == nil { try upsert(record) }
     }
 
     func removeWallpaper(id: String) throws {
@@ -384,7 +407,7 @@ actor WallpaperLibraryStore {
 
     private func openIfNeeded() throws {
         guard database == nil else { return }
-        let url = try Self.applicationSupportRoot().appendingPathComponent(Self.databaseFileName)
+        let url = try databaseURL ?? Self.applicationSupportRoot().appendingPathComponent(Self.databaseFileName)
         var handle: OpaquePointer?
         guard sqlite3_open_v2(
             url.path,
@@ -467,6 +490,19 @@ actor WallpaperLibraryStore {
 actor WallpaperLibraryScanner {
     static let shared = WallpaperLibraryScanner()
 
+    /// Hashes from earlier scans, dropped when a file's size or date changes. Wallpapers can be
+    /// hundreds of megabytes, and the library is rescanned after every download.
+    private var knownHashes: [String: String] = [:]
+
+    private func signature(of urls: [URL]) -> String {
+        urls.map { url in
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let size = (attributes?[.size] as? NSNumber)?.int64Value ?? -1
+            let date = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            return "\(url.path)|\(size)|\(date)"
+        }.joined(separator: "\n")
+    }
+
     func scan(roots: [URL], source: WallpaperSourceKind) async -> [WallpaperRecord] {
         let fileManager = FileManager.default
         var records: [WallpaperRecord] = []
@@ -502,6 +538,18 @@ actor WallpaperLibraryScanner {
         return records
     }
 
+    // Keep unavailable records in storage so favorites and playlist references survive a restore.
+    func availableRecords(_ records: [WallpaperRecord]) -> [WallpaperRecord] {
+        records.filter { record in
+            let url = BookmarkStore.resolve(forKey: record.bookmarkKey)
+                ?? record.packagePath.map { URL(fileURLWithPath: $0) } ?? record.rootURL
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+            return FileManager.default.fileExists(atPath: url.path)
+                && (try? record.loadProject()) != nil
+        }
+    }
+
     func record(for url: URL, source: WallpaperSourceKind) throws -> WallpaperRecord {
         guard let record = makeRecord(at: url, source: source) else {
             throw WallpaperLibraryError.invalidProject(url)
@@ -531,7 +579,7 @@ actor WallpaperLibraryScanner {
         switch project.kind {
         case .scene, .preset:
             compatibility = .degraded
-            compatibilityMessage = "Safe Metal base layers are available; shader passes are verified during compilation."
+            compatibilityMessage = "Native scene rendering is available. Check the live preview for unsupported effects and renderer diagnostics."
         case .web, .video, .image:
             compatibility = .ready
             compatibilityMessage = nil
@@ -559,6 +607,9 @@ actor WallpaperLibraryScanner {
     }
 
     private func makeContentHash(project: WallpaperProject, projectData: Data?) -> String {
+        let key = signature(of: [project.projectJSONURL, project.packageURL, project.playableFileURL]
+            .compactMap { $0 })
+        if let known = knownHashes[key] { return known }
         var hasher = SHA256()
         if let projectData { hasher.update(data: projectData) }
         for url in [project.packageURL, project.playableFileURL].compactMap({ $0 }) {
@@ -573,7 +624,9 @@ actor WallpaperLibraryScanner {
                 }
             }
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let hash = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        knownHashes[key] = hash
+        return hash
     }
 }
 
@@ -589,17 +642,33 @@ final class WallpaperLibraryModel: ObservableObject {
     private let store = WallpaperLibraryStore.shared
     private var loadTask: Task<Void, Never>?
 
-    func load() {
+    func load(roots: [URL]? = nil) {
         loadTask?.cancel()
         isLoading = true
         loadTask = Task {
             do {
+                try await store.bootstrap()
+                // Scanning hashes every wallpaper, so show what was saved last time first.
+                if wallpapers.isEmpty {
+                    let saved = try await store.snapshot()
+                    let available = await WallpaperLibraryScanner.shared.availableRecords(saved.wallpapers)
+                    guard !Task.isCancelled else { return }
+                    wallpapers = available
+                    playlists = saved.playlists
+                }
+                let records = await WallpaperLibraryScanner.shared.scan(roots: roots ?? [], source: .steamWorkshop)
+                for record in records {
+                    guard !Task.isCancelled else { return }
+                    try await store.saveScanned(record)
+                }
                 let snapshot = try await store.snapshot()
+                let available = await WallpaperLibraryScanner.shared.availableRecords(snapshot.wallpapers)
                 guard !Task.isCancelled else { return }
-                wallpapers = snapshot.wallpapers
+                wallpapers = available
                 playlists = snapshot.playlists
                 errorMessage = nil
             } catch {
+                guard !Task.isCancelled else { return }
                 errorMessage = error.localizedDescription
             }
             isLoading = false
@@ -611,28 +680,13 @@ final class WallpaperLibraryModel: ObservableObject {
         defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
         let record = try await WallpaperLibraryScanner.shared.record(for: url, source: source)
         BookmarkStore.save(url: url, forKey: record.bookmarkKey)
-        try await store.upsert(record)
+        try await store.saveScanned(record)
         load()
     }
 
-    func synchronize(roots: [URL], source: WallpaperSourceKind = .steamWorkshop) async {
-        isLoading = true
-        let records = await WallpaperLibraryScanner.shared.scan(roots: roots, source: source)
-        do {
-            for record in records {
-                var merged = record
-                if let existing = try await store.wallpaper(id: record.id) {
-                    merged.isFavorite = existing.isFavorite
-                    merged.dateAdded = existing.dateAdded
-                    merged.lastPlayedAt = existing.lastPlayedAt
-                }
-                try await store.upsert(merged)
-            }
-            load()
-        } catch {
-            errorMessage = error.localizedDescription
-            isLoading = false
-        }
+    func synchronize(roots: [URL]) async {
+        load(roots: roots)
+        await loadTask?.value
     }
 
     func setFavorite(_ record: WallpaperRecord, value: Bool) {

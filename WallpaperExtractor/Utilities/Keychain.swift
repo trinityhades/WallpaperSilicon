@@ -6,8 +6,30 @@ nonisolated enum KeychainError: Error {
     case stringEncoding
 }
 
+/// Stands in for the keychain while testing, so tests never read or replace a real account.
+private nonisolated final class EphemeralKeychain: @unchecked Sendable {
+    /// Present only under XCTest or when a developer asks for a throwaway session.
+    static let current: EphemeralKeychain? = {
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil
+            || environment["WALLPAPER_SILICON_EPHEMERAL_KEYCHAIN"] != nil ? EphemeralKeychain() : nil
+    }()
+
+    private let lock = NSLock()
+    private var items: [String: Data] = [:]
+
+    subscript(service: String, account: String) -> Data? {
+        get { lock.withLock { items["\(service)/\(account)"] } }
+        set { lock.withLock { items["\(service)/\(account)"] = newValue } }
+    }
+}
+
 nonisolated struct Keychain {
     static func save(service: String, account: String, data: Data) throws {
+        if let ephemeral = EphemeralKeychain.current {
+            ephemeral[service, account] = data
+            return
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -28,6 +50,7 @@ nonisolated struct Keychain {
     }
 
     static func load(service: String, account: String) -> Data? {
+        if let ephemeral = EphemeralKeychain.current { return ephemeral[service, account] }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -43,6 +66,10 @@ nonisolated struct Keychain {
     }
 
     static func delete(service: String, account: String) {
+        if let ephemeral = EphemeralKeychain.current {
+            ephemeral[service, account] = nil
+            return
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

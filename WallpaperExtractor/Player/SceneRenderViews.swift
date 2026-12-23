@@ -2,6 +2,7 @@ import AVFoundation
 import AppKit
 import WebKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SceneStatusView: View {
     let document: SceneRenderDocument
@@ -68,8 +69,9 @@ struct SceneDiagnosticIndicator: View {
     }
 }
 
-struct SceneRenderDebugPanel: View {
-    @Binding var isExpanded: Bool
+/// The preview's side panel: the wallpaper's own options first, renderer switches last.
+struct SceneOptionsPanel: View {
+    @Binding var showsDiagnostics: Bool
     @Binding var showBaseContent: Bool
     @Binding var showEffectOverlays: Bool
     @Binding var showParticles: Bool
@@ -102,211 +104,94 @@ struct SceneRenderDebugPanel: View {
     let reset: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Button {
-                    isExpanded.toggle()
-                } label: {
-                    Image(systemName: isExpanded ? "sidebar.right" : "slider.horizontal.3")
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 48, height: 48)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.white.opacity(0.92))
-                .help("Scene render debug controls")
-
-                if isExpanded {
-                    Text("Scene Tools")
-                        .font(.headline)
-                        .padding(.leading, 2)
-                    Spacer(minLength: 0)
-                }
-            }
-            .frame(height: 48)
-            .background(.black.opacity(0.55))
-
-            if isExpanded {
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Scene Render Debug")
-                            .font(.headline)
-
-                        SceneWallpaperPropertiesSection(
-                            schemeColor: $wallpaperSchemeColor,
-                            playbackSpeed: $playbackSpeed,
-                            scaleMode: $wallpaperScaleMode,
-                            position: $wallpaperPosition,
-                            flipHorizontally: $wallpaperFlipHorizontally,
-                            imageFilter: $wallpaperImageFilter,
-                            showColorOptions: $wallpaperShowColorOptions,
-                            runtime: scriptRuntime)
-
-                        Divider()
-
-                        Picker("Texture", selection: $textureSelectionMode) {
-                            ForEach(SceneTextureSelectionMode.allCases) { mode in
-                                Text(mode.title).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.menu)
-
-                        Text(textureSelectionMode.detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        Toggle("Show base content", isOn: $showBaseContent)
-                        Toggle("Show effect overlays", isOn: $showEffectOverlays)
-                        Toggle("Show particles", isOn: $showParticles)
-                        Toggle("Hover inspector", isOn: $showHoverInspector)
-                        Toggle("Layer lab", isOn: $showLayerLab)
-                        Toggle(
-                            "Direct metal effects",
-                            isOn: $enableDirectMetalShake)
-
-                        SceneDebugSliderRow(
-                            title: "Direct metal rate",
-                            value: $directMetalAnimationRate,
-                            range: 0.1...2.0,
-                            format: "%.2f")
-
-                        if showLayerLab {
-                            Picker("Lab target", selection: $layerLabTargetID) {
-                                Text("Auto / first layer").tag("")
-                                ForEach(labLayerTargets) { target in
-                                    Text(target.displayTitle).tag(target.id)
-                                }
-                            }
-                            .pickerStyle(.menu)
-
-                            if let target = labLayerTargets.first(where: {
-                                $0.id == layerLabTargetID
-                            }) {
-                                Text(target.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                        }
-
-                        Toggle("Force normal blend", isOn: $forceNormalBlend)
-
-                        SceneDebugSliderRow(
-                            title: "Overlay strength",
-                            value: $overlayStrength,
-                            range: 0...1,
-                            format: "%.2f")
-
-                        SceneDebugSliderRow(
-                            title: "Ray blur",
-                            value: $rayBlur,
-                            range: 0...1,
-                            format: "%.2f")
-
-                        SceneDebugSliderRow(
-                            title: "Cursor parallax",
-                            value: $cursorParallaxStrength,
-                            range: 0...2,
-                            format: "%.2f")
-
-                        SceneDebugSliderRow(
-                            title: "Color adjustments",
-                            value: $colorAdjustmentStrength,
-                            range: 0...1,
-                            format: "%.2f")
-
-                        SceneDebugSliderRow(
-                            title: "Text scale",
-                            value: $textScale,
-                            range: 0.5...3,
-                            format: "%.2f")
-
-                        SceneAudioControlPanel(audioSettings: $audioSettings, tracks: audioTracks)
-
-                        SceneFrameTimingSection(profiler: frameTimingProfiler)
-
-                        SceneEffectTimingSection(profiler: effectTimingProfiler)
-
-                        HStack {
-                            Spacer()
-                            Button("Reset", action: reset)
+        Form {
+            if !ownOptions.isEmpty {
+                Section("This wallpaper’s own options") {
+                    ForEach(ownOptions) { control in
+                        ForEach(control.properties.filter { $0.isVisible(runtime: scriptRuntime) }) { property in
+                            SceneScriptPropertyControl(
+                                groupID: control.id, property: property, runtime: scriptRuntime)
                         }
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .frame(width: isExpanded ? 360 : 48)
-        .background(.regularMaterial)
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(.white.opacity(0.08))
-                .frame(width: 1)
-        }
-    }
-}
-
-struct SceneWallpaperPropertiesSection: View {
-    @Binding var schemeColor: Color
-    @Binding var playbackSpeed: Double
-    @Binding var scaleMode: SceneWallpaperScaleMode
-    @Binding var position: Double
-    @Binding var flipHorizontally: Bool
-    @Binding var imageFilter: SceneWallpaperImageFilter
-    @Binding var showColorOptions: Bool
-    @ObservedObject var runtime: SceneScriptRuntime
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("Properties", systemImage: "slider.horizontal.3")
-                .font(.headline)
-
-            ColorPicker("Scheme color", selection: $schemeColor, supportsOpacity: false)
-
-            SceneDebugSliderRow(
-                title: "Playback rate",
-                value: $playbackSpeed,
-                range: 0...3,
-                format: "%.2f")
-
-            Picker("Alignment", selection: $scaleMode) {
-                ForEach(SceneWallpaperScaleMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
                 }
             }
-            .pickerStyle(.menu)
 
-            SceneDebugSliderRow(
-                title: "Position",
-                value: $position,
-                range: 0...100,
-                format: "%.0f")
-
-            Toggle("Flip", isOn: $flipHorizontally)
-
-            Picker("Image filter", selection: $imageFilter) {
-                ForEach(SceneWallpaperImageFilter.allCases) { filter in
-                    Text(filter.title).tag(filter)
+            Section("Layout") {
+                Picker("Fit", selection: $wallpaperScaleMode) {
+                    ForEach(SceneWallpaperScaleMode.allCases) { Text($0.title).tag($0) }
                 }
+                SceneDebugSliderRow(
+                    title: "Horizontal position", value: $wallpaperPosition, range: 0...100, format: "%.0f%%")
+                Toggle("Flip horizontally", isOn: $wallpaperFlipHorizontally)
             }
-            .pickerStyle(.menu)
 
-            Toggle("Show color options", isOn: $showColorOptions)
+            Section("Appearance") {
+                Picker("Filter", selection: $wallpaperImageFilter) {
+                    ForEach(SceneWallpaperImageFilter.allCases) { Text($0.title).tag($0) }
+                }
+                SceneDebugSliderRow(title: "Speed", value: $playbackSpeed, range: 0...3, format: "%.2f×")
+                ColorPicker("Scheme color", selection: $wallpaperSchemeColor, supportsOpacity: false)
+                Toggle("Tint with this color", isOn: $wallpaperShowColorOptions)
+            }
 
-            if !wallpaperPropertyControls.isEmpty {
-                Divider()
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(wallpaperPropertyControls) { control in
-                        SceneScriptControlGroupView(control: control, runtime: runtime)
-                    }
+            if !audioTracks.isEmpty {
+                Section { SceneAudioControlPanel(audioSettings: $audioSettings, tracks: audioTracks) }
+            }
+
+            Section {
+                DisclosureGroup("Renderer diagnostics", isExpanded: $showsDiagnostics) { diagnostics }
+            } footer: {
+                HStack {
+                    Spacer()
+                    Button("Reset All", action: reset)
+                        .help("Put every option in this panel back to its default")
                 }
             }
         }
+        .formStyle(.grouped)
+        .frame(width: 320)
     }
 
-    private var wallpaperPropertyControls: [SceneScriptControlGroup] {
-        runtime.controls.filter { $0.id == "project-user-properties" }
+    private var ownOptions: [SceneScriptControlGroup] {
+        scriptRuntime.controls.filter { $0.id == "project-user-properties" }
+    }
+
+    @ViewBuilder private var diagnostics: some View {
+        Picker(selection: $textureSelectionMode) {
+            ForEach(SceneTextureSelectionMode.allCases) { Text($0.title).tag($0) }
+        } label: {
+            Text("Textures")
+            Text(textureSelectionMode.detail)
+        }
+        Toggle("Base content", isOn: $showBaseContent)
+        Toggle("Effect overlays", isOn: $showEffectOverlays)
+        Toggle("Particles", isOn: $showParticles)
+        Toggle("Hover inspector", isOn: $showHoverInspector)
+        Toggle("Layer lab", isOn: $showLayerLab)
+        if showLayerLab {
+            Picker(selection: $layerLabTargetID) {
+                Text("First layer").tag("")
+                ForEach(labLayerTargets) { Text($0.displayTitle).tag($0.id) }
+            } label: {
+                Text("Lab target")
+                if let target = labLayerTargets.first(where: { $0.id == layerLabTargetID }) {
+                    Text(target.detail).lineLimit(2)
+                }
+            }
+        }
+        Toggle("Force normal blending", isOn: $forceNormalBlend)
+        Toggle("Direct Metal effects", isOn: $enableDirectMetalShake)
+        SceneDebugSliderRow(
+            title: "Direct Metal rate", value: $directMetalAnimationRate, range: 0.1...2.0, format: "%.2f")
+        SceneDebugSliderRow(title: "Overlay strength", value: $overlayStrength, range: 0...1, format: "%.2f")
+        SceneDebugSliderRow(title: "Ray blur", value: $rayBlur, range: 0...1, format: "%.2f")
+        SceneDebugSliderRow(
+            title: "Cursor parallax", value: $cursorParallaxStrength, range: 0...2, format: "%.2f")
+        SceneDebugSliderRow(
+            title: "Color adjustments", value: $colorAdjustmentStrength, range: 0...1, format: "%.2f")
+        SceneDebugSliderRow(title: "Text scale", value: $textScale, range: 0.5...3, format: "%.2f")
+        SceneFrameTimingSection(profiler: frameTimingProfiler)
+        SceneEffectTimingSection(profiler: effectTimingProfiler)
     }
 }
 
@@ -345,7 +230,7 @@ struct SceneDebugSliderRow: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
-            Slider(value: $value, in: range)
+            Slider(value: $value, in: range).labelsHidden().accessibilityLabel(title)
         }
     }
 }
@@ -365,7 +250,7 @@ struct HTMLPreviewView: NSViewRepresentable {
 
     func updateNSView(_ webView: WKWebView, context: Context) {
         let body = """
-        <html><head><meta name='viewport' content='width=device-width,initial-scale=1'/><style>body{font-family:-apple-system; font-size:13px; color: #FFFFFF; background: transparent; margin:0; padding:6px;} img{max-width:100%; height:auto; display:block;} a{color:#58a6ff;}</style></head><body>
+        <html><head><meta name='color-scheme' content='light dark'/><meta name='viewport' content='width=device-width,initial-scale=1'/><style>body{font-family:-apple-system; font-size:13px; color: -apple-system-label; background: transparent; margin:0; padding:6px;} img{max-width:100%; height:auto; display:block;} a{color:#58a6ff;}</style></head><body>
         \(html)
         </body></html>
         """
@@ -397,7 +282,10 @@ struct SceneScriptDebugSection: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("Enable SceneScript values", isOn: $runtime.enabled)
 
-                    SceneAudioMeterView(levels: runtime.audioBands)
+                    // The live spectrum changes every frame without publishing.
+                    TimelineView(.periodic(from: .now, by: 1.0 / 15)) { _ in
+                        SceneAudioMeterView(levels: runtime.currentAudioBands)
+                    }
 
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
@@ -436,7 +324,6 @@ struct SceneEffectTimingSection: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Text(String(format: "%.2f ms", entry.averageMilliseconds))
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.9))
                             Text(String(format: "%.0f%%", entry.share * 100))
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(.secondary)
@@ -486,7 +373,6 @@ struct SceneFrameTimingSection: View {
                     HStack(spacing: 10) {
                         Text(String(format: "Cadence %.2f ms", profiler.cadenceFrameMilliseconds))
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.92))
                         Text(String(format: "%.1f fps", profiler.cadenceFPS))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -511,7 +397,6 @@ struct SceneFrameTimingSection: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Text(String(format: "%.2f ms", entry.averageMilliseconds))
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.9))
                         Text(String(format: "%.0f%%", entry.share * 100))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -587,7 +472,7 @@ struct SceneScriptControlGroupView: View {
                     .foregroundStyle(.secondary)
             }
 
-            ForEach(control.properties) { property in
+            ForEach(control.properties.filter { $0.isVisible(runtime: runtime) }) { property in
                 SceneScriptPropertyControl(
                     groupID: control.id,
                     property: property,
@@ -618,8 +503,35 @@ struct SceneScriptPropertyControl: View {
                 format: integer ? "%.0f" : "%.2f")
         case .checkbox:
             Toggle(property.label, isOn: boolBinding)
+        case .choice(let options):
+            Picker(property.label, selection: textBinding) {
+                ForEach(options.keys.sorted(), id: \.self) { value in
+                    Text(options[value] ?? value).tag(value)
+                }
+            }
         case .color:
-            ColorPicker(property.label, selection: colorBinding, supportsOpacity: false)
+            SettingColorRow(title: property.label, color: colorBinding)
+        case .file:
+            VStack(alignment: .leading, spacing: 6) {
+                Text(property.label)
+                HStack {
+                    Text(currentText.isEmpty ? "No file selected" : URL(fileURLWithPath: currentText).lastPathComponent)
+                        .lineLimit(1).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Choose File…") {
+                        NSApp.activate(ignoringOtherApps: true)
+                        let panel = NSOpenPanel()
+                        panel.allowedContentTypes = [.image, .movie]
+                        panel.allowsMultipleSelection = false
+                        panel.begin { response in
+                            if response == .OK, let url = panel.url {
+                                _ = url.startAccessingSecurityScopedResource()
+                                runtime.values[groupID]?[property.name] = .text(url.path)
+                            }
+                        }
+                    }
+                }
+            }
         case .text:
             if isHTML(currentText) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -826,7 +738,7 @@ struct SceneCanvasView: View {
                         debugSettings: debugSettings)
                 }
                 if debugSettings.showParticles {
-                    ForEach(document.particleSystems) { system in
+                    ForEach(document.particleSystems.filter { $0.isVisible(settings: debugSettings) }) { system in
                         SceneParticleSystemView(
                             system: system,
                             canvasSize: document.canvasSize,
@@ -977,10 +889,12 @@ struct SceneCanvasView: View {
             }
 
             let parallaxOffset = document.sceneSettings.parallaxOffset(
-                for: layer,
+                depth: layer.displayedParallaxDepth(settings: debugSettings),
                 canvasSize: document.canvasSize,
                 at: time,
-                settings: debugSettings)
+                settings: debugSettings,
+                displacement: document.sceneSettings.parallaxDisplacement(at: time,
+                    settings: debugSettings, pointerPosition: sceneNormalizedPointerPosition()))
 
             let center = CGPoint(
                 x: geometry.origin.x + runtime.offset.width + parallaxOffset.width,
@@ -1057,7 +971,7 @@ struct SceneCanvasView: View {
                 local.x -= state.layer.cropOffset.width * scale
                 local.y -= -state.layer.cropOffset.height * scale
 
-                let angle = -(state.geometry.rotation + state.runtime.rotation)
+                let angle = state.geometry.rotation - state.runtime.rotation
                 let cosA = cos(angle)
                 let sinA = sin(angle)
                 local = CGPoint(
@@ -1249,7 +1163,7 @@ struct SceneLayerView: View {
             }
         }
         .scaleEffect(x: geometry.flipX ? -1 : 1, y: geometry.flipY ? -1 : 1)
-        .rotationEffect(.radians(geometry.rotation + runtime.rotation))
+        .rotationEffect(.radians(-geometry.rotation + runtime.rotation))
         .opacity(geometry.opacity * runtime.opacity)
         .blur(radius: runtime.blur)
         .brightness(layer.baseBrightness + runtime.brightness)
@@ -1680,7 +1594,6 @@ private struct SceneLayerLabRawPreview: View {
             case .text(let text):
                 Text(
                     text.displayString(
-                        at: Date(),
                         settings: SceneRenderDebugSettings(
                             showBaseContent: true,
                             showEffectOverlays: true,
@@ -1888,19 +1801,9 @@ struct SceneLayerContentView: View {
                 }
             }
         case .text(let text):
-            Text(text.displayString(at: Date(), settings: debugSettings))
-                .font(
-                    text.font(
-                        renderScale: renderScale,
-                        layerScale: textLayerScale,
-                        textScale: debugSettings.textScale)
-                )
-                .foregroundStyle(text.color)
-                .multilineTextAlignment(text.textAlignment)
-                .lineLimit(text.lineLimit)
-                .fixedSize(horizontal: !text.limitWidth, vertical: !text.limitRows)
-                .minimumScaleFactor(text.limitWidth || text.limitRows ? 0.25 : 1)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: text.alignment)
+            if let image = text.image(at: time, settings: debugSettings, scale: 1) {
+                Image(nsImage: image).resizable().interpolation(.high)
+            }
         }
     }
 

@@ -70,7 +70,7 @@ actor WallpaperSiliconMigrationCoordinator {
         guard FileManager.default.fileExists(atPath: legacyRoot.path) else { return }
         let records = await WallpaperLibraryScanner.shared.scan(roots: [legacyRoot], source: .migrated)
         for record in records {
-            try? await WallpaperLibraryStore.shared.upsert(record)
+            try? await WallpaperLibraryStore.shared.saveScanned(record)
         }
     }
 }

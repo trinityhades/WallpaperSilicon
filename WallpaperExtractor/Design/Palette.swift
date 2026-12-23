@@ -1,23 +1,28 @@
+import AppKit
 import SwiftUI
 
-// Retro‑futuristic palette: restrained, usable for a desktop app.
-// Values are chosen to avoid pure black/white and to give a memorable but
-// restrained personality (teal primary, magenta accent, amber highlight).
+// Colours come from the app icon: a deep blue field, a sky-blue frame and a warm paper white.
+// Neutrals are left to the system so windows, sheets and menus match the rest of macOS.
 extension Color {
-    // Dominant (60%): calm teal — used for primary actions and accents
-    static let brandPrimary = Color(red: 0.066, green: 0.655, blue: 0.722)
+    /// Main actions and selection. Dark enough in light mode for white button text.
+    static let brandPrimary = dynamic(light: (0.12, 0.33, 0.84), dark: (0.25, 0.53, 0.98))
 
-    // Supporting (30%): vivid magenta for headings, icons, and small emphasis
-    static let brandAccent = Color(red: 1.0, green: 0.235, blue: 0.643)
+    /// The icon's sky blue, for artwork and small emphasis.
+    static let brandAccent = Color(red: 0.25, green: 0.64, blue: 0.99)
 
-    // Accent (10%): warm amber for warnings / highlights
-    static let brandHighlight = Color(red: 1.0, green: 0.722, blue: 0.42)
+    /// The icon's background blue.
+    static let brandDeep = Color(red: 0.05, green: 0.13, blue: 0.50)
 
-    // Neutral tints (avoid pure black/white)
-    static let surfaceLight = Color(red: 0.97, green: 0.98, blue: 0.99)
-    static let surfaceDark = Color(red: 0.09, green: 0.10, blue: 0.11)
+    /// Warnings.
+    static let brandHighlight = dynamic(light: (0.76, 0.42, 0.02), dark: (1.0, 0.72, 0.42))
 
-    static func brandSurface(_ colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark ? surfaceDark : surfaceLight
+    private typealias RGB = (red: Double, green: Double, blue: Double)
+
+    private static func dynamic(light: RGB, dark: RGB) -> Color {
+        let lightColor = NSColor(srgbRed: light.red, green: light.green, blue: light.blue, alpha: 1)
+        let darkColor = NSColor(srgbRed: dark.red, green: dark.green, blue: dark.blue, alpha: 1)
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? darkColor : lightColor
+        })
     }
 }

@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import Darwin
 import SwiftUI
 
 enum SceneDiagnosticSeverity: String, CaseIterable {
@@ -414,11 +415,13 @@ extension SceneEffectKind {
 enum SceneScriptPropertyKind: Equatable {
     case slider(min: Double, max: Double, integer: Bool)
     case checkbox
+    case choice(options: [String: String])
     case color
+    case file
     case text
 }
 
-enum SceneScriptPropertyValue: Equatable {
+enum SceneScriptPropertyValue: Equatable, Codable {
     case number(Double)
     case bool(Bool)
     case text(String)
@@ -481,7 +484,21 @@ struct SceneScriptProperty: Identifiable, Equatable {
     let kind: SceneScriptPropertyKind
     let defaultValue: SceneScriptPropertyValue
 
+    var condition: String? = nil
     var id: String { name }
+
+    func isVisible(runtime: SceneScriptRuntime) -> Bool {
+        guard let condition else { return true }
+        let pattern = #"^\s*(\w+)\.value\s*(!=|==)\s*([\w.-]+)\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+            let match = regex.firstMatch(in: condition, range: NSRange(condition.startIndex..., in: condition)) else { return true }
+        let source = condition as NSString
+        guard let value = runtime.propertyValue(named: source.substring(with: match.range(at:1))) else { return true }
+        let expected = source.substring(with: match.range(at:3))
+        let equal = value.numberValue.flatMap { actual in Double(expected).map { actual == $0 } }
+            ?? (value.textValue == expected)
+        return source.substring(with: match.range(at:2)) == "!=" ? !equal : equal
+    }
 }
 
 struct SceneScriptControlGroup: Identifiable, Equatable {
@@ -498,9 +515,219 @@ struct SceneScriptControlGroup: Identifiable, Equatable {
 
 final class SceneScriptRuntime: ObservableObject {
     @Published private(set) var controls: [SceneScriptControlGroup] = []
-    @Published var values: [String: [String: SceneScriptPropertyValue]] = [:]
+    @Published var values: [String: [String: SceneScriptPropertyValue]] = [:] {
+        didSet {
+            propertiesChanged = true
+            if !isLoadingValues { saveValues() }
+        }
+    }
+    /// The wallpaper the values belong to. Many wallpapers reuse the same property names
+    /// (`newproperty`, `parallax`), so values must never carry over from one to another.
+    private var projectKey: String?
+    private var isLoadingValues = false
+    /// Where changed values are kept between launches; nil keeps them in memory only.
+    var valueStore: UserDefaults? = NSClassFromString("XCTestCase") == nil ? .standard : nil
+    private static let valuesDidChange = Notification.Name("SceneScriptRuntime.valuesDidChange")
+    private var valuesObserver: AnyCancellable?
+
+    init() {
+        // The preview and the desktop show the same wallpaper with separate runtimes.
+        valuesObserver = NotificationCenter.default.publisher(for: Self.valuesDidChange).sink { [weak self] note in
+            guard let self, note.object as AnyObject? !== self,
+                let key = note.userInfo?["key"] as? String, key == self.projectKey else { return }
+            self.loadValues(for: self.controls, keepingCurrent: false)
+        }
+    }
+
+    private var storeKey: String? { projectKey.map { "sceneProperties." + $0 } }
+
+    private func saveValues() {
+        guard let valueStore, let storeKey else { return }
+        // Only what differs from the author's defaults, so an updated wallpaper brings its new ones.
+        var changed = savedValues()
+        for control in controls {
+            let current = values[control.id] ?? [:]
+            changed[control.id] = Dictionary(uniqueKeysWithValues: control.properties.compactMap { property in
+                current[property.name].flatMap { $0 == property.defaultValue ? nil : (property.name, $0) }
+            })
+        }
+        changed = changed.filter { !$0.value.isEmpty }
+        guard changed != savedValues() else { return }
+        valueStore.set(changed.isEmpty ? nil : try? JSONEncoder().encode(changed), forKey: storeKey)
+        NotificationCenter.default.post(name: Self.valuesDidChange, object: self, userInfo: ["key": projectKey ?? ""])
+    }
+
+    private func savedValues() -> [String: [String: SceneScriptPropertyValue]] {
+        guard let storeKey, let data = valueStore?.data(forKey: storeKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: [String: SceneScriptPropertyValue]].self, from: data)) ?? [:]
+    }
+
+    private func loadValues(for controls: [SceneScriptControlGroup], keepingCurrent: Bool) {
+        let saved = savedValues()
+        var next: [String: [String: SceneScriptPropertyValue]] = [:]
+        for control in controls {
+            let current = keepingCurrent ? values[control.id] ?? [:] : [:]
+            for property in control.properties {
+                next[control.id, default: [:]][property.name] = current[property.name]
+                    ?? saved[control.id]?[property.name] ?? property.defaultValue
+            }
+        }
+        isLoadingValues = true
+        values = next
+        isLoadingValues = false
+    }
     @Published var enabled = true
+    /// Bands estimated from the wallpaper's own sound tracks.
     @Published private(set) var audioBands = Array(repeating: 0.0, count: 16)
+    /// The live system spectrum, or nil while it is not available. It changes
+    /// every frame, so it deliberately does not publish to SwiftUI.
+    private(set) var audioSpectrum: SceneAudioSpectrum?
+    private var scriptAudioBands: [String: (resolution: Int, band: Int)] = [:]
+
+    var currentAudioBands: [Double] { audioSpectrum?.bands(16, .average) ?? audioBands }
+
+    func setAudioSpectrum(_ spectrum: SceneAudioSpectrum?) { audioSpectrum = spectrum }
+
+    /// Properties currently set by scripts, by object ID and property name.
+    private var layerOutputs: [Int: [String: SceneScriptOutput]] = [:]
+    private var userSettingsAtScriptChoice: [Int: Bool] = [:]
+    private var scriptOutputs: [String: SceneScriptOutput] = [:]
+    private var engine: SceneScriptEngine?
+    private var animatedSources: [String: SceneJSONValue] = [:]
+    private var pendingEvents: [[String: Any]] = []
+    private var propertiesChanged = false
+    private var lastCursor = CGPoint.zero
+    private(set) var nativeFrameSerial: UInt64 = 0
+    var wallClockProvider: () -> Date = { Date() }
+    var cursorScenePosition = CGPoint.zero
+    /// Offscreen renders wait for the scripts, so each frame shows its own results.
+    var waitsForScripts = false
+    var scriptMessageHandler: ((String) -> Void)?
+
+    var runsScripts: Bool { engine != nil }
+
+    /// Starts the scene's scripts; false when they could not be started.
+    func startScripts(_ program: SceneScriptProgram?) async -> Bool {
+        engine = nil
+        layerOutputs.removeAll(); userSettingsAtScriptChoice.removeAll(); scriptOutputs.removeAll(); pendingEvents.removeAll(); audioSpectrum = nil
+        guard let program, program.hasScripts else { return true }
+        animatedSources = program.animatedBindings.compactMapValues { try? JSONDecoder().decode(SceneJSONValue.self, from: $0) }
+        let next = SceneScriptEngine(program: program)
+        propertiesChanged = false
+        guard await next.start(properties: scriptProperties(), date: wallClockProvider()) else { return false }
+        engine = next
+        adoptScriptOutputs()
+        for event in SceneMediaMonitor.shared.currentEvents { pendingEvents.append(event) }
+        SceneMediaMonitor.shared.add(self)
+        return true
+    }
+
+    func scriptOutput(_ key: String) -> SceneScriptOutput? { enabled ? scriptOutputs[key] : nil }
+
+    func layerValue(_ objectID: Int?, _ property: String) -> SceneScriptOutput? {
+        guard enabled, let objectID, let values = layerOutputs[objectID] else { return nil }
+        return values[property]
+    }
+
+    /// What a script decided about an object's visibility. The last writer wins: once the user
+    /// changes the setting bound to the object, that holds until the script decides anew.
+    func scriptVisibility(_ objectID: Int?, userSetting: Bool?) -> Bool? {
+        guard let objectID, let value = layerValue(objectID, "visible")?.boolValue else { return nil }
+        guard let userSetting else { return value }
+        guard let known = userSettingsAtScriptChoice[objectID] else {
+            userSettingsAtScriptChoice[objectID] = userSetting
+            return value
+        }
+        return known == userSetting ? value : nil
+    }
+
+    func handlesCursor(objectID: Int?) -> Bool {
+        guard enabled, let engine, let objectID else { return false }
+        return engine.handlers.contains { $0.key != "cursorMove" && $0.value.contains(objectID) }
+    }
+
+    func postCursorEvent(_ type: String, objectID: Int) {
+        guard engine != nil, enabled else { return }
+        pendingEvents.append(["type": type, "layer": objectID])
+    }
+
+    func postMediaEvent(_ event: [String: Any]) {
+        guard engine != nil else { return }
+        pendingEvents.append(event)
+    }
+
+    /// Picks up finished script results and hands the scripts this frame's input.
+    func beginFrame(at time: Double, screen: CGSize? = nil, cursorIsDown: Bool = false) {
+        nativeFrameSerial &+= 1
+        guard let engine, enabled else { return }
+        adoptScriptOutputs()
+        var fields: [String: Any] = ["cursor": [cursorScenePosition.x, cursorScenePosition.y,
+            cursorScenePosition.x, cursorScenePosition.y, cursorIsDown]]
+        if let screen { fields["screen"] = [screen.width, screen.height] }
+        var events = pendingEvents
+        if cursorScenePosition != lastCursor { events.append(["type": "cursorMove"]) }
+        fields["events"] = events
+        if propertiesChanged { fields["properties"] = scriptProperties() }
+        if !engine.audioResolutions.isEmpty {
+            fields["audio"] = Dictionary(uniqueKeysWithValues: engine.audioResolutions.map { resolution in
+                (String(resolution), ["left": bands(resolution, .left), "right": bands(resolution, .right),
+                    "average": bands(resolution, .average)])
+            })
+        }
+        if !animatedSources.isEmpty {
+            fields["animated"] = Dictionary(uniqueKeysWithValues: animatedSources.compactMap { key, source in
+                source.sampledVector(at: scriptOutputs["@animation/" + key]?.doubleValue ?? time)
+                    .map { (key, $0.count == 1 ? $0[0] as Any : $0 as Any) }
+            })
+        }
+        // A frame the scripts were too busy for keeps its events for the next one.
+        if engine.submit(.init(time: time, date: wallClockProvider(), fields: fields), waiting: waitsForScripts) {
+            pendingEvents.removeAll(); propertiesChanged = false; lastCursor = cursorScenePosition
+        }
+        if waitsForScripts { adoptScriptOutputs() }
+    }
+
+    private func adoptScriptOutputs() {
+        guard let (values, messages) = engine?.takeOutputs() else { return }
+        for (key, value) in values {
+            scriptOutputs[key] = value
+            let parts = key.split(separator: "/")
+            if parts.count == 2, let id = Int(parts[0]) {
+                layerOutputs[id, default: [:]][String(parts[1])] = value
+                if parts[1] == "visible" { userSettingsAtScriptChoice[id] = nil }
+            }
+        }
+        messages.forEach { scriptMessageHandler?($0) }
+    }
+
+    private func bands(_ resolution: Int, _ channel: SceneAudioSpectrum.Channel) -> [Double] {
+        if let audioSpectrum { return audioSpectrum.bands(resolution, channel) }
+        return (0..<resolution).map { audioBands[$0 * audioBands.count / resolution] }
+    }
+
+    /// User properties and Scene Tools overrides in the form the script engine reads.
+    private func scriptProperties() -> [String: Any] {
+        func plain(_ value: SceneScriptPropertyValue) -> Any {
+            switch value { case .number(let n): return n; case .bool(let b): return b; case .text(let t): return t }
+        }
+        var user: [String: Any] = [:], groups: [String: Any] = [:]
+        for control in controls {
+            let current = values[control.id] ?? [:]
+            if control.id.hasPrefix("script-") {
+                // Only values changed in Scene Tools; the rest follow the scene and its user properties.
+                groups[control.id] = current.filter { name, value in
+                    control.properties.first { $0.name == name }?.defaultValue != value
+                }.mapValues(plain)
+                continue
+            }
+            for property in control.properties {
+                let value = current[property.name] ?? property.defaultValue
+                if case .choice = property.kind { user[property.name] = ["value": value.textValue] }
+                else { user[property.name] = ["value": plain(value), "color": property.kind == .color] }
+            }
+        }
+        return ["user": user, "groups": groups]
+    }
 
     private var smoothValues: [String: Double] = [:]
     private var lastSampleTimes: [String: TimeInterval] = [:]
@@ -520,26 +747,18 @@ final class SceneScriptRuntime: ObservableObject {
             }
             .joined(separator: "|")
         let bandFingerprint =
-            audioBands
+            currentAudioBands
             .prefix(4)
             .map { String(format: "%.2f", $0) }
             .joined(separator: ",")
         return "\(enabled ? "on" : "off"):\(valueFingerprint):\(bandFingerprint)"
     }
 
-    func configure(controls newControls: [SceneScriptControlGroup]) {
+    func configure(controls newControls: [SceneScriptControlGroup], project: String? = nil) {
+        let sameProject = project == projectKey
+        projectKey = project
         controls = newControls
-        var nextValues: [String: [String: SceneScriptPropertyValue]] = [:]
-
-        for control in newControls {
-            var groupValues = values[control.id] ?? [:]
-            for property in control.properties where groupValues[property.name] == nil {
-                groupValues[property.name] = property.defaultValue
-            }
-            nextValues[control.id] = groupValues
-        }
-
-        values = nextValues
+        loadValues(for: newControls, keepingCurrent: sameProject)
         lock.lock()
         smoothValues = smoothValues.filter { smoothValue in
             newControls.contains { $0.id == smoothValue.key }
@@ -601,7 +820,8 @@ final class SceneScriptRuntime: ObservableObject {
     }
 
     func scriptedDouble(from value: SceneJSONValue, at time: TimeInterval) -> Double? {
-        guard enabled,
+        // A running engine is authoritative; this estimate only covers scenes without one.
+        guard enabled, engine == nil,
             let scriptValue = SceneScriptValue(value: value),
             scriptValue.kind == .audioScale
         else {
@@ -609,10 +829,9 @@ final class SceneScriptRuntime: ObservableObject {
         }
 
         let scriptValues = values[scriptValue.id] ?? [:]
-        let frequency = Int(
-            (scriptValues["frequency"]?.numberValue
-                ?? scriptValue.propertyValue(named: "frequency")?.numberValue
-                ?? 0).rounded())
+        let authoredFrequency = (scriptValues["frequency"]?.numberValue
+            ?? scriptValue.propertyValue(named: "frequency")?.numberValue).map { Int($0.rounded()) }
+        let frequency = authoredFrequency ?? 0
         let smoothing =
             scriptValues["smoothing"]?.numberValue
             ?? scriptValue.propertyValue(named: "smoothing")?.numberValue
@@ -627,7 +846,14 @@ final class SceneScriptRuntime: ObservableObject {
             ?? 1.2
         let baseValue = scriptValue.baseNumber ?? 0
         let bandIndex = max(0, min(audioBands.count - 1, frequency))
-        let target = audioBands.indices.contains(bandIndex) ? audioBands[bandIndex] : 0
+        let target: Double
+        if let audioSpectrum {
+            let source = audioSource(of: scriptValue)
+            let bands = audioSpectrum.bands(source.resolution, .average)
+            target = bands[max(0, min(bands.count - 1, authoredFrequency ?? source.band))]
+        } else {
+            target = audioBands.indices.contains(bandIndex) ? audioBands[bandIndex] : 0
+        }
         let smoothed = smoothedAudioValue(
             id: scriptValue.id,
             target: target,
@@ -644,6 +870,30 @@ final class SceneScriptRuntime: ObservableObject {
             return vector
         }
         return [scalar]
+    }
+
+    /// Which band a script without a frequency slider reads, taken from
+    /// `registerAudioBuffers(<resolution>)` and `average[<band>]`.
+    private func audioSource(of value: SceneScriptValue) -> (resolution: Int, band: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = scriptAudioBands[value.id] { return cached }
+        let script = value.script
+        func capture(_ pattern: String) -> String? {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                let match = regex.firstMatch(in: script, range: NSRange(script.startIndex..., in: script)),
+                let range = Range(match.range(at: 1), in: script) else { return nil }
+            return String(script[range])
+        }
+        func number(_ token: String?) -> Int? {
+            guard let token else { return nil }
+            return Int(token) ?? capture(#"\b(?:let|var|const)\s+\#(token)\s*=\s*(\d+)"#).flatMap { Int($0) }
+        }
+        let resolution = number(capture(#"registerAudioBuffers\(\s*(?:engine\.AUDIO_RESOLUTION_)?(\w+)\s*\)"#)) ?? 16
+        let result = (resolution: [16, 32, 64].contains(resolution) ? resolution : 16,
+            band: number(capture(#"\baverage\[\s*(\w+)\s*\]"#)) ?? 0)
+        scriptAudioBands[value.id] = result
+        return result
     }
 
     private func smoothedAudioValue(
@@ -795,6 +1045,20 @@ enum SceneScriptPropertyParser {
     static func displayLabel(for rawLabel: String) -> String {
         let localizations: [String: String] = [
             "ui_editor_properties_audio_frequency": "Audio frequency",
+            "ui_browse_context_menu_default": "Default",
+            "ui_editor_gizmo_rotate": "Rotation",
+            "ui_editor_properties_proportional_size": "Size",
+            "ui_editor_properties_scale": "Display ratio",
+            "ui_browse_monitors_posititon": "Vertical position",
+            "ui_editor_effect_xray_title": "X-Ray image or video",
+            "ui_editor_character_separation_view_background": "Background image or video",
+            "ui_editor_welcome_modal_resize_toggle_label": "Scale",
+            "ui_editor_properties_edges": "Border",
+            "ui_editor_properties_alpha": "Opacity",
+            "ui_editor_effect_local_contrast_title": "Local contrast",
+            "ui_browse_properties_brightness": "Brightness",
+            "ui_editor_properties_monochrome": "Monochrome",
+            "ui_browse_properties_scheme_color": "Scheme color",
             "ui_editor_properties_audio_response": "Audio response",
             "ui_editor_properties_min": "Minimum",
             "ui_editor_properties_max": "Maximum",

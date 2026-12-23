@@ -162,6 +162,20 @@ func performCompilation(_ request: WallpaperShaderCompileRequest) throws -> Wall
     crossReflect.inputs?.forEach { reflection.stageInputs[$0.name] = $0.location }
     crossReflect.outputs?.forEach { reflection.stageOutputs[$0.name] = $0.location }
 
+    // SPIRV-Cross is allowed to compact Metal resource indices after dead-resource
+    // elimination. Its JSON reflection still describes the original SPIR-V bindings,
+    // which can therefore disagree with the generated MSL entry point. The runtime
+    // must bind the indices Metal actually sees, so replace texture/sampler reflection
+    // with attributes parsed from the sanitized MSL.
+    let metalTextures = metalResourceBindings(in: mslSource, attribute: "texture")
+    if !metalTextures.isEmpty {
+        reflection.textures = metalTextures
+    }
+    let metalSamplers = metalResourceBindings(in: mslSource, attribute: "sampler")
+    if !metalSamplers.isEmpty {
+        reflection.samplers = metalSamplers
+    }
+
     var diagLines = glslangDiagnostics.components(separatedBy: .newlines)
     if diagLines.first?.hasSuffix("shader.\(ext)") == true {
         diagLines.removeFirst()
@@ -174,6 +188,24 @@ func performCompilation(_ request: WallpaperShaderCompileRequest) throws -> Wall
         diagnostics: diagLines.filter { !$0.isEmpty },
         cacheKey: ""
     )
+}
+
+func metalResourceBindings(in source: String, attribute: String) -> [String: Int] {
+    let escapedAttribute = NSRegularExpression.escapedPattern(for: attribute)
+    let pattern = #"\b([A-Za-z_]\w*)\s*\[\[\s*"#
+        + escapedAttribute
+        + #"\s*\(\s*(\d+)\s*\)\s*\]\]"#
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return [:] }
+    let range = NSRange(source.startIndex..<source.endIndex, in: source)
+    var bindings: [String: Int] = [:]
+    for match in regex.matches(in: source, range: range) {
+        guard let nameRange = Range(match.range(at: 1), in: source),
+            let indexRange = Range(match.range(at: 2), in: source),
+            let index = Int(source[indexRange])
+        else { continue }
+        bindings[String(source[nameRange])] = index
+    }
+    return bindings
 }
 
 func metalEntryPoint(in source: String, stage: WallpaperShaderStage) -> String? {

@@ -13,48 +13,49 @@ struct WallpaperExtractorApp: App {
     @StateObject private var desktopPlayer = WallpaperDesktopPlayer.shared
     @StateObject private var releaseServices = ReleaseServices.shared
 
+    private var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
     var body: some Scene {
-        WindowGroup {
+        Window("Wallpaper Silicon", id: "library") {
             ContentView()
                 .environmentObject(extractor)
-                .accentColor(.brandPrimary)
-                .frame(minWidth: 680, minHeight: 480)
+                .tint(.brandPrimary)
+                .frame(minWidth: 940, minHeight: 600)
                 .onAppear {
+                    guard !isRunningTests else { return }
                     releaseServices.configure()
                     // Cleanup temp directory once at launch
                     extractor.cleanupTemporaryRawDirectory()
                     Task {
                         await WallpaperSiliconMigrationCoordinator.shared.runIfNeeded()
-                        WallpaperLibraryModel.shared.load()
+                        SteamCMDManager.shared.reloadSavedState()
+                        // This replaces the load that ContentView started, so it scans the same folders.
+                        WallpaperLibraryModel.shared.load(
+                            roots: SteamCMDManager.shared.workshopContentRoots)
                         await desktopPlayer.restoreLastActiveProject()
                     }
                 }
-                .onOpenURL { url in
-                    Task {
-                        try? await extractor.extractPackage(from: url)
-                    }
-                }
         }
-        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1180, height: 760)
+        .windowToolbarStyle(.unified)
         .commands {
             AppCommands()
         }
 
         MenuBarExtra {
-            DesktopWallpaperMenuBarView()
-                .environmentObject(extractor)
+            MenuBarPanel()
+                .tint(.brandPrimary)
         } label: {
-            Label(
-                "Wallpaper Silicon",
-                systemImage: desktopPlayer.isActive
-                    ? "display" : "display.trianglebadge.exclamationmark")
+            Label("Wallpaper Silicon", systemImage: desktopPlayer.isActive ? "display" : "display.slash")
         }
         .menuBarExtraStyle(.window)
 
         Settings {
             WallpaperSiliconSettingsView()
+                .tint(.brandPrimary)
         }
-
     }
 }

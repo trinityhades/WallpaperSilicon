@@ -756,6 +756,12 @@ class PackageExtractor: ObservableObject {
     }
 }
 
+struct ExtractedImage: Identifiable {
+    let id = UUID()
+    let image: NSImage
+    let name: String
+}
+
 enum ExtractionError: LocalizedError {
     case accessDenied
     case invalidFormat
