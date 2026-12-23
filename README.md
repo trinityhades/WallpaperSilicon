@@ -72,7 +72,18 @@ Look inside any `.pkg`, preview its textures and export what you need as PNG, MP
 
 ## Install
 
-There is no packaged download yet, so for now you build it yourself. You need Xcode 26 or later.
+1. Download the DMG from the [latest release](https://github.com/trinityhades/WallpaperSilicon/releases/latest).
+2. Open it and drag **Wallpaper Silicon** to **Applications**.
+3. Open the app. macOS will say it could not be checked. Click **Done**.
+4. Go to **System Settings › Privacy & Security**, scroll down and click **Open Anyway**, then confirm.
+
+You only do steps 3 and 4 once per version. They are needed because the app is not notarized by Apple, which requires a paid developer account. Only download it from this page. If you would rather not allow it, build it yourself.
+
+There are no automatic updates yet, so check back here for new versions.
+
+### Build it yourself
+
+You need Xcode 26 or later.
 
 ```sh
 git clone https://github.com/trinityhades/WallpaperSilicon.git
@@ -91,7 +102,7 @@ xcodebuild -project WallpaperExtractor.xcodeproj -scheme WallpaperExtractor \
   CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
 ```
 
-The app is then in `build/DerivedData/Build/Products/Release`.
+The app is then in `build/DerivedData/Build/Products/Release`. To make a DMG like the one in the releases, run `Tools/build-dmg.sh`.
 
 ## First launch
 

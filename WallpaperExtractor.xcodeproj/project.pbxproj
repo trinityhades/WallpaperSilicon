@@ -575,7 +575,7 @@ codesign --force --sign \"$SIGN_IDENTITY\" --timestamp=none --preserve-metadata=
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 2.0.0;
+				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.trinitycodes.WallpaperSilicon;
 				PRODUCT_MODULE_NAME = WallpaperSilicon;
 				PRODUCT_NAME = "Wallpaper Silicon";
@@ -631,7 +631,7 @@ codesign --force --sign \"$SIGN_IDENTITY\" --timestamp=none --preserve-metadata=
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 2.0.0;
+				MARKETING_VERSION = 1.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.trinitycodes.WallpaperSilicon;
 				PRODUCT_MODULE_NAME = WallpaperSilicon;
 				PRODUCT_NAME = "Wallpaper Silicon";

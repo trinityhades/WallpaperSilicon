@@ -6,7 +6,7 @@ By contributing, you agree that your work is licensed under the [GNU General Pub
 
 ## Build
 
-Follow [Install](README.md#install) in the README. The Xcode project and scheme are still named `WallpaperExtractor`, after the app this one grew out of.
+Follow [Build it yourself](README.md#build-it-yourself) in the README. The Xcode project and scheme are still named `WallpaperExtractor`, after the app this one grew out of.
 
 | Folder | Contents |
 | --- | --- |
