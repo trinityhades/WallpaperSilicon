@@ -35,10 +35,17 @@ codesign --verify --deep --strict "${APP}"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Contents/Info.plist")"
 DMG="${OUT}/Wallpaper-Silicon-${VERSION}.dmg"
-cp "${ROOT}/LICENSE" "${STAGE}/LICENSE.txt"
-cp "${ROOT}/PRIVACY.md" "${STAGE}/Privacy Policy.md"
-cp "${ROOT}/THIRD_PARTY_NOTICES.md" "${STAGE}/Third-Party Notices.md"
-cp -R "${ROOT}/ThirdPartyLicenses" "${STAGE}/Third-Party Licenses"
-ln -s /Applications "${STAGE}/Applications"
-hdiutil create -quiet -volname "Wallpaper Silicon" -srcfolder "${STAGE}" -ov -format UDZO "${DMG}"
+# Set DMGBUILD to use an installed dmgbuild (https://github.com/dmgbuild/dmgbuild).
+if [[ -z "${DMGBUILD:-}" ]]; then
+  python3 -m venv "${OUT}/dmgbuild"
+  "${OUT}/dmgbuild/bin/pip" install --quiet dmgbuild==2.0.0
+  DMGBUILD="${OUT}/dmgbuild/bin/dmgbuild"
+fi
+"${DMGBUILD}" -s "${ROOT}/Tools/dmg/settings.py" -D root="${ROOT}" -D app="${APP}" \
+  "Wallpaper Silicon" "${DMG}"
+
+MOUNT="$(mktemp -d)"
+hdiutil attach -quiet -nobrowse -readonly -mountpoint "${MOUNT}" "${DMG}"
+trap 'hdiutil detach -quiet "${MOUNT}"' EXIT
+codesign --verify --deep --strict "${MOUNT}/Wallpaper Silicon.app"
 shasum -a 256 "${DMG}"
