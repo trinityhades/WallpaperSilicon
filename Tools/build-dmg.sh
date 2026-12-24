@@ -48,4 +48,6 @@ MOUNT="$(mktemp -d)"
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "${MOUNT}" "${DMG}"
 trap 'hdiutil detach -quiet "${MOUNT}"' EXIT
 codesign --verify --deep --strict "${MOUNT}/Wallpaper Silicon.app"
+"${ROOT}/Tools/make-appcast.sh" "${DMG}" "${MOUNT}/Wallpaper Silicon.app" \
+  "${PACKAGES}/artifacts/sparkle/Sparkle/bin"
 shasum -a 256 "${DMG}"

@@ -124,7 +124,7 @@ final class WallpaperDesktopPlayer: ObservableObject {
             let contentView = WallpaperProjectPlayerView(
                 project: assignedProject,
                 showChrome: false,
-                forceMuted: shouldMute,
+                isSilentCopy: shouldMute,
                 scriptRuntime: sceneScriptRuntime,
                 displayID: WallpaperDisplayAssignments.shared.id(for: screen)
             )

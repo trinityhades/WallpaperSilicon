@@ -14,9 +14,12 @@ struct MetalSceneCanvasView: NSViewRepresentable {
     let document: SceneRenderDocument
     let debugSettings: SceneRenderDebugSettings
     let frameRate: Double
+    let muted: Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(document: document, settings: debugSettings)
+        let coordinator = Coordinator(document: document, settings: debugSettings)
+        coordinator.isMuted = muted
+        return coordinator
     }
 
     func makeNSView(context: Context) -> MTKView {
@@ -35,6 +38,7 @@ struct MetalSceneCanvasView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: MTKView, context: Context) {
+        context.coordinator.isMuted = muted
         context.coordinator.update(document: document, settings: debugSettings)
         view.preferredFramesPerSecond = max(1, Int(frameRate.rounded()))
         let budget = WallpaperPlaybackPolicyController.shared.budget
@@ -143,6 +147,10 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             ]
         }
         private var videoPlayers: [URL: VideoLayerState] = [:]
+        /// Videos inside a scene can carry sound of their own.
+        var isMuted = false {
+            didSet { videoPlayers.values.forEach { $0.player.isMuted = isMuted } }
+        }
         private var videoTextureCache: CVMetalTextureCache?
 
         init(document: SceneRenderDocument, settings: SceneRenderDebugSettings) {
@@ -1157,6 +1165,7 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                 item.add(output)
                 let player = AVPlayer(playerItem: item)
                 player.actionAtItemEnd = .none
+                player.isMuted = isMuted
                 NotificationCenter.default.addObserver(
                     forName: .AVPlayerItemDidPlayToEndTime,
                     object: item,

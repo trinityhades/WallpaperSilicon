@@ -10,7 +10,8 @@ import WebKit
 struct WallpaperProjectPlayerView: View {
     let project: WallpaperProject
     let showChrome: Bool
-    let forceMuted: Bool?
+    /// Keeps this copy quiet because another display already plays the same sound.
+    let isSilentCopy: Bool
     let scriptRuntime: SceneScriptRuntime?
     let displayID: String?
     @State private var showsSceneOptions = false
@@ -27,13 +28,13 @@ struct WallpaperProjectPlayerView: View {
     init(
         project: WallpaperProject,
         showChrome: Bool = true,
-        forceMuted: Bool? = nil,
+        isSilentCopy: Bool = false,
         scriptRuntime: SceneScriptRuntime? = nil,
         displayID: String? = nil
     ) {
         self.project = project
         self.showChrome = showChrome
-        self.forceMuted = forceMuted
+        self.isSilentCopy = isSilentCopy
         self.scriptRuntime = scriptRuntime
         self.displayID = displayID
     }
@@ -92,7 +93,7 @@ struct WallpaperProjectPlayerView: View {
                             contentSize: CGSize(width: 16, height: 9),
                             settings: wallpaperPropertySettings
                         ) {
-                            WebWallpaperView(url: url, projectRootURL: project.rootURL)
+                            WebWallpaperView(url: url, projectRootURL: project.rootURL, muted: effectiveMuted)
                         }
                     } else {
                         PlayerErrorView(message: "Missing web wallpaper file.")
@@ -155,7 +156,7 @@ struct WallpaperProjectPlayerView: View {
     }
 
     private var effectiveMuted: Bool {
-        if let forced = forceMuted { return forced }
+        if isSilentCopy { return true }
         if let id = displayID,
            let per = WallpaperDisplaySettings.shared.bool(forKey: "wallpaperPlayerMuted", displayID: id) {
             return per
@@ -320,9 +321,21 @@ private struct PlayerErrorView: View {
     }
 }
 
+extension WKWebView {
+    /// WebKit has no public switch for the sound of a whole page. This one also covers Web Audio
+    /// and frames, which a script in the page could not.
+    func setAudioMuted(_ muted: Bool) {
+        let selector = NSSelectorFromString("_setPageMuted:")
+        guard responds(to: selector), let method = method(for: selector) else { return }
+        typealias SetPageMuted = @convention(c) (AnyObject, Selector, UInt) -> Void
+        unsafeBitCast(method, to: SetPageMuted.self)(self, selector, muted ? 1 : 0)
+    }
+}
+
 private struct WebWallpaperView: NSViewRepresentable {
     let url: URL
     let projectRootURL: URL
+    let muted: Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(projectRootURL: projectRootURL)
@@ -381,6 +394,7 @@ private struct WebWallpaperView: NSViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.setValue(false, forKey: "drawsBackground")
+        webView.setAudioMuted(muted)
         context.coordinator.load(url: url, into: webView)
         return webView
     }
@@ -396,6 +410,7 @@ private struct WebWallpaperView: NSViewRepresentable {
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
+        webView.setAudioMuted(muted)
         guard context.coordinator.loadedURL != url else { return }
         context.coordinator.load(url: url, into: webView)
     }

@@ -39,6 +39,6 @@ A scene's preview lists the unsupported features it uses.
 ## Before a notarized release
 
 - Turn on the App Sandbox for the shader compiler service. It already runs in its own process with time and resource limits.
-- Sign and notarize the app, and set up its update feed
+- Sign and notarize the app
 - Review the privacy policy and trademarks
 - Record performance and energy use on a base M1

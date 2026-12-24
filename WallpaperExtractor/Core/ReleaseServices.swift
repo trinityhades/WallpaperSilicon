@@ -15,6 +15,7 @@ final class ReleaseServices: ObservableObject {
     static let shared = ReleaseServices()
 
     @Published private(set) var canCheckForUpdates = false
+    @Published private(set) var lastUpdateCheck: Date?
     private var diagnosticsStarted = false
 
 #if canImport(Sparkle)
@@ -37,6 +38,12 @@ final class ReleaseServices: ObservableObject {
     func setAutomaticUpdateChecks(_ enabled: Bool) {
 #if canImport(Sparkle)
         updaterController.updater.automaticallyChecksForUpdates = enabled
+#endif
+    }
+
+    func setAutomaticUpdateInstalls(_ enabled: Bool) {
+#if canImport(Sparkle)
+        updaterController.updater.automaticallyDownloadsUpdates = enabled
 #endif
     }
 
@@ -80,16 +87,19 @@ final class ReleaseServices: ObservableObject {
 
     private func configureUpdates() {
 #if canImport(Sparkle)
-        guard let feedURL = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String,
-              !feedURL.isEmpty else {
-            canCheckForUpdates = false
-            return
-        }
+        // The library window calls this again each time it opens.
+        guard !canCheckForUpdates else { return }
+        // Sparkle shows an error at launch when it has an address but no key.
+        let info = Bundle.main.infoDictionary ?? [:]
+        guard ["SUFeedURL", "SUPublicEDKey"].allSatisfy({ (info[$0] as? String)?.isEmpty == false }) else { return }
 
-        updaterController.updater.automaticallyChecksForUpdates = UserDefaults.standard.object(
-            forKey: "WallpaperSilicon.checksForUpdates"
-        ) as? Bool ?? true
+        let defaults = UserDefaults.standard, updater = updaterController.updater
+        updater.automaticallyChecksForUpdates = defaults.object(
+            forKey: "WallpaperSilicon.checksForUpdates") as? Bool ?? true
+        updater.automaticallyDownloadsUpdates = defaults.object(
+            forKey: "WallpaperSilicon.installsUpdates") as? Bool ?? true
         updaterController.startUpdater()
+        updater.publisher(for: \.lastUpdateCheckDate).assign(to: &$lastUpdateCheck)
         canCheckForUpdates = true
 #endif
     }

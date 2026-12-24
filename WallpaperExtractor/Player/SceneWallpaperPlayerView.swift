@@ -2520,12 +2520,13 @@ struct SceneWallpaperPlayerView: View {
             if audioSettings != persistedAudioSettings {
                 audioSettings = persistedAudioSettings
             }
+            // Before loading, which starts the sound. Later changes arrive below.
+            model.setMuted(muted)
             await model.load(
                 project: project,
                 textureSelectionMode: textureSelectionMode,
                 scriptRuntime: providedScriptRuntime ?? ownedScriptRuntime,
                 audioSettings: persistedAudioSettings)
-            model.setMuted(muted)
         }
         .onChange(of: audioSettings) { _, newValue in
             saveAudioSettings(newValue)
@@ -2564,13 +2565,15 @@ struct SceneWallpaperPlayerView: View {
                 MetalSceneCanvasView(
                     document: document,
                     debugSettings: debugSettings,
-                    frameRate: effectiveFrameRate)
+                    frameRate: effectiveFrameRate,
+                    muted: muted)
             }
 #else
             MetalSceneCanvasView(
                 document: document,
                 debugSettings: debugSettings,
-                frameRate: effectiveFrameRate)
+                frameRate: effectiveFrameRate,
+                muted: muted)
 #endif
         }
     }

@@ -33,6 +33,7 @@ private struct GeneralSettings: View {
     @State private var launchError: String?
     @AppStorage("WallpaperSilicon.diagnosticsConsent") private var diagnosticsConsent = false
     @AppStorage("WallpaperSilicon.checksForUpdates") private var checksForUpdates = true
+    @AppStorage("WallpaperSilicon.installsUpdates") private var installsUpdates = true
 
     var body: some View {
         Form {
@@ -47,8 +48,23 @@ private struct GeneralSettings: View {
                         releaseServices.setAutomaticUpdateChecks(enabled)
                     }
                     .disabled(!releaseServices.canCheckForUpdates)
+                Toggle(isOn: $installsUpdates) {
+                    Text("Install updates automatically")
+                    Text("They download in the background and install when you quit the app.")
+                }
+                .onChange(of: installsUpdates) { _, enabled in
+                    releaseServices.setAutomaticUpdateInstalls(enabled)
+                }
+                .disabled(!releaseServices.canCheckForUpdates || !checksForUpdates)
                 if releaseServices.canCheckForUpdates {
-                    Button("Check Now") { releaseServices.checkForUpdates() }
+                    LabeledContent {
+                        Button("Check for Updates…") { releaseServices.checkForUpdates() }
+                    } label: {
+                        Text("Version \(Self.version)")
+                        if let date = releaseServices.lastUpdateCheck {
+                            Text("Last checked \(date.formatted(date: .abbreviated, time: .shortened))")
+                        }
+                    }
                 } else {
                     Text("This build doesn’t receive updates.").font(.callout).foregroundStyle(.secondary)
                 }
@@ -64,6 +80,8 @@ private struct GeneralSettings: View {
             }
         }
     }
+
+    private static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
 
     private func updateLaunchAtLogin(_ enabled: Bool) {
         guard enabled != (SMAppService.mainApp.status == .enabled) else { return }

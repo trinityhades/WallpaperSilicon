@@ -77,9 +77,9 @@ Look inside any `.pkg`, preview its textures and export what you need as PNG, MP
 3. Open the app. macOS will say it could not be checked. Click **Done**.
 4. Go to **System Settings › Privacy & Security**, scroll down and click **Open Anyway**, then confirm.
 
-You only do steps 3 and 4 once per version. They are needed because the app is not notarized by Apple, which requires a paid developer account. Only download it from this page. If you would rather not allow it, build it yourself.
+You only do steps 3 and 4 once per download. They are needed because the app is not notarized by Apple, which requires a paid developer account. Only download it from this page. If you would rather not allow it, build it yourself.
 
-There are no automatic updates yet, so check back here for new versions.
+The app updates itself from version 1.0.2 on. You can turn that off or check by hand under **Settings › General**. If you have an older version, download the new one once.
 
 ### Build it yourself
 
