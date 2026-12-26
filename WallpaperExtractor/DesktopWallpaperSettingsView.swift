@@ -40,6 +40,8 @@ struct DisplaySettingsView: View {
     @AppStorage("sceneRenderWallpaperImageFilter") private var wallpaperImageFilterRaw =
         SceneWallpaperImageFilter.none.rawValue
     @AppStorage("sceneRenderWallpaperShowColorOptions") private var wallpaperShowColorOptions = false
+    @AppStorage(HDRHighlights.enabledKey) private var hdrHighlights = false
+    @AppStorage(HDRHighlights.strengthKey) private var hdrStrength = HDRHighlights.defaultStrength
     @AppStorage("sceneRenderTextureSelectionMode") private var textureSelectionModeRaw =
         SceneTextureSelectionMode.automatic.rawValue
 
@@ -94,6 +96,10 @@ struct DisplaySettingsView: View {
         }
         .frame(width: style == .sheet ? 520 : nil, height: style == .sheet ? 640 : 520)
         .sheet(isPresented: $showsWallpaperPicker) { wallpaperPicker }
+    }
+
+    private var supportsHDR: Bool {
+        (selectedScreen.map { [$0] } ?? NSScreen.screens).contains { HDRHighlights.isSupported(on: $0) }
     }
 
     private var isScene: Bool {
@@ -174,6 +180,17 @@ struct DisplaySettingsView: View {
                 set: { string("sceneRenderWallpaperImageFilter", $wallpaperImageFilterRaw).wrappedValue = $0.rawValue }
             )) {
                 ForEach(SceneWallpaperImageFilter.allCases) { Text($0.title).tag($0) }
+            }
+            let hdr = bool(HDRHighlights.enabledKey, $hdrHighlights)
+            Toggle(isOn: hdr) {
+                Text("HDR highlights")
+                Text(supportsHDR
+                    ? "Makes bright parts brighter than normal white. Pauses on battery. Works best below full screen brightness."
+                    : "This display does not support HDR.")
+            }
+            .disabled(!supportsHDR)
+            if hdr.wrappedValue, supportsHDR {
+                slider("HDR strength", double(HDRHighlights.strengthKey, $hdrStrength), 0...1, percent)
             }
             slider("Speed", double("sceneRenderPlaybackSpeed", $playbackSpeed), 0...3) {
                 $0.formatted(.number.precision(.fractionLength(0...2))) + "×"
@@ -338,6 +355,8 @@ struct DisplaySettingsView: View {
             WallpaperDisplaySettings.shared.removeAll(for: id)
         } else {
             showBaseContent = true
+            hdrHighlights = false
+            hdrStrength = HDRHighlights.defaultStrength
             showEffectOverlays = true
             showParticles = true
             forceNormalBlend = false

@@ -23,7 +23,7 @@ Approximate:
 
 Missing:
 
-- HDR bloom
+- HDR bloom. **HDR highlights** brightens the finished picture of any wallpaper instead
 - Tube lights, shadows, and lights on normal maps, 3D models and particles
 - Covers of songs played in Spotify
 - Particles tumbling around the x and y axes
