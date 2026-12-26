@@ -142,6 +142,8 @@ struct WallpaperProjectPlayerView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Previews show controls over the picture, which must keep their colors.
+            .overlay { if !showChrome { HDRHighlightsView(displayID: displayID).allowsHitTesting(false) } }
         }
     }
 
