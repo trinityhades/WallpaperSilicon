@@ -124,7 +124,7 @@ final class AppRouter: ObservableObject {
 
     /// Runs `action` once SteamCMD is installed and signed in, asking for whichever is missing.
     func withSteam(reason: String, perform action: @escaping @MainActor () -> Void) {
-        guard !steam.isSteamCMDInstalled || !steam.isLoggedIn else { return action() }
+        guard !steam.isSteamCMDInstalled || steam.needsRosetta || !steam.isLoggedIn else { return action() }
         pendingSteamAction = action
         sheet = .connectSteam(reason: reason)
     }

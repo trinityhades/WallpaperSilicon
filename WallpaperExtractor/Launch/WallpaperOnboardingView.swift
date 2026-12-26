@@ -215,7 +215,7 @@ struct WallpaperOnboardingView: View {
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
             case .steam:
-                continueButton(isComplete: steam.isSteamCMDInstalled && steam.isLoggedIn)
+                continueButton(isComplete: steam.isSteamCMDInstalled && !steam.needsRosetta && steam.isLoggedIn)
             case .files:
                 continueButton(isComplete: steam.hasWallpaperEngineAssets)
             case .ready:

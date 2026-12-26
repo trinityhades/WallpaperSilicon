@@ -108,7 +108,7 @@ The app is then in `build/DerivedData/Build/Products/Release`. To make a DMG lik
 
 Setup walks you through three things. Each can be skipped and finished later in Settings.
 
-1. **Connect Steam.** The app can install SteamCMD, Valve's download tool, for you.
+1. **Connect Steam.** The app can install SteamCMD, Valve's download tool, for you. SteamCMD is Intel-only, so setup also installs Apple's Rosetta if your Mac doesn't have it.
 2. **Get the scene files.** Scenes use shared files from Wallpaper Engine. The app downloads them with your account or uses a copy you already have.
 3. **Pick a wallpaper.**
 

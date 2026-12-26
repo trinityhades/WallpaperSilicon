@@ -139,6 +139,8 @@ struct SteamConnectView: View {
         Group {
             if !steam.isSteamCMDInstalled || steam.activity?.title == "Setting up SteamCMD" {
                 installer
+            } else if steam.needsRosetta || steam.activity?.title == "Installing Rosetta" {
+                rosettaInstaller
             } else if steam.isLoggedIn {
                 signedIn
             } else if steam.loginPhase == .awaitingPhoneApproval {
@@ -150,6 +152,10 @@ struct SteamConnectView: View {
         .frame(maxWidth: 400)
         .animation(.snappy(duration: 0.2), value: model.stage)
         .animation(.snappy(duration: 0.2), value: steam.loginPhase)
+        // Rosetta may have been installed outside the app.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            steam.objectWillChange.send()
+        }
         .onChange(of: steam.isLoggedIn) { _, signedIn in if signedIn { onSignedIn() } }
         .fileImporter(isPresented: $showsLocator, allowedContentTypes: [.item]) { result in
             if case .success(let url) = result {
@@ -197,6 +203,46 @@ struct SteamConnectView: View {
                 _ = try await steam.installSteamCMD(
                     to: try WallpaperLibraryStore.applicationSupportRoot()
                         .appendingPathComponent("SteamCMD", isDirectory: true))
+            } catch SteamProcessRunnerError.cancelled {
+            } catch {
+                installError = error.localizedDescription
+            }
+        }
+    }
+
+    private var rosettaInstaller: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            header(symbol: "cpu", title: "Install Rosetta",
+                subtitle: "Valve makes SteamCMD for Intel Macs only. Rosetta is Apple’s free tool that lets it run on Apple silicon.")
+            if let activity = steam.activity {
+                SteamActivityView(activity: activity) {
+                    Task { await steam.cancelCurrentOperation() }
+                }
+                .padding(12)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+            } else {
+                if let installError { InlineMessage(installError) }
+                Button(action: installRosetta) {
+                    Text("Agree and Install Rosetta").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+                Text("By installing, you agree to Apple’s [software license](https://www.apple.com/legal/sla/).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    private func installRosetta() {
+        installError = nil
+        Task {
+            do {
+                try await steam.installRosetta()
+                // An account from before is still signed in, so nothing else would continue.
+                if steam.isLoggedIn { onSignedIn() }
             } catch SteamProcessRunnerError.cancelled {
             } catch {
                 installError = error.localizedDescription
