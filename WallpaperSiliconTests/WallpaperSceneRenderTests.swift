@@ -1674,6 +1674,67 @@ final class WallpaperSceneRenderTests: XCTestCase {
         return Double(sum) / Double(frame.count / 4 * 3)
     }
 
+    /// Older puppets store shorter vertices. Unread, their picture shows as the unassembled sheet of parts.
+    func testOlderPuppetFormatIsRead() throws {
+        var data = Data("MDLV0016\0".utf8)
+        func words(_ values: UInt32...) { for value in values { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } } }
+        func floats(_ values: Float...) { for value in values { words(value.bitPattern) } }
+        words(0x01800009, 1, 1)
+        data.append(Data("m.json\0".utf8))
+        words(0, 0x01800009, 3 * 52)
+        for corner in [(Float(0), Float(0)), (10, 0), (0, 10)] {
+            floats(corner.0, corner.1, 0)
+            words(0, 0, 0, 0)
+            floats(1, 0, 0, 0, corner.0 / 10, corner.1 / 10)
+        }
+        words(6)
+        data.append(contentsOf: [0, 0, 1, 0, 2, 0])
+        let end = UInt32(data.count + 9 + 9 + 12 + 64 + 2)
+        data.append(Data("MDLS0002\0".utf8))
+        words(end, 1)
+        data.append(0)
+        words(1, .max, 64)
+        floats(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+        data.append(contentsOf: [0, 0])
+        let model = try XCTUnwrap(ScenePuppetModel.decode(data, textureSize: CGSize(width: 10, height: 10)))
+        XCTAssertTrue(model.hasDecodedSkinning)
+        XCTAssertEqual(model.vertices.map(\.position), [CGPoint(x: 0, y: 0), CGPoint(x: 10, y: 0), CGPoint(x: 0, y: 10)])
+        XCTAssertEqual(model.vertices.map(\.uv), [CGPoint(x: 0, y: 0), CGPoint(x: 1, y: 0), CGPoint(x: 0, y: 1)])
+        XCTAssertEqual(model.triangles.count, 1)
+    }
+
+    func testInstalledSceneAssemblesItsOlderPuppets() async throws {
+        let (document, settings) = try await installedScene("2963605825")
+        let puppets = document.layers.compactMap { layer -> ScenePuppetModel? in
+            if case .puppet(let puppet) = layer.content { return puppet.model }
+            return nil
+        }
+        XCTAssertEqual(puppets.count, 3)
+        XCTAssertTrue(puppets.allSatisfy { $0.hasDecodedSkinning && !$0.clips.isEmpty })
+        let renderer = MetalSceneCanvasView.Coordinator(document: document, settings: settings)
+        for time in [2.0, 3.0] {
+            let frame = readBGRA(try await renderer.renderFrameForTesting(size: CGSize(width: 1280, height: 720), elapsed: time))
+            attachPNG(frame: frame, width: 1280, height: 720, name: "Lucy-\(Int(time))")
+        }
+    }
+
+    /// These scenes rely on numbers being spread over colors in nitro, hue shift, lens and grading effects.
+    func testInstalledScenesTranslateMixedWidthEffects() async throws {
+        for id in ["3575790438", "3375169697", "3437894876"] {
+            let (document, settings) = try await installedScene(id)
+            for layer in document.layers { for effect in layer.effects { for pass in effect.shaderPasses {
+                XCTAssertTrue(pass.compiledFragment != nil && pass.compiledVertex != nil,
+                    "\(id) \(layer.id) \(pass.shaderName): \(pass.supportStatus)")
+            } } }
+            let renderer = MetalSceneCanvasView.Coordinator(document: document, settings: settings)
+            var texture: MTLTexture?
+            for step in 0..<30 {
+                texture = try await renderer.renderFrameForTesting(size: CGSize(width: 1280, height: 720), elapsed: 2 + Double(step) / 30)
+            }
+            attachPNG(frame: readBGRA(try XCTUnwrap(texture)), width: 1280, height: 720, name: "Mixed-\(id)")
+        }
+    }
+
     /// The sun is a light object whose intensity follows a slider.
     func testInstalledSceneFollowsItsSunSlider() async throws {
         var brightness: [Double] = []
