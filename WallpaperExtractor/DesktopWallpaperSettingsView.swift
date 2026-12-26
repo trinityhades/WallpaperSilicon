@@ -41,6 +41,7 @@ struct DisplaySettingsView: View {
         SceneWallpaperImageFilter.none.rawValue
     @AppStorage("sceneRenderWallpaperShowColorOptions") private var wallpaperShowColorOptions = false
     @AppStorage(HDRHighlights.enabledKey) private var hdrHighlights = false
+    @AppStorage(HDRHighlights.pausesOnBatteryKey) private var hdrPausesOnBattery = true
     @AppStorage(HDRHighlights.strengthKey) private var hdrStrength = HDRHighlights.defaultStrength
     @AppStorage("sceneRenderTextureSelectionMode") private var textureSelectionModeRaw =
         SceneTextureSelectionMode.automatic.rawValue
@@ -185,12 +186,16 @@ struct DisplaySettingsView: View {
             Toggle(isOn: hdr) {
                 Text("HDR highlights")
                 Text(supportsHDR
-                    ? "Makes bright parts brighter than normal white. Pauses on battery. Works best below full screen brightness."
+                    ? "Makes bright parts brighter than normal white. Works best below full screen brightness."
                     : "This display does not support HDR.")
             }
             .disabled(!supportsHDR)
             if hdr.wrappedValue, supportsHDR {
                 slider("HDR strength", double(HDRHighlights.strengthKey, $hdrStrength), 0...1, percent)
+                Toggle(isOn: bool(HDRHighlights.pausesOnBatteryKey, $hdrPausesOnBattery)) {
+                    Text("Pause HDR on battery")
+                    Text("HDR uses more power.")
+                }
             }
             slider("Speed", double("sceneRenderPlaybackSpeed", $playbackSpeed), 0...3) {
                 $0.formatted(.number.precision(.fractionLength(0...2))) + "×"
@@ -356,6 +361,7 @@ struct DisplaySettingsView: View {
         } else {
             showBaseContent = true
             hdrHighlights = false
+            hdrPausesOnBattery = true
             hdrStrength = HDRHighlights.defaultStrength
             showEffectOverlays = true
             showParticles = true

@@ -12,6 +12,7 @@ import SwiftUI
 nonisolated struct HDRHighlights: Equatable {
     static let enabledKey = "wallpaperHDRHighlights"
     static let strengthKey = "wallpaperHDRHighlightsStrength"
+    static let pausesOnBatteryKey = "wallpaperHDRHighlightsPauseOnBattery"
     static let defaultStrength = 0.5
     /// The color value that keeps its brightness.
     static let pivot = 0.35
@@ -31,6 +32,12 @@ nonisolated struct HDRHighlights: Equatable {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
             let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() else { return false }
         return source as String == kIOPMBatteryPowerKey
+    }
+
+    /// Whether highlights rest while the Mac runs on battery. They do unless the person says otherwise.
+    @MainActor static func pausesOnBattery(displayID: String?) -> Bool {
+        displayID.flatMap { WallpaperDisplaySettings.shared.bool(forKey: pausesOnBatteryKey, displayID: $0) }
+            ?? UserDefaults.standard.object(forKey: pausesOnBatteryKey) as? Bool ?? true
     }
 
     @MainActor static func isSupported(on screen: NSScreen?) -> Bool {
@@ -110,7 +117,7 @@ final class HDRHighlightsLayerView: NSView {
 
     private var isAllowed: Bool {
         HDRHighlights.isSupported(on: window?.screen)
-            && (strengthOverride != nil || !HDRHighlights.isOnBattery)
+            && (strengthOverride != nil || !HDRHighlights.pausesOnBattery(displayID: displayID) || !HDRHighlights.isOnBattery)
             && !WallpaperPlaybackPolicyController.shared.budget.isSuspended
     }
 
