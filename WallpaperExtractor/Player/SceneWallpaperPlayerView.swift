@@ -9522,7 +9522,6 @@ private final class SceneAssetStore {
         let fileManager = FileManager.default
         var discovered: [URL] = []
         var seenPaths = Set<String>()
-        var currentURL = rootURL.standardizedFileURL
 
         func appendIfValidAssetRoot(_ candidate: URL) {
             var isDirectory: ObjCBool = false
@@ -9569,44 +9568,7 @@ private final class SceneAssetStore {
             appendIfValidAssetRoot(bundledRoot)
         }
 
-        func appendNestedAssetRoots(under parent: URL) {
-            guard
-                let children = try? fileManager.contentsOfDirectory(
-                    at: parent,
-                    includingPropertiesForKeys: [.isDirectoryKey],
-                    options: [.skipsHiddenFiles])
-            else {
-                return
-            }
-
-            for child in children {
-                appendIfValidAssetRoot(child.appendingPathComponent("assets", isDirectory: true))
-
-                // Handle layouts like "<repo>/<folder>/wallpaper_engine/assets".
-                if let grandchildren = try? fileManager.contentsOfDirectory(
-                    at: child,
-                    includingPropertiesForKeys: [.isDirectoryKey],
-                    options: [.skipsHiddenFiles])
-                {
-                    for grandchild in grandchildren {
-                        appendIfValidAssetRoot(
-                            grandchild.appendingPathComponent("assets", isDirectory: true))
-                    }
-                }
-            }
-        }
-
-        while true {
-            appendIfValidAssetRoot(currentURL.appendingPathComponent("assets", isDirectory: true))
-
-            appendNestedAssetRoots(under: currentURL)
-
-            let parentURL = currentURL.deletingLastPathComponent().standardizedFileURL
-            if parentURL.path == currentURL.path {
-                break
-            }
-            currentURL = parentURL
-        }
+        for candidate in DefaultWallpaperAssetSettings.sharedRoots(above: rootURL) { appendIfValidAssetRoot(candidate) }
 
         return discovered
     }
