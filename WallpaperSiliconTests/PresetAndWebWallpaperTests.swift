@@ -117,4 +117,16 @@ final class PresetAndWebWallpaperTests: XCTestCase {
         init(_ action: @escaping () -> Void) { self.action = action }
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) { action() }
     }
+
+    /// Listing the home folder's children made macOS ask about Desktop, Downloads and more.
+    func testSharedAssetsAreFoundWithoutLookingIntoOtherFolders() {
+        let home = URL(fileURLWithPath: "/Users/someone")
+        let steam = home.appendingPathComponent("Library/Application Support/Steam/steamapps")
+        let roots = DefaultWallpaperAssetSettings.sharedRoots(above: steam.appendingPathComponent("workshop/content/431960/1"))
+            .map(\.path)
+        XCTAssertTrue(roots.contains(steam.appendingPathComponent("common/wallpaper_engine/assets").path))
+        for name in ["Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures"] {
+            XCTAssertFalse(roots.contains { $0.hasPrefix(home.appendingPathComponent(name).path) }, name)
+        }
+    }
 }

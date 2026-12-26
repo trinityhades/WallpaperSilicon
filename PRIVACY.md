@@ -10,4 +10,6 @@ Crash and performance diagnostics are optional and disabled by default. When ena
 
 Audio-reactive wallpapers can follow the sound the Mac is playing. This is off by default and additionally requires macOS permission. While it is on and a visible wallpaper uses it, Wallpaper Silicon keeps less than half a second of system output in memory to measure its frequency spectrum. The sound is never written to disk, included in diagnostics, or sent anywhere, and the microphone is not used.
 
+Wallpapers that show the current song get its title from what Music and Spotify announce on this Mac. For the album cover, Wallpaper Silicon asks the Music app, which requires macOS permission. This happens only while such a wallpaper runs. The song and cover are never written to disk or sent anywhere.
+
 The app looks for updates on its GitHub releases page once a day and installs them automatically. Both can be turned off in Settings. GitHub receives the request and its IP address, as with any download; no information about you or your library is sent. Wallpaper Silicon does not operate an incoming network listener; web wallpapers load through a private in-process URL scheme.

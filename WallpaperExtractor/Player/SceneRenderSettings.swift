@@ -110,6 +110,23 @@ struct SceneWallpaperPropertySettings {
     let flipHorizontally: Bool
     let imageFilter: SceneWallpaperImageFilter
     let showColorOptions: Bool
+    var verticalPosition = 50.0
+
+    /// Where a picture of `content` size sits in the viewport. Moving it up or down needs room, so a
+    /// picture that just covers the screen is enlarged as far as the move takes.
+    func placement(viewport: CGSize, content: CGSize) -> (scale: CGFloat, offset: CGSize) {
+        let up = CGFloat(clamp(verticalPosition, 0, 100) / 50 - 1)
+        let slack = content.height - viewport.height
+        var scale: CGFloat = 1
+        var vertical = -slack / 2 * up
+        if up != 0, slack > -1 {
+            let shift = abs(up) * max(slack / 2, viewport.height * 0.15)
+            scale = max(1, (viewport.height + 2 * shift) / max(1, content.height))
+            vertical = up > 0 ? -shift : shift
+        }
+        let horizontal = (content.width * scale - viewport.width) * CGFloat(0.5 - clamp(position, 0, 100) / 100)
+        return (scale, CGSize(width: horizontal, height: vertical))
+    }
 
     static let `default` = SceneWallpaperPropertySettings(
         schemeColor: Color(red: 0.12, green: 0.08, blue: 1.0),

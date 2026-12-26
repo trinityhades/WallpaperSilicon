@@ -116,7 +116,7 @@ Steam's website keeps its own sign-in, so syncing private subscriptions asks you
 
 ## What works, and what doesn't yet
 
-Many Workshop scenes play well, but this is not a perfect copy of Wallpaper Engine. Particle paths differ slightly, and HDR bloom and scene lighting are missing. Previews tell you when a wallpaper uses something unsupported. [docs/STATUS.md](docs/STATUS.md) has the details.
+Many Workshop scenes play well, but this is not a perfect copy of Wallpaper Engine. Particle paths differ slightly, and HDR bloom and some kinds of lighting are missing. Previews tell you when a wallpaper uses something unsupported. [docs/STATUS.md](docs/STATUS.md) has the details.
 
 ## How it works
 

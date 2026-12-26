@@ -1668,6 +1668,107 @@ final class WallpaperSceneRenderTests: XCTestCase {
         XCTAssertGreaterThan(stride(from: 0, to: frame.count, by: 4).filter { frame[$0] > 25 }.count, 1_000)
     }
 
+    private func average(_ frame: [UInt8]) -> Double {
+        var sum = 0
+        for index in stride(from: 0, to: frame.count, by: 4) { sum += Int(frame[index]) + Int(frame[index + 1]) + Int(frame[index + 2]) }
+        return Double(sum) / Double(frame.count / 4 * 3)
+    }
+
+    /// The sun is a light object whose intensity follows a slider.
+    func testInstalledSceneFollowsItsSunSlider() async throws {
+        var brightness: [Double] = []
+        for sun in [0.0, 34, 60] {
+            let (document, settings) = try await installedScene("3559330480")
+            XCTAssertEqual(document.lights.count, 4)
+            settings.scriptRuntime?.values["project-user-properties"]?["sunintensity"] = .number(sun)
+            let renderer = MetalSceneCanvasView.Coordinator(document: document, settings: settings)
+            let frame = readBGRA(try await renderer.renderFrameForTesting(size: CGSize(width: 1280, height: 720), elapsed: 2))
+            attachPNG(frame: frame, width: 1280, height: 720, name: "Sun-\(Int(sun))")
+            brightness.append(average(frame))
+        }
+        XCTAssertGreaterThan(brightness[1], brightness[0] + 5, "\(brightness)")
+        XCTAssertGreaterThan(brightness[2], brightness[1] + 5, "\(brightness)")
+    }
+
+    func testInstalledSceneShowsTheCoverFromMusic() async throws {
+        let monitor = SceneMediaMonitor.shared, ask = monitor.askMusic
+        defer { monitor.askMusic = ask; monitor.receive(["", "", "", "", "", "Stopped"]) }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        for x in 0..<64 { for y in 0..<64 { bitmap.setColor(NSColor(deviceRed: 0, green: 1, blue: y < 32 ? 0 : 1, alpha: 1), atX: x, y: y) } }
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        monitor.askMusic = {
+            var reply = MusicAppReply(source: #"{"Song", "Artist", "Album", "", "", "Playing", ""}"#)
+            reply?.cover = png
+            return reply
+        }
+        let (document, settings) = try await installedScene("3742935404")
+        settings.scriptRuntime?.waitsForScripts = true
+        for _ in 0..<100 where monitor.cover == nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNotNil(monitor.cover)
+        let renderer = MetalSceneCanvasView.Coordinator(document: document, settings: settings)
+        var frame: [UInt8] = []
+        for step in 0..<90 {
+            frame = readBGRA(try await renderer.renderFrameForTesting(size: CGSize(width: 1280, height: 720), elapsed: 1 + Double(step) / 30))
+        }
+        attachPNG(frame: frame, width: 1280, height: 720, name: "Cover")
+        let green = stride(from: 0, to: frame.count, by: 4).filter { frame[$0 + 1] > 200 && frame[$0 + 2] < 60 }.count
+        XCTAssertGreaterThan(green, 2_000)
+    }
+
+    func testVerticalPositionMovesThePictureWithoutUncoveringTheScreen() {
+        let view = CGSize(width: 1600, height: 900)
+        func place(_ vertical: Double, _ content: CGSize) -> (scale: CGFloat, offset: CGSize) {
+            var properties = SceneWallpaperPropertySettings.default
+            properties.verticalPosition = vertical
+            return properties.placement(viewport: view, content: content)
+        }
+        for content in [CGSize(width: 1600, height: 900), CGSize(width: 2133, height: 900), CGSize(width: 1600, height: 1200)] {
+            XCTAssertEqual(place(50, content).scale, 1)
+            XCTAssertEqual(place(50, content).offset.height, 0)
+            var last = CGFloat.infinity
+            for vertical in stride(from: 0.0, through: 100, by: 10) {
+                let (scale, offset) = place(vertical, content)
+                XCTAssertLessThan(offset.height, last)
+                last = offset.height
+                XCTAssertGreaterThanOrEqual(content.height * scale / 2 - abs(offset.height), view.height / 2 - 0.01)
+            }
+        }
+        // With bars above and below, the picture moves between the edges at its own size.
+        let bars = place(100, CGSize(width: 1600, height: 600))
+        XCTAssertEqual(bars.scale, 1)
+        XCTAssertEqual(abs(bars.offset.height), 150)
+    }
+
+    func testVerticalPositionMovesARenderedScene() async throws {
+        let image = NSImage(size: CGSize(width: 64, height: 64), flipped: false) { rect in
+            NSColor.white.setFill(); rect.fill()
+            NSColor.black.setFill(); CGRect(x: 0, y: 0, width: 64, height: 32).fill()
+            return true
+        }
+        let layer = fixtureLayer(content: .image(image), blend: .normal, size: CGSize(width: 64, height: 64))
+        var whiteRows: [Int] = []
+        for vertical in [0.0, 50, 100] {
+            var properties = SceneWallpaperPropertySettings.default
+            properties.verticalPosition = vertical
+            let renderer = MetalSceneCanvasView.Coordinator(document: fixtureDocument(layer: layer,
+                size: CGSize(width: 64, height: 64), background: .black), settings: fixtureSettings(properties: properties))
+            let frame = readBGRA(try await renderer.renderFrameForTesting(size: CGSize(width: 64, height: 64)))
+            whiteRows.append((0..<64).filter { frame[($0 * 64 + 32) * 4] > 128 }.count)
+        }
+        // The white half is on top: 0% shows more of the top, 100% more of the bottom.
+        XCTAssertEqual(whiteRows[1], 32, accuracy: 1)
+        XCTAssertGreaterThan(whiteRows[0], 38, "\(whiteRows)")
+        XCTAssertLessThan(whiteRows[2], 26, "\(whiteRows)")
+    }
+
+    func testMusicReplyIsRead() throws {
+        let reply = try XCTUnwrap(MusicAppReply(source: #"{"A \"B\", «c»", "Artist", "Album", "", "Pop", "Paused", «data tdtaFFD80a»}"#))
+        XCTAssertEqual(reply.texts, [#"A "B", «c»"#, "Artist", "Album", "", "Pop", "Paused"])
+        XCTAssertEqual(reply.cover, Data([0xFF, 0xD8, 0x0A]))
+        XCTAssertNil(MusicAppReply(source: "\"\""))
+    }
+
     /// This scene has its sound effect behind an option that is off by default.
     func testInstalledAudioSceneMovesWithSound() async throws {
         for id in ["3472320337"] {

@@ -64,6 +64,8 @@ nonisolated struct SceneScriptProgram: @unchecked Sendable {
     let canvasSize: CGSize
 
     var hasScripts: Bool { !bindings.isEmpty }
+    /// Whether a script waits for the cover of the current song.
+    var usesCovers: Bool { bindings.contains { ($0["script"] as? String)?.contains("mediaThumbnailChanged") == true } }
 
     /// `groupID` names the Scene Tools control group of a scripted value.
     init?(sceneData data: Data, groupID: ([String: Any]) -> String?) {
