@@ -9,6 +9,7 @@ struct WallpaperLibraryView: View {
     @ObservedObject private var player = WallpaperDesktopPlayer.shared
     @State private var search = ""
     @State private var filter: Filter = .all
+    @State private var ageRating: WallpaperAgeRating?
     @AppStorage("WallpaperSilicon.librarySort") private var sort: LibrarySort = .title
     @AppStorage("WallpaperSilicon.libraryShowsDetails") private var showsDetails = true
     @State private var previewProject: WallpaperProject?
@@ -32,9 +33,20 @@ struct WallpaperLibraryView: View {
         }
     }
 
+    private func matchesAgeRating(_ record: WallpaperRecord) -> Bool {
+        ageRating == nil || record.ageRating == ageRating
+    }
+
+    private var isFiltered: Bool { filter != .all || ageRating != nil }
+
+    private func clearFilters() {
+        filter = .all
+        ageRating = nil
+    }
+
     private var visibleWallpapers: [WallpaperRecord] {
         library.wallpapers.filter { record in
-            matches(record, filter)
+            matches(record, filter) && matchesAgeRating(record)
                 && (search.isEmpty || record.title.localizedCaseInsensitiveContains(search)
                     || (record.author?.localizedCaseInsensitiveContains(search) ?? false))
         }.sorted { lhs, rhs in
@@ -176,9 +188,17 @@ struct WallpaperLibraryView: View {
             ContentUnavailableView {
                 Label("No results for “\(search)”", systemImage: "magnifyingglass")
             } description: {
-                Text(filter == .all ? "Check the spelling or try another word." : "Only the chosen filter was searched.")
+                Text(isFiltered ? "Only the chosen filters were searched." : "Check the spelling or try another word.")
             } actions: {
-                if filter != .all { Button("Search All Wallpapers") { filter = .all } }
+                if isFiltered { Button("Search All Wallpapers", action: clearFilters) }
+            }
+        } else if let ageRating {
+            ContentUnavailableView {
+                Label("No matching wallpapers", systemImage: "line.3.horizontal.decrease.circle")
+            } description: {
+                Text("Nothing here is rated \(ageRating.rawValue).")
+            } actions: {
+                Button("Show Any Age Rating") { self.ageRating = nil }
             }
         } else {
             ContentUnavailableView {
@@ -192,6 +212,22 @@ struct WallpaperLibraryView: View {
     }
 
     private var filters: some View {
+        HStack(spacing: 0) {
+            kindFilters
+            Picker("Age Rating", selection: $ageRating) {
+                Text("Any Age Rating").tag(WallpaperAgeRating?.none)
+                Divider()
+                ForEach(WallpaperAgeRating.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .help("Filter by age rating")
+            .accessibilityLabel("Age Rating")
+            .padding(.trailing, 20)
+        }
+    }
+
+    private var kindFilters: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 chip("All", .all)
@@ -210,7 +246,7 @@ struct WallpaperLibraryView: View {
     private func chip(_ title: String, _ value: Filter, systemImage: String? = nil) -> some View {
         FilterChip(
             title: title, systemImage: systemImage,
-            count: library.wallpapers.count { matches($0, value) },
+            count: library.wallpapers.count { matches($0, value) && matchesAgeRating($0) },
             isSelected: filter == value
         ) { filter = value }
     }
@@ -298,7 +334,7 @@ struct WallpaperLibraryView: View {
 
     private func preview(_ record: WallpaperRecord) {
         router.selectedWallpaperID = record.id
-        do { previewProject = try record.loadProject() } catch { router.present(error) }
+        router.loadPlayable(record) { previewProject = $0 }
     }
 
     private func delete(_ record: WallpaperRecord) {
@@ -479,6 +515,7 @@ private struct WallpaperInspector: View {
                 if let played = record.lastPlayedAt {
                     row("Last played", played.formatted(.relative(presentation: .named)))
                 }
+                if let rating = record.ageRating { row("Age rating", rating.rawValue) }
                 row("Source", record.workshopID == nil ? "This Mac" : "Steam Workshop")
             }
             .font(.callout)

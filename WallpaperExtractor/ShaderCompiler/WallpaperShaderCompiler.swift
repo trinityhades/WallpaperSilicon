@@ -466,6 +466,12 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
                         contentsOf: swizzle(for: targetDimension),
                         at: suffixStart)
                 }
+            } else if let constructor = expression.range(of: #"^vec[234](?=\s*\()"#, options: .regularExpression),
+                vectorDimension(String(expression[constructor])) > targetDimension,
+                let close = matchingCallClose(in: expression),
+                expression.index(after: close) == expression.endIndex
+            {
+                expression += swizzle(for: targetDimension)
             } else if let identifierRange = expression.range(
                 of: #"[A-Za-z_]\w*"#,
                 options: .regularExpression),
@@ -552,14 +558,15 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
     private func rewriteBooleanArithmetic(_ source: String) -> String {
         var result = source
         // Match left-hand boolean expression: (a < b) * c or (a < b) / c
-        let leftPattern = #"(\(\s*[^)]+?(?:[<>]=?|==|!=)[^)]+?\))\s*([\*\/])"#
+        // A semicolon means the parenthesis opens a `for` header.
+        let leftPattern = #"(\(\s*[^);]+?(?:[<>]=?|==|!=)[^);]+?\))\s*([\*\/])"#
         result = result.replacingOccurrences(
             of: leftPattern,
             with: "float$1 $2",
             options: .regularExpression)
 
         // Match right-hand boolean expression: c * (a < b) or c / (a < b)
-        let rightPattern = #"([\*\/])\s*(\(\s*[^)]+?(?:[<>]=?|==|!=)[^)]+?\))"#
+        let rightPattern = #"([\*\/])\s*(\(\s*[^);]+?(?:[<>]=?|==|!=)[^);]+?\))"#
         result = result.replacingOccurrences(
             of: rightPattern,
             with: "$1 float$2",

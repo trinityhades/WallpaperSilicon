@@ -393,6 +393,15 @@ class SteamCMDManager: ObservableObject {
             .appendingPathComponent(workshopAppID)
     }
 
+    /// Wallpapers that presets among these items need and that are not on this Mac.
+    private func missingPresetBaseIDs(among ids: [String]) -> [String] {
+        Array(Set(ids.compactMap { id in
+            workshopContentRoots.lazy
+                .compactMap { try? WallpaperProjectLoader.loadProject(at: $0.appendingPathComponent(id)) }
+                .first?.missingPresetBaseID
+        }))
+    }
+
     /// Workshop IDs whose folders are already on this Mac.
     var downloadedWorkshopIDs: Set<String> {
         Set(workshopContentRoots.flatMap {
@@ -459,6 +468,20 @@ class SteamCMDManager: ObservableObject {
             let saved = SteamOutputParser.downloadedItems(in: output)
             result.downloaded += chunk.filter { saved[$0] != nil }.count
             result.failed += chunk.filter { saved[$0] == nil }.count
+        }
+        // A preset names its base only once it is here. Bases are not subscriptions, so they
+        // stay out of the count; opening the preset asks again for one that failed.
+        let wanted = missingPresetBaseIDs(among: subscribed)
+        for start in stride(from: 0, to: wanted.count, by: chunkSize) {
+            if isCancelling { throw SteamProcessRunnerError.cancelled }
+            activity?.detail = "Getting the wallpapers your presets need…"
+            activity?.fraction = nil
+            let output = try await runSteamCMD(
+                arguments: ["+login", username, "+@sSteamCmdForcePlatformType", "windows"]
+                    + wanted[start..<min(start + chunkSize, wanted.count)].flatMap {
+                        ["+workshop_download_item", workshopAppID, $0, "validate"]
+                    } + ["+quit"])
+            try requireSession(in: output)
         }
         return result
     }

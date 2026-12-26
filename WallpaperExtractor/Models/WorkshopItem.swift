@@ -9,6 +9,8 @@ nonisolated struct ProjectMetadata: Decodable, Sendable {
     let type: String?
     let author: String?
     let category: String?
+    /// "Everyone", "Questionable" or "Mature".
+    let contentrating: String?
 }
 
 nonisolated struct WorkshopItem: Identifiable, Sendable {

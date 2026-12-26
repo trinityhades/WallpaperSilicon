@@ -1659,6 +1659,41 @@ final class WallpaperSceneRenderTests: XCTestCase {
         XCTAssertFalse(document.diagnostics.entries.contains { $0.message.contains("Shader compiler helper failed") })
     }
 
+    /// Its effect's visibility script returns 0 instead of a boolean, which must not hide the effect.
+    func testVoronoiEffectStaysVisible() async throws {
+        let (document, settings) = try await installedScene("3526405521")
+        let renderer = MetalSceneCanvasView.Coordinator(document: document, settings: settings)
+        let frame = readBGRA(try await renderer.renderFrameForTesting(size: CGSize(width: 3840, height: 2160), elapsed: 2))
+        attachPNG(frame: frame, width: 3840, height: 2160, name: "Voronoi")
+        XCTAssertGreaterThan(stride(from: 0, to: frame.count, by: 4).filter { frame[$0] > 25 }.count, 1_000)
+    }
+
+    /// This scene has its sound effect behind an option that is off by default.
+    func testInstalledAudioSceneMovesWithSound() async throws {
+        for id in ["3472320337"] {
+            func frame(_ level: Double) async throws -> [UInt8] {
+                let (document, settings) = try await installedScene(id)
+                XCTAssertTrue(document.usesAudioSpectrum, id)
+                let runtime = try XCTUnwrap(settings.scriptRuntime)
+                runtime.waitsForScripts = true
+                runtime.values["project-user-properties"]?["soundresponsive"] = .bool(true)
+                runtime.wallClockProvider = { Date(timeIntervalSince1970: 1_700_000_000) }
+                let renderer = MetalSceneCanvasView.Coordinator(document: document, settings: settings)
+                let bands = [Double](repeating: level, count: SceneAudioSpectrum.bandCount)
+                var pixels: [UInt8] = []
+                for step in 0..<10 {
+                    runtime.setAudioSpectrum(SceneAudioSpectrum(left: bands, right: bands))
+                    pixels = readBGRA(try await renderer.renderFrameForTesting(
+                        size: CGSize(width: 960, height: 540), elapsed: 1 + Double(step) / 30))
+                }
+                attachPNG(frame: pixels, width: 960, height: 540, name: "\(id)-sound-\(level)")
+                return pixels
+            }
+            let quiet = try await frame(0), loud = try await frame(1)
+            XCTAssertGreaterThan(zip(quiet, loud).filter { abs(Int($0) - Int($1)) > 12 }.count, 500, id)
+        }
+    }
+
     func testUnclePandaClocksClickAndAuthoredAnimationOffsets() async throws {
         let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(
             "Library/Application Support/Steam/steamapps/workshop/content/431960/3811154012")

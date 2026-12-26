@@ -765,6 +765,22 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                                 fullScreenVertices: fullScreenVertices) ?? layerSource
                         }
                     }
+                    // A solid layer is a 2×2 image. Its effects need the layer's own size, and draw
+                    // over its color instead of being tinted by it.
+                    var isPaintedSolid = false
+                    if lowerAssetPath.contains("solidlayer"), let screen = descriptor.colorAttachments[0].texture {
+                        let size = layer.fallbackSize
+                        let ratio = min(1, max(Double(screen.width) / max(1, size.width),
+                            Double(screen.height) / max(1, size.height)))
+                        if let solid = solidTexture(
+                            color: compositionTint(of: layer, runtime: displayedRuntime(of: layer, at: elapsed)),
+                            width: max(1, Int(ceil(size.width * ratio))), height: max(1, Int(ceil(size.height * ratio))),
+                            commandBuffer: commandBuffer, device: device) {
+                            layerSource = solid
+                            frameEffectReduction = 1 / ratio
+                            isPaintedSolid = true
+                        }
+                    }
                     frameBackdrop = nil
                     if executableEffects.contains(where: { $0.effect.readsFramebuffer }),
                         let screen = descriptor.colorAttachments[0].texture {
@@ -950,7 +966,8 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                         length: MemoryLayout<Vertex>.stride * vertices.count,
                         index: 0)
                     encoder.setFragmentBytes(&opacity, length: MemoryLayout<Float>.stride, index: 0)
-                    bindCompositionAppearance(layer: layer, runtime: runtime, encoder: encoder)
+                    bindCompositionAppearance(layer: layer, runtime: runtime, encoder: encoder,
+                        tint: isPaintedSolid ? SIMD4(repeating: 1) : nil)
                     encoder.setFragmentTexture(processedTexture, index: 0)
                     encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
                 }
@@ -1349,18 +1366,38 @@ struct MetalSceneCanvasView: NSViewRepresentable {
         private func bindCompositionAppearance(
             layer: SceneRenderLayer,
             runtime: SceneLayerRuntimeState,
-            encoder: MTLRenderCommandEncoder
+            encoder: MTLRenderCommandEncoder,
+            tint fixedTint: SIMD4<Float>? = nil
         ) {
-            let hasUserTexture = layer.userTextureProperty.flatMap { settings.scriptRuntime?.propertyValue(named: $0)?.textValue }.map { !$0.isEmpty } ?? false
-            let color = NSColor(hasUserTexture ? .white : (runtime.tint ?? layer.liveTint(at: frameElapsed, settings: settings) ?? layer.baseTint ?? .white)).usingColorSpace(.deviceRGB) ?? .white
-            var tint = SIMD4<Float>(Float(color.redComponent), Float(color.greenComponent),
-                Float(color.blueComponent), Float(color.alphaComponent))
+            var tint = fixedTint ?? compositionTint(of: layer, runtime: runtime)
             let mask = textures["mask/\(layer.id)"]
             var adjustment = SIMD4<Float>(Float(layer.baseBrightness + runtime.brightness),
                 Float(runtime.contrast), Float(runtime.saturation), mask == nil ? 0 : 1)
             encoder.setFragmentBytes(&tint, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
             encoder.setFragmentBytes(&adjustment, length: MemoryLayout<SIMD4<Float>>.stride, index: 2)
             encoder.setFragmentTexture(mask, index: 1)
+        }
+
+        private func compositionTint(of layer: SceneRenderLayer, runtime: SceneLayerRuntimeState) -> SIMD4<Float> {
+            let hasUserTexture = layer.userTextureProperty.flatMap { settings.scriptRuntime?.propertyValue(named: $0)?.textValue }.map { !$0.isEmpty } ?? false
+            let color = NSColor(hasUserTexture ? .white : (runtime.tint ?? layer.liveTint(at: frameElapsed, settings: settings) ?? layer.baseTint ?? .white)).usingColorSpace(.deviceRGB) ?? .white
+            return SIMD4<Float>(Float(color.redComponent), Float(color.greenComponent),
+                Float(color.blueComponent), Float(color.alphaComponent))
+        }
+
+        private func solidTexture(color: SIMD4<Float>, width: Int, height: Int,
+            commandBuffer: MTLCommandBuffer, device: MTLDevice) -> MTLTexture? {
+            guard let destination = scratchTexture(width: width, height: height, device: device,
+                excluding: Array(capturedComposites.values)) else { return nil }
+            let descriptor = MTLRenderPassDescriptor()
+            descriptor.colorAttachments[0].texture = destination
+            descriptor.colorAttachments[0].clearColor = MTLClearColor(red: Double(color.x), green: Double(color.y),
+                blue: Double(color.z), alpha: Double(color.w))
+            descriptor.colorAttachments[0].loadAction = .clear
+            descriptor.colorAttachments[0].storeAction = .store
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return nil }
+            encoder.endEncoding()
+            return destination
         }
 
         func particleSimulationTime(_ system: SceneParticleSystem, elapsed: Double) -> Double {
@@ -2550,6 +2587,11 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                 let factor = key == "gtexelsize" ? 1.0 : 0.5
                 return .array([.double(factor / max(1, document.canvasSize.width)),
                     .double(factor / max(1, document.canvasSize.height))])
+            }
+            if key == "gscreen" {
+                // Width, height and aspect ratio. Shaders divide by the ratio.
+                let size = CGSize(width: max(1, document.canvasSize.width), height: max(1, document.canvasSize.height))
+                return .array([.double(size.width), .double(size.height), .double(size.width / size.height)])
             }
             if key == "gframetime" { return .double(frameDuration) }
             if key == "gdaytime" {

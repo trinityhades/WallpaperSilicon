@@ -32,7 +32,7 @@ struct WallpaperProjectPlayerView: View {
         scriptRuntime: SceneScriptRuntime? = nil,
         displayID: String? = nil
     ) {
-        self.project = project
+        self.project = project.presetBase ?? project
         self.showChrome = showChrome
         self.isSilentCopy = isSilentCopy
         self.scriptRuntime = scriptRuntime
@@ -93,7 +93,7 @@ struct WallpaperProjectPlayerView: View {
                             contentSize: CGSize(width: 16, height: 9),
                             settings: wallpaperPropertySettings
                         ) {
-                            WebWallpaperView(url: url, projectRootURL: project.rootURL, muted: effectiveMuted)
+                            WebWallpaperView(url: url, project: project, muted: effectiveMuted)
                         }
                     } else {
                         PlayerErrorView(message: "Missing web wallpaper file.")
@@ -334,11 +334,11 @@ extension WKWebView {
 
 private struct WebWallpaperView: NSViewRepresentable {
     let url: URL
-    let projectRootURL: URL
+    let project: WallpaperProject
     let muted: Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(projectRootURL: projectRootURL)
+        Coordinator(projectRootURL: project.rootURL)
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -386,6 +386,10 @@ private struct WebWallpaperView: NSViewRepresentable {
         userController.addUserScript(
             WKUserScript(
                 source: injection, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        userController.addUserScript(
+            WKUserScript(source: WebWallpaperBridge.script(for: project), injectionTime: .atDocumentStart,
+                forMainFrameOnly: true))
+        userController.add(context.coordinator, name: WebWallpaperBridge.audioMessage)
         configuration.userContentController = userController
         configuration.allowsAirPlayForMediaPlayback = true
         configuration.mediaTypesRequiringUserActionForPlayback = []
@@ -417,14 +421,31 @@ private struct WebWallpaperView: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
         coordinator.stopPointerForwarding()
+        nsView.configuration.userContentController.removeScriptMessageHandler(
+            forName: WebWallpaperBridge.audioMessage)
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         private let projectRootURL: URL
         let schemeHandler: WallpaperProjectSchemeHandler
         var loadedURL: URL?
         private weak var webViewRef: WKWebView?
         private var pointerTimer: Timer?
+        private var wantsAudio = false
+
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            wantsAudio = true
+        }
+
+        /// Sound is only captured while a page on screen listens for it.
+        private func forwardAudio(to webView: WKWebView) {
+            guard wantsAudio, let window = webView.window,
+                let spectrum = SystemAudioMonitor.shared.spectrum(
+                    isVisible: window.occlusionState.contains(.visible)
+                        && !WallpaperPlaybackPolicyController.shared.budget.isSuspended)
+            else { return }
+            webView.evaluateJavaScript(WebWallpaperBridge.audioCall(spectrum))
+        }
 
         init(projectRootURL: URL) {
             self.projectRootURL = projectRootURL
@@ -432,6 +453,7 @@ private struct WebWallpaperView: NSViewRepresentable {
         }
 
         func load(url: URL, into webView: WKWebView) {
+            wantsAudio = false
             let relativePath = Self.relativePath(from: projectRootURL, to: url)
             var components = URLComponents()
             components.scheme = "wallpapersilicon"
@@ -463,6 +485,7 @@ private struct WebWallpaperView: NSViewRepresentable {
 
         @objc private func forwardPointerState() {
             guard let webView = webViewRef, let window = webView.window else { return }
+            forwardAudio(to: webView)
             let viewRectInWindow = webView.convert(webView.bounds, to: nil)
             let screenRect = window.convertToScreen(viewRectInWindow)
             let state = SceneMouseTracker.shared.pointerState(referenceFrame: screenRect)

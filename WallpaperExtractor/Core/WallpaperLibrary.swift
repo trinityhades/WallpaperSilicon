@@ -25,6 +25,19 @@ nonisolated enum WallpaperCompatibility: String, Codable, CaseIterable, Sendable
     }
 }
 
+/// The Workshop's age ratings, in Steam's order.
+nonisolated enum WallpaperAgeRating: String, Codable, CaseIterable, Sendable {
+    case everyone = "Everyone"
+    case questionable = "Questionable"
+    case mature = "Mature"
+
+    init?(projectValue: String?) {
+        guard let value = projectValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            let match = Self.allCases.first(where: { $0.rawValue.lowercased() == value }) else { return nil }
+        self = match
+    }
+}
+
 nonisolated struct WallpaperRecord: Identifiable, Codable, Hashable, Sendable {
     let id: String
     var source: WallpaperSourceKind
@@ -41,6 +54,8 @@ nonisolated struct WallpaperRecord: Identifiable, Codable, Hashable, Sendable {
     var isFavorite: Bool
     var dateAdded: Date
     var lastPlayedAt: Date?
+    /// Nil when the author gave none.
+    var ageRating: WallpaperAgeRating? = nil
 
     var rootURL: URL { URL(fileURLWithPath: rootPath) }
     var previewURL: URL? { previewPath.map(URL.init(fileURLWithPath:)) }
@@ -603,7 +618,8 @@ actor WallpaperLibraryScanner {
             compatibilityMessage: compatibilityMessage,
             isFavorite: false,
             dateAdded: Date(),
-            lastPlayedAt: nil)
+            lastPlayedAt: nil,
+            ageRating: WallpaperAgeRating(projectValue: metadata?.contentrating))
     }
 
     private func makeContentHash(project: WallpaperProject, projectData: Data?) -> String {
