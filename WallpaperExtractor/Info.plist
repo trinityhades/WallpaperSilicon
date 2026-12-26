@@ -28,6 +28,8 @@
 	<string>15.0</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Wallpaper Silicon listens to the sound your Mac is playing so audio-reactive wallpapers can move with it. The sound is analyzed on this Mac and is never recorded or sent anywhere.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Wallpaper Silicon asks Music for the current song and its cover, so wallpapers that show what is playing can display them.</string>
 	<key>SUFeedURL</key>
 	<string>$(SPARKLE_FEED_URL)</string>
 	<key>SUPublicEDKey</key>

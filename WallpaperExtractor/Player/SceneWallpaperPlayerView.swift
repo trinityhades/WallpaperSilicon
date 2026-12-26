@@ -2072,6 +2072,8 @@ struct SceneShaderRuntimePass {
     let resolvedTexturePaths: [Int: String]
     let textureContentsByIndex: [Int: SceneEffectTextureContent]
     var textureFlagsByIndex: [Int: UInt32] = [:]
+    /// Slots the engine fills, such as `$mediaThumbnail`.
+    var systemTextures: [Int: String] = [:]
 
     var isExecutableCandidate: Bool {
         preprocessedSources[.vertex] != nil
@@ -2361,6 +2363,7 @@ struct SceneWallpaperPlayerView: View {
     @AppStorage("sceneRenderWallpaperScaleMode") private var wallpaperScaleModeRaw =
         SceneWallpaperScaleMode.cover.rawValue
     @AppStorage("sceneRenderWallpaperPosition") private var wallpaperPosition = 50.0
+    @AppStorage("sceneRenderWallpaperVerticalPosition") private var wallpaperVerticalPosition = 50.0
     @AppStorage("sceneRenderWallpaperFlipHorizontally") private var wallpaperFlipHorizontally = false
     @AppStorage("sceneRenderWallpaperImageFilter") private var wallpaperImageFilterRaw =
         SceneWallpaperImageFilter.none.rawValue
@@ -2497,6 +2500,7 @@ struct SceneWallpaperPlayerView: View {
                     wallpaperSchemeColor: wallpaperSchemeColorBinding,
                     wallpaperScaleMode: wallpaperScaleModeBinding,
                     wallpaperPosition: doubleBinding("sceneRenderWallpaperPosition", global: $wallpaperPosition),
+                    wallpaperVerticalPosition: doubleBinding("sceneRenderWallpaperVerticalPosition", global: $wallpaperVerticalPosition),
                     wallpaperFlipHorizontally: boolBinding("sceneRenderWallpaperFlipHorizontally", global: $wallpaperFlipHorizontally),
                     wallpaperImageFilter: wallpaperImageFilterBinding,
                     wallpaperShowColorOptions: boolBinding("sceneRenderWallpaperShowColorOptions", global: $wallpaperShowColorOptions),
@@ -2707,6 +2711,7 @@ struct SceneWallpaperPlayerView: View {
         let schemeRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperSchemeColor", displayID: $0) } ?? wallpaperSchemeColorRaw
         let scaleRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperScaleMode", displayID: $0) } ?? wallpaperScaleModeRaw
         let positionVal = displayID.flatMap { WallpaperDisplaySettings.shared.double(forKey: "sceneRenderWallpaperPosition", displayID: $0) } ?? wallpaperPosition
+        let verticalVal = displayID.flatMap { WallpaperDisplaySettings.shared.double(forKey: "sceneRenderWallpaperVerticalPosition", displayID: $0) } ?? wallpaperVerticalPosition
         let flipVal = displayID.flatMap { WallpaperDisplaySettings.shared.bool(forKey: "sceneRenderWallpaperFlipHorizontally", displayID: $0) } ?? wallpaperFlipHorizontally
         let imageFilterRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperImageFilter", displayID: $0) } ?? wallpaperImageFilterRaw
         let showColor = displayID.flatMap { WallpaperDisplaySettings.shared.bool(forKey: "sceneRenderWallpaperShowColorOptions", displayID: $0) } ?? wallpaperShowColorOptions
@@ -2717,7 +2722,8 @@ struct SceneWallpaperPlayerView: View {
             position: positionVal,
             flipHorizontally: flipVal,
             imageFilter: SceneWallpaperImageFilter(rawValue: imageFilterRaw) ?? .none,
-            showColorOptions: showColor)
+            showColorOptions: showColor,
+            verticalPosition: verticalVal)
     }
 
     private var reloadKey: String {
@@ -2767,6 +2773,7 @@ struct SceneWallpaperPlayerView: View {
             wallpaperSchemeColorRaw = "0.12 0.08 1.0"
             wallpaperScaleModeRaw = SceneWallpaperScaleMode.cover.rawValue
             wallpaperPosition = 50
+            wallpaperVerticalPosition = 50
             wallpaperFlipHorizontally = false
             wallpaperImageFilterRaw = SceneWallpaperImageFilter.none.rawValue
             wallpaperShowColorOptions = false
@@ -3124,6 +3131,9 @@ struct SceneRenderDocument {
     let diagnostics: ScenePlayerDiagnostics
     /// Whether any authored script reads the sound spectrum.
     var hasAudioScripts = false
+    var lights: [SceneLight] = []
+    /// The light every lit surface receives.
+    var ambientLight = SIMD3<Float>(repeating: 0)
 
     /// Whether anything in the scene reacts to sound, so capture is worth running.
     var usesAudioSpectrum: Bool {
@@ -3166,7 +3176,9 @@ struct SceneRenderDocument {
             effectCount: effectCount,
             soundCount: soundCount,
             diagnostics: replacementDiagnostics ?? diagnostics,
-            hasAudioScripts: hasAudioScripts)
+            hasAudioScripts: hasAudioScripts,
+            lights: lights,
+            ambientLight: ambientLight)
     }
 }
 
@@ -3302,6 +3314,8 @@ struct SceneRenderLayer: Identifiable {
     /// The layer's own visibility followed by that of its ancestors.
     var visibilityChain: [SceneObjectVisibility] = []
     var tintSource: SceneJSONValue? = nil
+    /// Set when the scene's lights shine on this layer.
+    var lighting: SceneLayerLighting? = nil
 
     var isVideo: Bool {
         if case .video = content { return true }
@@ -5105,6 +5119,26 @@ final class SceneWallpaperModel: ObservableObject {
             }
         }
 
+        var lights: [SceneLight] = []
+        for (index, object) in scene.objects.enumerated() {
+            guard let light = object.light, let kind = SceneLight.Kind(rawValue: light.kind) else { continue }
+            lights.append(SceneLight(kind: kind,
+                transform: makeTransformSource(for: object, fallbackCanvasSize: canvasSize,
+                    objectsByID: objectsByID, cache: &transformSourcesByID),
+                visibility: visibilityChain(of: object, index: index, objectsByID: objectsByID),
+                color: object.colorValue, intensity: light.intensity, radius: light.radius, exponent: light.exponent,
+                innerCone: light.innerCone, outerCone: light.outerCone))
+        }
+        // Without a light this app cannot draw, lit layers would be far too dark. Show them plain.
+        if lights.count > SceneLighting.maximumLights
+            || scene.objects.contains(where: { $0.light.map { SceneLight.Kind(rawValue: $0.kind) == nil } ?? false }) {
+            lights = []
+            for index in layers.indices { layers[index].lighting = nil }
+            diagnostics.warning("Lighting", "This scene has lights that are not supported yet, so it is shown without lighting.")
+        } else if lights.isEmpty {
+            for index in layers.indices { layers[index].lighting = nil }
+        }
+
         let document = SceneRenderDocument(
             startedAt: Date(),
             canvasSize: canvasSize,
@@ -5118,7 +5152,9 @@ final class SceneWallpaperModel: ObservableObject {
             particleCount: particleCount,
             effectCount: effectCount,
             soundCount: soundCount,
-            diagnostics: diagnostics)
+            diagnostics: diagnostics,
+            lights: lights,
+            ambientLight: scene.general?.ambientLight ?? .zero)
 
         return document
     }
@@ -5519,7 +5555,8 @@ final class SceneWallpaperModel: ObservableObject {
             animationLayers: object.animationlayers ?? [],
             zIndex: Double(index),
             colorBlendMode: object.colorBlendMode ?? 0,
-            imageAlignment: object.alignment)
+            imageAlignment: object.alignment,
+            lighting: isUtilityLayer ? nil : selectedTexture.pass.lighting)
     }
 
     private func isBuiltinUtilityLayerPath(_ path: String) -> Bool {
@@ -6382,9 +6419,10 @@ final class SceneWallpaperModel: ObservableObject {
                 comboValues["tex\(textureIndex)format"] = .double(Double(header.format))
             }
 
+            let systemTextures = effectPass?.systemTextures ?? [:]
             // Texture annotations declare feature switches (for example MASK).
             // The editor enables these when the corresponding texture is assigned.
-            for textureIndex in textureContentsByIndex.keys {
+            for textureIndex in Set(textureContentsByIndex.keys).union(systemTextures.keys) {
                 if let combo = sourceBundle.metadata.uniform(named: "g_Texture\(textureIndex)")?.combo,
                     comboValues[combo.lowercased()] == nil
                 {
@@ -6532,7 +6570,8 @@ final class SceneWallpaperModel: ObservableObject {
                     rawTextureReferences: rawTextureReferences,
                     resolvedTexturePaths: resolvedTexturePaths,
                     textureContentsByIndex: textureContentsByIndex,
-                    textureFlagsByIndex: textureFlags))
+                    textureFlagsByIndex: textureFlags,
+                    systemTextures: systemTextures))
         }
 
         return passes
@@ -9957,6 +9996,12 @@ struct SceneGeneral: Decodable {
             blue: values.value(at: 2, fallback: 0))
     }
 
+    var ambientLight: SIMD3<Float> {
+        let values = parseVector(ambientcolor, fallback: [0.3, 0.3, 0.3])
+        return SIMD3(Float(values.value(at: 0, fallback: 0.3)), Float(values.value(at: 1, fallback: 0.3)),
+            Float(values.value(at: 2, fallback: 0.3)))
+    }
+
     var ambientColor: Color? {
         guard let ambientcolor else { return nil }
         let values = parseVector(ambientcolor, fallback: [1, 1, 1])
@@ -10038,6 +10083,12 @@ private struct WallpaperEngineSceneObject: Decodable {
     let volume: Double?
     let sound: [String]?
     let perspective: Bool?
+    let light: Light?
+
+    struct Light {
+        let kind: String
+        let intensity, radius, exponent, innerCone, outerCone: SceneJSONValue?
+    }
 
     var textColor: Color {
         let values = parseVector(color, fallback: [1, 1, 1])
@@ -10139,6 +10190,7 @@ private struct WallpaperEngineSceneObject: Decodable {
         case volume
         case sound
         case perspective
+        case light, intensity, radius, exponent, innercone, outercone
     }
 
     init(from decoder: Decoder) throws {
@@ -10198,6 +10250,11 @@ private struct WallpaperEngineSceneObject: Decodable {
             sound = nil
         }
         perspective = try container.decodeFlexibleBool(forKey: .perspective)
+        func value(_ key: CodingKeys) -> SceneJSONValue? { try? container.decodeIfPresent(SceneJSONValue.self, forKey: key) }
+        light = (try? container.decodeFlexibleString(forKey: .light)).flatMap { $0 }.map {
+            Light(kind: $0.lowercased(), intensity: value(.intensity), radius: value(.radius), exponent: value(.exponent),
+                innerCone: value(.innercone), outerCone: value(.outercone))
+        }
     }
 }
 
@@ -10363,11 +10420,13 @@ private struct SceneEffectPass: Decodable {
     let combos: [String: SceneJSONValue]?
     let constantshadervalues: [String: SceneJSONValue]?
     let textures: [String?]
+    let systemTextures: [Int: String]
 
     enum CodingKeys: String, CodingKey {
         case combos
         case constantshadervalues
         case textures
+        case usertextures
     }
 
     init(from decoder: Decoder) throws {
@@ -10376,6 +10435,12 @@ private struct SceneEffectPass: Decodable {
         constantshadervalues = try container.decodeLowercasedJSONDictionary(
             forKey: .constantshadervalues)
         textures = try container.decodeOptionalStringArray(forKey: .textures)
+        let slots = (try? container.decodeIfPresent(SceneJSONValue.self, forKey: .usertextures))?.arrayValue ?? []
+        systemTextures = Dictionary(uniqueKeysWithValues: slots.enumerated().compactMap { index, slot in
+            guard let entry = slot.objectValue, entry["type"]?.flexibleString == "system",
+                let name = entry["name"]?.flexibleString else { return nil }
+            return (index, name)
+        })
     }
 }
 
@@ -11202,6 +11267,13 @@ private struct MaterialPass: Decodable {
         default:
             return .normal
         }
+    }
+
+    var lighting: SceneLayerLighting? {
+        guard shader?.lowercased() == "genericimage4", (combos?["lighting"]?.doubleValue ?? 0) != 0 else { return nil }
+        return SceneLayerLighting(
+            roughness: Float(constantshadervalues?["roughness"]?.doubleValue ?? 0.7),
+            metallic: Float(constantshadervalues?["metallic"]?.doubleValue ?? 0))
     }
 
     var runtimeBlendOperation: SceneShaderPassBlend {

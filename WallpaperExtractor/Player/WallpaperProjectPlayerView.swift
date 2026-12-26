@@ -20,6 +20,7 @@ struct WallpaperProjectPlayerView: View {
     @AppStorage("sceneRenderWallpaperScaleMode") private var wallpaperScaleModeRaw =
         SceneWallpaperScaleMode.cover.rawValue
     @AppStorage("sceneRenderWallpaperPosition") private var wallpaperPosition = 50.0
+    @AppStorage("sceneRenderWallpaperVerticalPosition") private var wallpaperVerticalPosition = 50.0
     @AppStorage("sceneRenderWallpaperFlipHorizontally") private var wallpaperFlipHorizontally = false
     @AppStorage("sceneRenderWallpaperImageFilter") private var wallpaperImageFilterRaw =
         SceneWallpaperImageFilter.none.rawValue
@@ -168,6 +169,7 @@ struct WallpaperProjectPlayerView: View {
         let schemeRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperSchemeColor", displayID: $0) } ?? wallpaperSchemeColorRaw
         let scaleRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperScaleMode", displayID: $0) } ?? wallpaperScaleModeRaw
         let positionVal = displayID.flatMap { WallpaperDisplaySettings.shared.double(forKey: "sceneRenderWallpaperPosition", displayID: $0) } ?? wallpaperPosition
+        let verticalVal = displayID.flatMap { WallpaperDisplaySettings.shared.double(forKey: "sceneRenderWallpaperVerticalPosition", displayID: $0) } ?? wallpaperVerticalPosition
         let flipVal = displayID.flatMap { WallpaperDisplaySettings.shared.bool(forKey: "sceneRenderWallpaperFlipHorizontally", displayID: $0) } ?? wallpaperFlipHorizontally
         let imageFilterRaw = displayID.flatMap { WallpaperDisplaySettings.shared.string(forKey: "sceneRenderWallpaperImageFilter", displayID: $0) } ?? wallpaperImageFilterRaw
         let showColor = displayID.flatMap { WallpaperDisplaySettings.shared.bool(forKey: "sceneRenderWallpaperShowColorOptions", displayID: $0) } ?? wallpaperShowColorOptions
@@ -178,7 +180,8 @@ struct WallpaperProjectPlayerView: View {
             position: positionVal,
             flipHorizontally: flipVal,
             imageFilter: SceneWallpaperImageFilter(rawValue: imageFilterRaw) ?? .none,
-            showColorOptions: showColor)
+            showColorOptions: showColor,
+            verticalPosition: verticalVal)
     }
 
 }
@@ -217,7 +220,7 @@ private struct WallpaperAlignedContent<Content: View>: View {
         GeometryReader { proxy in
             let fittedSize = fittedContentSize(in: proxy.size)
             let renderedSize = settings.scaleMode == .stretch ? proxy.size : fittedSize
-            let offset = horizontalOffset(viewportSize: proxy.size, contentSize: renderedSize)
+            let placement = settings.placement(viewport: proxy.size, content: renderedSize)
 
             ZStack {
                 Color.black
@@ -240,8 +243,8 @@ private struct WallpaperAlignedContent<Content: View>: View {
                                 .allowsHitTesting(false)
                         }
                     }
-                    .scaleEffect(x: settings.flipHorizontally ? -1 : 1, y: 1, anchor: .center)
-                    .position(x: proxy.size.width * 0.5 + offset, y: proxy.size.height * 0.5)
+                    .scaleEffect(x: settings.flipHorizontally ? -placement.scale : placement.scale, y: placement.scale, anchor: .center)
+                    .position(x: proxy.size.width * 0.5 + placement.offset.width, y: proxy.size.height * 0.5 + placement.offset.height)
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .clipped()
@@ -264,11 +267,6 @@ private struct WallpaperAlignedContent<Content: View>: View {
             scale = fitScale
         }
         return CGSize(width: contentWidth * scale, height: contentHeight * scale)
-    }
-
-    private func horizontalOffset(viewportSize: CGSize, contentSize: CGSize) -> CGFloat {
-        let normalized = CGFloat(clamp(settings.position, 0, 100) / 100)
-        return (contentSize.width - viewportSize.width) * (0.5 - normalized)
     }
 }
 

@@ -115,6 +115,8 @@ struct MetalSceneCanvasView: NSViewRepresentable {
         private var frameEffectLayer: SceneRenderLayer?
         /// Layer pixels per pixel of the texture its effects run on.
         private var frameEffectReduction = 1.0
+        private var coverTextures: [UUID: MTLTexture] = [:]
+        private var lightingPipeline: MTLRenderPipelineState?
         private var frameDuration = 1.0 / 60
         /// The screen as it was before the current layer, for effects that blend with it.
         private var frameBackdrop: MTLTexture?
@@ -644,6 +646,19 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                         commandBuffer: commandBuffer, device: device, sampler: sampler) ?? source
                 }
                 guard let baseTexture else { continue }
+                /// The picture as the scene's lights show it, no larger than it is displayed.
+                func lit(_ source: MTLTexture) -> MTLTexture? {
+                    guard let material = layer.lighting, let screen = descriptor.colorAttachments[0].texture else { return nil }
+                    currentEncoder?.endEncoding()
+                    currentEncoder = nil
+                    let ratio = displayRatio(of: authoredGeometry, width: Double(source.width),
+                        height: Double(source.height), screen: screen, elapsed: elapsed)
+                    return litTexture(source, material: material, geometry: authoredGeometry,
+                        width: max(1, Int(ceil(Double(source.width) * ratio))),
+                        height: max(1, Int(ceil(Double(source.height) * ratio))),
+                        elapsed: elapsed, commandBuffer: commandBuffer, device: device, sampler: sampler,
+                        fullScreenVertices: fullScreenVertices)
+                }
 
                 struct ExecutableEffect {
                     let effect: SceneEffectInstance
@@ -701,6 +716,7 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                     // A utility composition layer is a framebuffer checkpoint, not
                     // a drawable gray/transparent image of its own.
                     if readsScreenFramebuffer { continue }
+                    let shownTexture = lit(baseTexture) ?? baseTexture
                     guard let encoder = getOrMakeScreenEncoder() else { continue }
                     encoder.setRenderPipelineState(compositionPipeline(for: layer) ?? pipeline)
                     encoder.setFragmentSamplerState(sampler, index: 0)
@@ -719,7 +735,7 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                         index: 0)
                     encoder.setFragmentBytes(&opacity, length: MemoryLayout<Float>.stride, index: 0)
                     bindCompositionAppearance(layer: layer, runtime: runtime, encoder: encoder)
-                    encoder.setFragmentTexture(baseTexture, index: 0)
+                    encoder.setFragmentTexture(shownTexture, index: 0)
                     encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices.count)
                 } else {
                     if let enc = currentEncoder {
@@ -747,12 +763,8 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                     // than running every small layer at its original 4K resolution.
                     frameEffectReduction = 1
                     if !readsScreenFramebuffer, let screen = descriptor.colorAttachments[0].texture {
-                        let density = max(Double(screen.width) / max(1, document.canvasSize.width),
-                            Double(screen.height) / max(1, document.canvasSize.height))
-                        let zoom = max(0.1, document.sceneSettings.zoomScale(at: elapsed, settings: settings))
-                            * (document.cameraTransforms?.zoomScale ?? 1)
-                        let ratio = min(1, zoom * max(authoredGeometry.size.width * density / Double(layerSource.width),
-                            authoredGeometry.size.height * density / Double(layerSource.height)))
+                        let ratio = displayRatio(of: authoredGeometry, width: Double(layerSource.width),
+                            height: Double(layerSource.height), screen: screen, elapsed: elapsed)
                         if ratio < 0.99 {
                             // Shaders still see the authored size, so blur widths and pixel
                             // offsets keep their proportion to the picture.
@@ -765,13 +777,14 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                                 fullScreenVertices: fullScreenVertices) ?? layerSource
                         }
                     }
+                    layerSource = lit(layerSource) ?? layerSource
                     // A solid layer is a 2×2 image. Its effects need the layer's own size, and draw
                     // over its color instead of being tinted by it.
                     var isPaintedSolid = false
                     if lowerAssetPath.contains("solidlayer"), let screen = descriptor.colorAttachments[0].texture {
                         let size = layer.fallbackSize
-                        let ratio = min(1, max(Double(screen.width) / max(1, size.width),
-                            Double(screen.height) / max(1, size.height)))
+                        let ratio = displayRatio(of: authoredGeometry, width: size.width, height: size.height,
+                            screen: screen, elapsed: elapsed)
                         if let solid = solidTexture(
                             color: compositionTint(of: layer, runtime: displayedRuntime(of: layer, at: elapsed)),
                             width: max(1, Int(ceil(size.width * ratio))), height: max(1, Int(ceil(size.height * ratio))),
@@ -1283,11 +1296,11 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                 * (settings.wallpaperProperties.flipHorizontally ? -1 : 1)
             let rotatedY = (x * sin(angle) + y * cos(angle)) * zoom
             let offset = document.cameraTransforms?.screenOffset ?? .zero
-            let alignment = (width * scale.width - frameViewport.width)
-                * (0.5 - clamp(settings.wallpaperProperties.position, 0, 100) / 100)
-            return SIMD2(Float((rotatedX + alignment + offset.width * scale.width * 0.02)
+            let placement = settings.wallpaperProperties.placement(viewport: frameViewport,
+                content: CGSize(width: width * scale.width, height: height * scale.height))
+            return SIMD2(Float((rotatedX * placement.scale + placement.offset.width + offset.width * scale.width * 0.02)
                 / max(1, frameViewport.width) * 2),
-                Float(-(rotatedY + offset.height * scale.height * 0.02)
+                Float(-(rotatedY * placement.scale + placement.offset.height + offset.height * scale.height * 0.02)
                     / max(1, frameViewport.height) * 2))
         }
 
@@ -1383,6 +1396,46 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             let color = NSColor(hasUserTexture ? .white : (runtime.tint ?? layer.liveTint(at: frameElapsed, settings: settings) ?? layer.baseTint ?? .white)).usingColorSpace(.deviceRGB) ?? .white
             return SIMD4<Float>(Float(color.redComponent), Float(color.greenComponent),
                 Float(color.blueComponent), Float(color.alphaComponent))
+        }
+
+        /// How large a picture is on screen compared to its own pixels, at most 1.
+        private func displayRatio(of geometry: SceneLayerResolvedState, width: Double, height: Double,
+            screen: MTLTexture, elapsed: TimeInterval) -> Double {
+            let canvas = document.canvasSize
+            let density = max(Double(screen.width) / max(1, canvas.width), Double(screen.height) / max(1, canvas.height))
+            let zoom = max(0.1, document.sceneSettings.zoomScale(at: elapsed, settings: settings))
+                * (document.cameraTransforms?.zoomScale ?? 1)
+                * settings.wallpaperProperties.placement(viewport: frameViewport,
+                    content: CGSize(width: canvas.width * density, height: canvas.height * density)).scale
+            return min(1, zoom * max(geometry.size.width * density / max(1, width),
+                geometry.size.height * density / max(1, height)))
+        }
+
+        private func litTexture(_ source: MTLTexture, material: SceneLayerLighting, geometry: SceneLayerResolvedState,
+            width: Int, height: Int, elapsed: TimeInterval, commandBuffer: MTLCommandBuffer, device: MTLDevice,
+            sampler: MTLSamplerState, fullScreenVertices: [Vertex]) -> MTLTexture? {
+            guard let pipeline = lightingPipeline ?? SceneLighting.makePipeline(renderContext),
+                let destination = scratchTexture(width: width, height: height, device: device,
+                    excluding: [source] + Array(capturedComposites.values)) else { return nil }
+            lightingPipeline = pipeline
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = destination
+            pass.colorAttachments[0].loadAction = .dontCare
+            pass.colorAttachments[0].storeAction = .store
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+            var lights = document.lights.compactMap { $0.sampled(at: elapsed, settings: settings) }
+            var surface = SceneLighting.Surface(material: material, ambient: document.ambientLight,
+                geometry: geometry, canvasHeight: document.canvasSize.height, lightCount: lights.count)
+            if lights.isEmpty { lights = [SceneLighting.Light()] }
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBytes(fullScreenVertices, length: MemoryLayout<Vertex>.stride * fullScreenVertices.count, index: 0)
+            encoder.setFragmentBytes(&surface, length: MemoryLayout<SceneLighting.Surface>.stride, index: 0)
+            encoder.setFragmentBytes(lights, length: MemoryLayout<SceneLighting.Light>.stride * lights.count, index: 1)
+            encoder.setFragmentTexture(source, index: 0)
+            encoder.setFragmentSamplerState(sampler, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: fullScreenVertices.count)
+            encoder.endEncoding()
+            return destination
         }
 
         private func solidTexture(color: SIMD4<Float>, width: Int, height: Int,
@@ -2044,6 +2097,18 @@ struct MetalSceneCanvasView: NSViewRepresentable {
             }
         }
 
+        /// The cover of the current or the previous song.
+        private func coverTexture(_ name: String) -> MTLTexture? {
+            let monitor = SceneMediaMonitor.shared
+            let cover = name == "$mediaThumbnail" ? monitor.cover : name == "$mediaPreviousThumbnail" ? monitor.previousCover : nil
+            guard let cover, let loader = renderContext.textureLoader else { return nil }
+            if let known = coverTextures[cover.id] { return known }
+            let texture = makeMTLTexture(from: .image(cover.image), loader: loader)
+            coverTextures = coverTextures.filter { $0.key == monitor.cover?.id || $0.key == monitor.previousCover?.id }
+            coverTextures[cover.id] = texture
+            return texture
+        }
+
         private func resolvedTextureBindings(
             for pass: SceneShaderRuntimePass,
             textureNamespace: String,
@@ -2075,6 +2140,8 @@ struct MetalSceneCanvasView: NSViewRepresentable {
                     }
                 } else if logicalIndex == 0 {
                     resolved[logicalIndex] = sequentialSource
+                } else if let system = pass.systemTextures[logicalIndex], let cover = coverTexture(system) {
+                    resolved[logicalIndex] = cover
                 } else {
                     let key = "\(textureNamespace)/\(effectIndex)/\(pass.index)/\(logicalIndex)"
                     texturesLock.lock()

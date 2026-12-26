@@ -35,6 +35,7 @@ struct DisplaySettingsView: View {
     @AppStorage("sceneRenderWallpaperScaleMode") private var wallpaperScaleModeRaw =
         SceneWallpaperScaleMode.cover.rawValue
     @AppStorage("sceneRenderWallpaperPosition") private var wallpaperPosition = 50.0
+    @AppStorage("sceneRenderWallpaperVerticalPosition") private var wallpaperVerticalPosition = 50.0
     @AppStorage("sceneRenderWallpaperFlipHorizontally") private var wallpaperFlipHorizontally = false
     @AppStorage("sceneRenderWallpaperImageFilter") private var wallpaperImageFilterRaw =
         SceneWallpaperImageFilter.none.rawValue
@@ -154,6 +155,9 @@ struct DisplaySettingsView: View {
                 Text(scaleMode.wrappedValue.detail)
             }
             slider("Horizontal position", double("sceneRenderWallpaperPosition", $wallpaperPosition), 0...100) {
+                "\(Int($0))%"
+            }
+            slider("Vertical position", double("sceneRenderWallpaperVerticalPosition", $wallpaperVerticalPosition), 0...100) {
                 "\(Int($0))%"
             }
             Toggle("Flip horizontally", isOn: bool("sceneRenderWallpaperFlipHorizontally", $wallpaperFlipHorizontally))
@@ -347,6 +351,7 @@ struct DisplaySettingsView: View {
             wallpaperSchemeColorRaw = "0.12 0.08 1.0"
             wallpaperScaleModeRaw = SceneWallpaperScaleMode.cover.rawValue
             wallpaperPosition = 50
+            wallpaperVerticalPosition = 50
             wallpaperFlipHorizontally = false
             wallpaperImageFilterRaw = SceneWallpaperImageFilter.none.rawValue
             wallpaperShowColorOptions = false

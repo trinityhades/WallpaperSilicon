@@ -618,7 +618,7 @@ final class SceneScriptRuntime: ObservableObject {
         engine = next
         adoptScriptOutputs()
         for event in SceneMediaMonitor.shared.currentEvents { pendingEvents.append(event) }
-        SceneMediaMonitor.shared.add(self)
+        SceneMediaMonitor.shared.add(self, usesCovers: program.usesCovers)
         return true
     }
 

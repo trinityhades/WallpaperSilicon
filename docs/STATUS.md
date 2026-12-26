@@ -6,11 +6,13 @@ What Wallpaper Silicon can and cannot do today. Wallpaper Engine has a very larg
 
 Working:
 
-- Layers with cover, fit, zoom, alignment, tint, masks and the normal, additive, multiply and screen blend modes
+- Layers with cover, fit, zoom, horizontal and vertical position, tint, masks and the normal, additive, multiply and screen blend modes
 - Translated multipass effects, including effects that keep earlier frames
 - Puppet animation, camera parallax, X-ray and magnifier effects
 - Text, clocks and many scene scripts
 - Sprite particles, trails, refraction and emitters that follow the pointer
+- Point, spot and directional lights on flat image layers
+- The current song from Music or Spotify, with its cover when Music plays it
 - Bloom at standard dynamic range
 - Audio visualizers and audio-driven particles, once **Settings › Playback › React to the sound on this Mac** is on
 
@@ -21,7 +23,9 @@ Approximate:
 
 Missing:
 
-- HDR bloom and scene lighting
+- HDR bloom
+- Tube lights, shadows, and lights on normal maps, 3D models and particles
+- Covers of songs played in Spotify
 - Particles tumbling around the x and y axes
 - Audio-driven emission for particles spawned by other particles
 

@@ -89,6 +89,7 @@ struct SceneOptionsPanel: View {
     @Binding var wallpaperSchemeColor: Color
     @Binding var wallpaperScaleMode: SceneWallpaperScaleMode
     @Binding var wallpaperPosition: Double
+    @Binding var wallpaperVerticalPosition: Double
     @Binding var wallpaperFlipHorizontally: Bool
     @Binding var wallpaperImageFilter: SceneWallpaperImageFilter
     @Binding var wallpaperShowColorOptions: Bool
@@ -122,6 +123,8 @@ struct SceneOptionsPanel: View {
                 }
                 SceneDebugSliderRow(
                     title: "Horizontal position", value: $wallpaperPosition, range: 0...100, format: "%.0f%%")
+                SceneDebugSliderRow(
+                    title: "Vertical position", value: $wallpaperVerticalPosition, range: 0...100, format: "%.0f%%")
                 Toggle("Flip horizontally", isOn: $wallpaperFlipHorizontally)
             }
 
@@ -697,10 +700,7 @@ struct SceneCanvasView: View {
             viewportSize: proxy.size,
             fittedSize: fittedSize,
             scaleMode: debugSettings.wallpaperProperties.scaleMode)
-        let alignmentOffset = wallpaperAlignmentOffset(
-            viewportSize: proxy.size,
-            contentSize: renderedSize,
-            position: debugSettings.wallpaperProperties.position)
+        let placement = debugSettings.wallpaperProperties.placement(viewport: proxy.size, content: renderedSize)
         let shouldTrackHover = debugSettings.showHoverInspector
         let visibleLayers = timedStage("layers.resolve") {
             visibleLayerStates(at: elapsed, scale: viewportScale)
@@ -771,16 +771,16 @@ struct SceneCanvasView: View {
             }
             .rotationEffect(.radians(cameraRoll), anchor: .center)
             .scaleEffect(
-                x: (debugSettings.wallpaperProperties.flipHorizontally ? -sceneScale : sceneScale),
-                y: sceneScale,
+                x: (debugSettings.wallpaperProperties.flipHorizontally ? -sceneScale : sceneScale) * placement.scale,
+                y: sceneScale * placement.scale,
                 anchor: .center)
             .offset(
                 x: cameraOffset.width * viewportScale * 0.02,
                 y: cameraOffset.height * viewportScale * 0.02
             )
             .position(
-                x: proxy.size.width * 0.5 + alignmentOffset.width,
-                y: proxy.size.height * 0.5 + alignmentOffset.height)
+                x: proxy.size.width * 0.5 + placement.offset.width,
+                y: proxy.size.height * 0.5 + placement.offset.height)
         }
         .frame(width: proxy.size.width, height: proxy.size.height)
         .clipped()
@@ -845,16 +845,6 @@ struct SceneCanvasView: View {
             return fittedSize
         }
         return viewportSize
-    }
-
-    private func wallpaperAlignmentOffset(
-        viewportSize: CGSize,
-        contentSize: CGSize,
-        position: Double
-    ) -> CGSize {
-        let normalized = CGFloat(clamp(position, 0, 100) / 100.0)
-        let horizontalOffset = (contentSize.width - viewportSize.width) * (0.5 - normalized)
-        return CGSize(width: horizontalOffset, height: 0)
     }
 
     private func selectedLabLayer(
