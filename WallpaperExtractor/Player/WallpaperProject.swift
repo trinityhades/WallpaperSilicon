@@ -28,19 +28,23 @@ nonisolated struct WallpaperProject: Identifiable, Hashable, Sendable {
     let kind: WallpaperProjectKind
     let projectFile: String?
     let previewURL: URL?
+    /// The preset whose settings this wallpaper is played with.
+    var presetJSONURL: URL? = nil
 
     var id: String {
         [
             rootURL.path,
             packageURL?.path ?? "",
             projectFile ?? "",
-            kind.rawValue
+            kind.rawValue,
+            presetJSONURL?.path ?? ""
         ].joined(separator: "::")
     }
 
     /// Identifies the wallpaper's saved settings. The desktop may play an extracted copy from
     /// another folder, so this does not depend on where the files are.
     var settingsKey: String {
+        if let presetJSONURL { return "preset:" + presetJSONURL.deletingLastPathComponent().lastPathComponent }
         if let projectJSONURL, let data = try? Data(contentsOf: projectJSONURL),
             let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let id = root["workshopid"].map({ "\($0)" }), !id.isEmpty, id != "0" { return id }
@@ -50,6 +54,45 @@ nonisolated struct WallpaperProject: Identifiable, Hashable, Sendable {
     var playableFileURL: URL? {
         guard let projectFile, !projectFile.isEmpty else { return nil }
         return rootURL.appendingPathComponentsSafe(projectFile)
+    }
+
+    /// The Workshop item a preset changes the settings of. Presets hold no wallpaper of their own.
+    var presetBaseID: String? {
+        guard kind == .preset, let value = Self.json(at: projectJSONURL)?["dependency"] else { return nil }
+        let id = "\(value)"
+        return !id.isEmpty && id.count <= 20 && id.allSatisfy { $0.isASCII && $0.isNumber } ? id : nil
+    }
+
+    /// The base wallpaper with this preset's settings, or nil while the base is not on this Mac.
+    /// Steam keeps every item next to the others.
+    var presetBase: WallpaperProject? {
+        guard let presetBaseID, let base = try? WallpaperProjectLoader.loadProject(
+            at: rootURL.deletingLastPathComponent().appendingPathComponent(presetBaseID)),
+            base.kind != .preset, base.kind != .unknown else { return nil }
+        return WallpaperProject(
+            rootURL: base.rootURL, projectJSONURL: base.projectJSONURL, packageURL: base.packageURL,
+            title: title, kind: base.kind, projectFile: base.projectFile, previewURL: previewURL,
+            presetJSONURL: projectJSONURL)
+    }
+
+    /// The Workshop item that has to be downloaded before this preset can play.
+    var missingPresetBaseID: String? { presetBase == nil ? presetBaseID : nil }
+
+    /// The author's settings from project.json, with the preset's values in place of the defaults.
+    var userPropertyDefinitions: [String: [String: Any]] {
+        let general = Self.json(at: projectJSONURL)?["general"] as? [String: Any]
+        var definitions = (general?["properties"] as? [String: Any] ?? [:]).compactMapValues { $0 as? [String: Any] }
+        for (name, value) in Self.json(at: presetJSONURL)?["preset"] as? [String: Any] ?? [:]
+        where definitions[name] != nil && !(value is NSNull) {
+            definitions[name]?["value"] = value
+        }
+        return definitions
+    }
+
+    private static func json(at url: URL?) -> [String: Any]? {
+        guard let url, var data = try? Data(contentsOf: url) else { return nil }
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) { data = Data(data.dropFirst(3)) }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 }
 

@@ -428,7 +428,8 @@ nonisolated enum SceneScriptPrelude {
         store(value) {
             if (value === undefined) return;
             if (this.config.property && this.layer) return this.layer._set(this.config.property, value);
-            if (this.config.target === "effect") { this.object.visible = value; return; }
+            // Authors leave template scripts here that return a number. Only a boolean counts.
+            if (this.config.target === "effect") { if (typeof value === "boolean") this.object.visible = value; return; }
             if (isVector(this.current) && typeof value === "number") value = new this.current.constructor(value);
             this.current = value; emit(this.key, value);
         }

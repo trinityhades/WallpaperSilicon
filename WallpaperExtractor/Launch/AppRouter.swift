@@ -91,9 +91,8 @@ final class AppRouter: ObservableObject {
 
     /// Shows a wallpaper on every display, or on one display while the others keep theirs.
     func apply(_ record: WallpaperRecord, to screen: NSScreen? = nil) {
-        let player = WallpaperDesktopPlayer.shared
-        do {
-            let project = try record.loadProject()
+        loadPlayable(record) { [self] project in
+            let player = WallpaperDesktopPlayer.shared
             stopPlaylist(targeting: screen)
             if let screen, let active = player.activeProject {
                 WallpaperDisplayAssignments.shared.setProjectPath(project.rootURL.path, for: screen)
@@ -105,6 +104,25 @@ final class AppRouter: ObservableObject {
                 notify("“\(record.title)” is on your desktop", symbol: "display")
             }
             library.markPlayed(record)
+        }
+    }
+
+    /// Hands over the wallpaper once it can play. A preset may first need its base wallpaper.
+    func loadPlayable(_ record: WallpaperRecord, then action: @escaping @MainActor (WallpaperProject) -> Void) {
+        do {
+            let project = try record.loadProject()
+            guard let baseID = project.missingPresetBaseID else { return action(project) }
+            withSteam(reason: "“\(record.title)” is a preset. Sign in to download the wallpaper it changes.") { [self] in
+                Task {
+                    do {
+                        try await steam.downloadWorkshopItem(workshopID: baseID, title: record.title)
+                        await library.synchronize(roots: steam.workshopContentRoots)
+                        action(project)
+                    } catch {
+                        presentSteam(error, retry: { [self] in loadPlayable(record, then: action) })
+                    }
+                }
+            }
         } catch {
             present(error)
         }

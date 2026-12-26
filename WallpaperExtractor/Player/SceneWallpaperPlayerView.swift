@@ -8872,6 +8872,7 @@ private final class SceneAssetStore {
             project.projectFile ?? "",
             project.kind.rawValue,
         ]
+        if let preset = project.presetJSONURL { parts.append(resourceSignature(for: preset)) }
 
         if let packageURL = project.packageURL {
             parts.append(resourceSignature(for: packageURL))
@@ -10461,19 +10462,9 @@ private func sceneScriptControls(from scene: WallpaperEngineScene) -> [SceneScri
 private func projectUserPropertyControls(from project: WallpaperProject)
     -> [SceneScriptControlGroup]
 {
-    guard let projectJSONURL = project.projectJSONURL,
-        let data = try? Data(contentsOf: projectJSONURL),
-        let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-        let general = root["general"] as? [String: Any],
-        let properties = general["properties"] as? [String: Any]
-    else {
-        return []
-    }
-
-    let controls = properties.compactMap {
-        key, rawValue -> (order: Int, property: SceneScriptProperty)? in
-        guard let definition = rawValue as? [String: Any],
-            var property = projectUserProperty(name: key, definition: definition)
+    let controls = project.userPropertyDefinitions.compactMap {
+        key, definition -> (order: Int, property: SceneScriptProperty)? in
+        guard var property = projectUserProperty(name: key, definition: definition)
         else {
             return nil
         }

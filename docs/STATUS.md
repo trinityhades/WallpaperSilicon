@@ -24,9 +24,14 @@ Missing:
 - HDR bloom and scene lighting
 - Particles tumbling around the x and y axes
 - Audio-driven emission for particles spawned by other particles
-- Sound input for web wallpapers
 
 A scene's preview lists the unsupported features it uses.
+
+## Web wallpapers and presets
+
+- Web wallpapers receive their author's settings and, once the sound setting above is on, the sound spectrum
+- A preset plays the wallpaper it was made for with the preset's settings. The app downloads that wallpaper when it is missing
+- Web wallpapers have no controls yet for changing their settings, and get no song titles or covers
 
 ## Not checked yet
 
