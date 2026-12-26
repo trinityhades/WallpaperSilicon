@@ -125,6 +125,31 @@ final class SteamSignInTests: XCTestCase {
         }
     }
 
+    // MARK: Rosetta
+
+    func testOnlyIntelProgramsNeedRosetta() throws {
+        #if arch(arm64)
+        /// A bare 64-bit Mach-O header for one processor type.
+        func program(_ name: String, cpu: UInt32) throws -> URL {
+            let url = folder.appendingPathComponent(name)
+            let header: [UInt32] = [0xfeed_facf, cpu, 3, 2, 0, 0, 0, 0]
+            try header.withUnsafeBytes { Data($0) }.write(to: url)
+            return url
+        }
+        let intel = try program("steamcmd", cpu: 0x0100_0007)
+        let arm = try program("native", cpu: 0x0100_000c)
+        let script = folder.appendingPathComponent("wrapper")
+        try "#!/bin/bash\n".write(to: script, atomically: true, encoding: .utf8)
+
+        XCTAssertTrue(Rosetta.isMissing(for: intel, isInstalled: false))
+        XCTAssertTrue(Rosetta.isMissing(
+            for: folder.appendingPathComponent("steamcmd.sh"), isInstalled: false))
+        XCTAssertFalse(Rosetta.isMissing(for: intel, isInstalled: true))
+        XCTAssertFalse(Rosetta.isMissing(for: arm, isInstalled: false))
+        XCTAssertFalse(Rosetta.isMissing(for: script, isInstalled: false))
+        #endif
+    }
+
     // MARK: Signing in
 
     func testPasswordSignInRemembersTheAccount() async throws {

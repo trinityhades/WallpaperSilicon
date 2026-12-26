@@ -190,6 +190,12 @@ class SteamCMDManager: ObservableObject {
         return false
     }
 
+    /// SteamCMD is on this Mac but cannot start until Rosetta is installed.
+    var needsRosetta: Bool {
+        guard let url = effectiveSteamCMDURL else { return false }
+        return Rosetta.isMissing(for: url)
+    }
+
     // Expose the currently selected or detected path for UI display (show configured even if missing)
     var effectiveSteamCMDURL: URL? {
         if let set = configuredSteamCMDPath { return set }
@@ -895,6 +901,8 @@ class SteamCMDManager: ObservableObject {
             )
         }
 
+        guard !needsRosetta else { throw SteamCMDError.rosettaRequired }
+
         // Warn if inside app container; execution may be restricted in some setups
         if path.contains("/Library/Containers/") {
             // Not a hard error, but caller may show this info if subsequent exec fails
@@ -986,12 +994,35 @@ class SteamCMDManager: ObservableObject {
 
         configuredSteamCMDPath = steamcmd
 
+        // Setup asks for Rosetta next, and does the first launch after installing it.
+        guard !needsRosetta else { return steamcmd }
+        try await updateSteamCMD()
+        return steamcmd
+    }
+
+    /// Installs Rosetta with Apple's own tool. Call only after the user has agreed to Apple's
+    /// license, because the tool is told to accept it.
+    func installRosetta() async throws {
+        try begin(SteamActivity(title: "Installing Rosetta", detail: "Downloading from Apple…"))
+        defer { finishActivity() }
+        do {
+            _ = try await SteamSubprocessRunner.shared.run(
+                executable: URL(fileURLWithPath: "/usr/sbin/softwareupdate"),
+                currentDirectory: nil,
+                arguments: ["--install-rosetta", "--agree-to-license"])
+        } catch SteamProcessRunnerError.failed {
+            // The check below decides, and explains what to do.
+        }
+        guard Rosetta.isInstalled else { throw SteamCMDError.rosettaInstallFailed }
+        if isSteamCMDInstalled { try await updateSteamCMD() }
+    }
+
+    private func updateSteamCMD() async throws {
         // The first launch downloads the rest of SteamCMD. Doing it now keeps that wait out of
         // the sign-in step; if it fails, the next launch simply tries again.
         activity?.detail = "Getting the latest version…"
         _ = try await runSteamCMD(
             arguments: ["+quit"], onOutput: { [weak self] output in self?.showTransfer(output) })
-        return steamcmd
     }
 
     // Download an app (e.g., Wallpaper Engine) using steamcmd into a chosen install directory.
@@ -1211,6 +1242,8 @@ enum SteamCMDError: LocalizedError {
     case notLoggedIn
     case invalidURL
     case busy
+    case rosettaRequired
+    case rosettaInstallFailed
     case webSignInRequired
     case signIn(SteamLoginOutcome)
     case downloadFailed(String)
@@ -1226,6 +1259,10 @@ enum SteamCMDError: LocalizedError {
             return "That doesn’t look like a Workshop link. Paste an item’s page address or its ID number."
         case .busy:
             return "Another Steam task is still running. Wait for it to finish, or cancel it first."
+        case .rosettaRequired:
+            return "SteamCMD needs Apple’s Rosetta on this Mac. Install it from Settings › Steam."
+        case .rosettaInstallFailed:
+            return "Rosetta couldn’t be installed. Check your internet connection and try again, or run “softwareupdate --install-rosetta” in Terminal."
         case .webSignInRequired:
             return "Sign in to Steam Community to read your subscriptions."
         case .signIn(let outcome):
