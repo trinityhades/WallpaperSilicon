@@ -23,6 +23,16 @@ final class HDRHighlightsTests: XCTestCase {
         XCTAssertLessThan(HDRHighlights(strength: 1, headroom: 2).gain, HDRHighlights(strength: 1, headroom: 8).gain)
     }
 
+    /// Tests share the installed app's settings, so this only touches a display that does not exist.
+    func testPausingOnBatteryCanBeTurnedOff() {
+        let display = "hdr-battery-test", settings = WallpaperDisplaySettings.shared
+        defer { settings.removeAll(for: display) }
+        for value in [true, false] {
+            settings.setBool(value, forKey: HDRHighlights.pausesOnBatteryKey, displayID: display)
+            XCTAssertEqual(HDRHighlights.pausesOnBattery(displayID: display), value)
+        }
+    }
+
     private struct Gradient: NSViewRepresentable {
         func makeNSView(context: Context) -> WKWebView {
             let view = WKWebView()
@@ -35,7 +45,10 @@ final class HDRHighlightsTests: XCTestCase {
     /// Captures stop at white, so this looks at the darker half; the test below looks beyond white.
     func testWebPageIsChangedInARealWindow() async throws {
         guard let screen = NSScreen.main, HDRHighlights.isSupported(on: screen) else { throw XCTSkip("Needs an HDR display.") }
-        let host = NSHostingView(rootView: Gradient().overlay { HDRHighlightsView(displayID: "test") })
+        let display = "hdr-window-test"
+        WallpaperDisplaySettings.shared.setBool(false, forKey: HDRHighlights.enabledKey, displayID: display)
+        defer { WallpaperDisplaySettings.shared.removeAll(for: display) }
+        let host = NSHostingView(rootView: Gradient().overlay { HDRHighlightsView(displayID: display) })
         let window = NSWindow(contentRect: CGRect(x: 60, y: 60, width: 320, height: 200), styleMask: .borderless,
             backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

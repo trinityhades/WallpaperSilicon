@@ -1702,6 +1702,8 @@ final class WallpaperSceneRenderTests: XCTestCase {
             reply?.cover = png
             return reply
         }
+        // Forget what the person's own Music app announced while the tests ran.
+        monitor.receive(["", "", "", "", "", "Stopped"])
         let (document, settings) = try await installedScene("3742935404")
         settings.scriptRuntime?.waitsForScripts = true
         for _ in 0..<100 where monitor.cover == nil { try await Task.sleep(for: .milliseconds(20)) }
