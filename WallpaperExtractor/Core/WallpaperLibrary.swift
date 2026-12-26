@@ -38,6 +38,26 @@ nonisolated enum WallpaperAgeRating: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// Which age ratings the library shows. Nothing chosen shows everything.
+nonisolated struct AgeRatingFilter: Equatable, Sendable {
+    /// Nil stands for wallpapers without a rating.
+    var chosen: Set<WallpaperAgeRating?> = []
+
+    /// What the library opens with.
+    static let standard = AgeRatingFilter(chosen: [.everyone])
+
+    static func name(of rating: WallpaperAgeRating?) -> String { rating?.rawValue ?? "Not Rated" }
+
+    var isActive: Bool { !chosen.isEmpty }
+
+    /// The chosen ratings in a fixed order.
+    var names: [String] {
+        (WallpaperAgeRating.allCases.map(Optional.some) + [nil]).filter(chosen.contains).map(Self.name)
+    }
+
+    func matches(_ rating: WallpaperAgeRating?) -> Bool { chosen.isEmpty || chosen.contains(rating) }
+}
+
 nonisolated struct WallpaperRecord: Identifiable, Codable, Hashable, Sendable {
     let id: String
     var source: WallpaperSourceKind

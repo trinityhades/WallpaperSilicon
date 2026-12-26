@@ -431,6 +431,9 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             broadcastSource = broadcastSource.replacingOccurrences(of: pattern,
                 with: "$1(vec\(dimension)($2), $3)", options: .regularExpression)
         }
+        broadcastSource = broadcastScalars(in: broadcastSource)
+        broadcastSource = narrowMixedWidthBlends(
+            in: broadcastSource, dimensions: dimensions.filter { !ambiguous.contains($0.key) })
         var lines = broadcastSource.components(separatedBy: .newlines)
         let initializerRegex = try? NSRegularExpression(
             pattern: #"^(\s*)(?:(float|vec[234])\s+)?([A-Za-z_]\w*)\s*=\s*(.+);\s*$"#)
@@ -512,6 +515,77 @@ nonisolated struct WallpaperShaderPreprocessor: Sendable {
             of: #"\b([A-Z][A-Z0-9_]*)\s*\?"#,
             with: "($1 != 0) ?",
             options: .regularExpression)
+        return result
+    }
+
+    /// HLSL spreads a scalar over every component of the vector it meets.
+    private func broadcastScalars(in source: String) -> String {
+        let number = #"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"#
+        var result = source
+        for width in 2...4 {
+            // max(0, color.rgb)
+            result = result.replacingOccurrences(
+                of: #"\b(min|max)\s*\(\s*("# + number + #")\s*,\s*([A-Za-z_]\w*\.[xyzwrgba]{"# + "\(width)" + #"})\s*\)"#,
+                with: "$1(vec\(width)($2), $3)", options: .regularExpression)
+        }
+
+        // color.rgb = greyscale(color.rgb), where the function returns one number.
+        var scalarFunctions: Set<String> = ["dot", "length", "distance"]
+        if !definesFunctionOrMacro("greyscale", in: source) { scalarFunctions.insert("greyscale") }
+        var vectorFunctions: Set<String> = []
+        if let declarations = try? NSRegularExpression(pattern: #"\b(float|vec[234])\s+([A-Za-z_]\w*)\s*\("#) {
+            for match in declarations.matches(in: source, range: NSRange(source.startIndex..<source.endIndex, in: source)) {
+                guard let type = Range(match.range(at: 1), in: source),
+                    let name = Range(match.range(at: 2), in: source) else { continue }
+                if source[type] == "float" { scalarFunctions.insert(String(source[name])) }
+                else { vectorFunctions.insert(String(source[name])) }
+            }
+        }
+        scalarFunctions.subtract(vectorFunctions)
+
+        guard let declaration = try? NSRegularExpression(
+                pattern: #"^\s*(?:const\s+)?vec([234])\s+[A-Za-z_]\w*\s*[=,].*;"#),
+            let assignment = try? NSRegularExpression(
+                pattern: #"^\s*[A-Za-z_]\w*\.([xyzwrgba]{2,4})\s*=\s*(([A-Za-z_]\w*)\s*\(.*\))\s*;\s*$"#)
+        else { return result }
+        var lines = result.components(separatedBy: .newlines)
+        for index in lines.indices {
+            let line = lines[index]
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            if let match = declaration.firstMatch(in: line, range: range),
+                let width = Range(match.range(at: 1), in: line) {
+                // vec2 radial = 0.0, tangential = 0.0;
+                lines[index] = line.replacingOccurrences(
+                    of: #"(\b[A-Za-z_]\w*\s*=\s*)("# + number + #")(?=\s*[,;])"#,
+                    with: "$1vec\(line[width])($2)", options: .regularExpression)
+            } else if let match = assignment.firstMatch(in: line, range: range),
+                let components = Range(match.range(at: 1), in: line),
+                let expression = Range(match.range(at: 2), in: line),
+                let name = Range(match.range(at: 3), in: line),
+                scalarFunctions.contains(String(line[name])) {
+                let call = String(line[expression])
+                guard let close = matchingCallClose(in: call), call.index(after: close) == call.endIndex
+                else { continue }
+                lines[index] = line.replacingCharacters(in: expression, with: "vec\(line[components].count)(\(call))")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// `mix(color4, color3, amount)`: HLSL drops the wider colour's extra components.
+    private func narrowMixedWidthBlends(in source: String, dimensions: [String: Int]) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"\bmix\s*\(\s*([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*,"#) else { return source }
+        var result = source
+        for match in regex.matches(in: source, range: NSRange(source.startIndex..<source.endIndex, in: source)).reversed() {
+            guard let first = Range(match.range(at: 1), in: source),
+                let second = Range(match.range(at: 2), in: source),
+                let firstWidth = dimensions[String(source[first])],
+                let secondWidth = dimensions[String(source[second])],
+                firstWidth != secondWidth, min(firstWidth, secondWidth) > 1 else { continue }
+            let wider = firstWidth > secondWidth ? first : second
+            result.insert(contentsOf: swizzle(for: min(firstWidth, secondWidth)), at: wider.upperBound)
+        }
         return result
     }
 

@@ -77,6 +77,41 @@ final class PresetAndWebWallpaperTests: XCTestCase {
         XCTAssertTrue(output.contains("float(color.r > 0.5) * 2.0"), output)
     }
 
+    func testShaderSpreadsNumbersOverColorsAndNarrowsBlends() throws {
+        let output = try WallpaperShaderPreprocessor().preprocess(WallpaperShaderCompileRequest(
+            stage: .fragment, source: """
+                float level(vec3 color) { return color.r; }
+                void main() {
+                vec2 radial = 0.0, center = vec2(1.0, 0.0) * 2.0;
+                vec4 albedo = vec4(0.1, 0.2, 0.3, 1.0);
+                vec3 shifted = albedo.rgb;
+                albedo.rgb = level(albedo.rgb);
+                albedo.rgb = level(albedo.rgb) * shifted;
+                albedo.rgb = mix(albedo, shifted, 0.5);
+                gl_FragColor = vec4(max(0, albedo.rgb), albedo.a);
+                }
+                """, sourcePath: "test.frag", entryPoint: "main", comboValues: [:], includeSources: [:]))
+        XCTAssertTrue(output.contains("vec2 radial = vec2(0.0), center = vec2(1.0, 0.0) * 2.0;"), output)
+        XCTAssertTrue(output.contains("albedo.rgb = vec3(level(albedo.rgb));"), output)
+        XCTAssertTrue(output.contains("albedo.rgb = level(albedo.rgb) * shifted;"), output)
+        XCTAssertTrue(output.contains("mix(albedo.rgb, shifted, 0.5)"), output)
+        XCTAssertTrue(output.contains("max(vec3(0), albedo.rgb)"), output)
+    }
+
+    func testAgeRatingFilterShowsEveryChosenRating() {
+        var filter = AgeRatingFilter()
+        let all: [WallpaperAgeRating?] = [.everyone, .questionable, .mature, nil]
+        XCTAssertEqual(all.filter(filter.matches), all)
+        XCTAssertEqual(all.filter(AgeRatingFilter.standard.matches), [.everyone])
+        filter.chosen = [.mature]
+        XCTAssertEqual(all.filter(filter.matches), [.mature])
+        filter.chosen = [.mature, .everyone]
+        XCTAssertEqual(all.filter(filter.matches), [.everyone, .mature])
+        XCTAssertEqual(filter.names, ["Everyone", "Mature"])
+        filter.chosen = [nil]
+        XCTAssertEqual(all.filter(filter.matches), [nil])
+    }
+
     func testAgeRatingsIgnoreCaseAndUnknownValues() {
         XCTAssertEqual(WallpaperAgeRating(projectValue: "mature "), .mature)
         XCTAssertEqual(WallpaperAgeRating(projectValue: "Everyone"), .everyone)

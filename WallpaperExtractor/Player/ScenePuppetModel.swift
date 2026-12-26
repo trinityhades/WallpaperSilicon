@@ -254,19 +254,23 @@ struct ScenePuppetModel {
     /// Reads the dense, skinned MDLV stream. Legacy non-skinned layouts remain
     /// separate so an unknown animation layout cannot masquerade as a valid rig.
     private static func decodeSkinned(_ data: Data) -> ScenePuppetModel? {
-        guard let version = data.string(at: 0, length: 8), Version(rawValue: version) != nil,
+        guard let version = data.string(at: 0, length: 8), version.hasPrefix("MDLV"),
             let material = data.cString(startingAt: 21), !material.isEmpty else { return nil }
-        let block = 21 + material.utf8.count + 1 + 28
-        guard data.uint32LE(at: block) == 0x0180000F,
-            let byteCount = data.uint32LE(at: block + 4).map(Int.init),
-            byteCount > 0, byteCount % 80 == 0, block + 8 + byteCount + 4 <= data.count else { return nil }
-        let count = byteCount / 80
+        // The flags say what a vertex holds. Newer files store bounds before them, and a normal and a
+        // tangent between the position and the bones; older ones such as MDLV0016 have neither.
+        let materialEnd = 21 + material.utf8.count + 1
+        let layouts: [(gap: Int, flags: UInt32, bones: Int)] = [(28, 0x0180000F, 40), (4, 0x01800009, 12)]
+        guard let layout = layouts.first(where: { data.uint32LE(at: materialEnd + $0.gap) == $0.flags }) else { return nil }
+        let block = materialEnd + layout.gap, bonesOffset = layout.bones, stride = bonesOffset + 40
+        guard let byteCount = data.uint32LE(at: block + 4).map(Int.init),
+            byteCount > 0, byteCount % stride == 0, block + 8 + byteCount + 4 <= data.count else { return nil }
+        let count = byteCount / stride
         var vertices: [Vertex] = []
         for index in 0..<count {
-            let offset = block + 8 + index * 80
-            let values = [0, 4, 8, 56, 60, 64, 68, 72, 76].compactMap { data.float32LE(at: offset + $0) }
+            let offset = block + 8 + index * stride, bones = offset + bonesOffset
+            let values = ([offset, offset + 4, offset + 8] + (4..<10).map { bones + $0 * 4 }).compactMap { data.float32LE(at: $0) }
             guard values.count == 9, values.allSatisfy(\.isFinite) else { return nil }
-            let indices = [40, 44, 48, 52].compactMap { data.uint32LE(at: offset + $0).map(Int.init) }
+            let indices = (0..<4).compactMap { data.uint32LE(at: bones + $0 * 4).map(Int.init) }
             vertices.append(Vertex(index: index, position: CGPoint(x: CGFloat(values[0]), y: CGFloat(values[1])),
                 uv: CGPoint(x: CGFloat(values[7]), y: CGFloat(values[8])), boneIndices: indices,
                 boneWeights: normalize(weights: values[3...6].map { CGFloat(max(0, $0)) })))
@@ -275,7 +279,7 @@ struct ScenePuppetModel {
         guard let indexBytes = data.uint32LE(at: indexHeader).map(Int.init), indexBytes > 0,
             indexBytes % 6 == 0, indexHeader + 4 + indexBytes <= data.count else { return nil }
         var triangles: [Triangle] = []
-        for offset in stride(from: indexHeader + 4, to: indexHeader + 4 + indexBytes, by: 6) {
+        for offset in Swift.stride(from: indexHeader + 4, to: indexHeader + 4 + indexBytes, by: 6) {
             let indices = [0, 2, 4].compactMap { data.uint16LE(at: offset + $0).map(Int.init) }
             guard indices.count == 3, indices.allSatisfy({ $0 < count }) else { return nil }
             triangles.append(Triangle(a: indices[0], b: indices[1], c: indices[2]))

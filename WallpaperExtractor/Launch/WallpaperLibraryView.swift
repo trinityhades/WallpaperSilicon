@@ -9,7 +9,8 @@ struct WallpaperLibraryView: View {
     @ObservedObject private var player = WallpaperDesktopPlayer.shared
     @State private var search = ""
     @State private var filter: Filter = .all
-    @State private var ageRating: WallpaperAgeRating?
+    @State private var ageRatings = AgeRatingFilter.standard
+    @State private var showsAgeRatings = false
     @AppStorage("WallpaperSilicon.librarySort") private var sort: LibrarySort = .title
     @AppStorage("WallpaperSilicon.libraryShowsDetails") private var showsDetails = true
     @State private var previewProject: WallpaperProject?
@@ -34,14 +35,20 @@ struct WallpaperLibraryView: View {
     }
 
     private func matchesAgeRating(_ record: WallpaperRecord) -> Bool {
-        ageRating == nil || record.ageRating == ageRating
+        ageRatings.matches(record.ageRating)
     }
 
-    private var isFiltered: Bool { filter != .all || ageRating != nil }
+    private var isFiltered: Bool { filter != .all || ageRatings.isActive }
 
     private func clearFilters() {
         filter = .all
-        ageRating = nil
+        ageRatings = AgeRatingFilter()
+    }
+
+    private var subtitle: String {
+        let total = library.wallpapers.count, shown = library.wallpapers.count(where: matchesAgeRating)
+        if total == 0 { return "" }
+        return shown == total ? "\(total) wallpapers" : "\(shown) of \(total) wallpapers"
     }
 
     private var visibleWallpapers: [WallpaperRecord] {
@@ -66,7 +73,7 @@ struct WallpaperLibraryView: View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle("Library")
-            .navigationSubtitle(library.wallpapers.isEmpty ? "" : "\(library.wallpapers.count) wallpapers")
+            .navigationSubtitle(subtitle)
             .searchable(text: $search, placement: .toolbar, prompt: "Title or author")
             .toolbar { toolbar }
             .onChange(of: library.wallpapers.isEmpty, initial: true) { selectDefault() }
@@ -192,13 +199,13 @@ struct WallpaperLibraryView: View {
             } actions: {
                 if isFiltered { Button("Search All Wallpapers", action: clearFilters) }
             }
-        } else if let ageRating {
+        } else if ageRatings.isActive, library.wallpapers.contains(where: { matches($0, filter) }) {
             ContentUnavailableView {
                 Label("No matching wallpapers", systemImage: "line.3.horizontal.decrease.circle")
             } description: {
-                Text("Nothing here is rated \(ageRating.rawValue).")
+                Text("Nothing here matches: \(ageRatings.names.formatted(.list(type: .or))).")
             } actions: {
-                Button("Show Any Age Rating") { self.ageRating = nil }
+                Button("Show Any Age Rating") { ageRatings = AgeRatingFilter() }
             }
         } else {
             ContentUnavailableView {
@@ -214,17 +221,48 @@ struct WallpaperLibraryView: View {
     private var filters: some View {
         HStack(spacing: 0) {
             kindFilters
-            Picker("Age Rating", selection: $ageRating) {
-                Text("Any Age Rating").tag(WallpaperAgeRating?.none)
-                Divider()
-                ForEach(WallpaperAgeRating.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+            Button { showsAgeRatings.toggle() } label: {
+                HStack(spacing: 5) {
+                    Text(ageRatings.isActive ? ageRatings.names.joined(separator: ", ") : "Any Age Rating")
+                    Image(systemName: "chevron.down").imageScale(.small)
+                }
             }
-            .labelsHidden()
             .fixedSize()
-            .help("Filter by age rating")
+            .help("Choose which age ratings to show")
             .accessibilityLabel("Age Rating")
+            .accessibilityValue(ageRatings.isActive ? ageRatings.names.formatted() : "Any")
+            // A menu would close after every click.
+            .popover(isPresented: $showsAgeRatings, arrowEdge: .bottom) { ageRatingChoices }
             .padding(.trailing, 20)
         }
+    }
+
+    private var ageRatingChoices: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Show only").font(.callout).foregroundStyle(.secondary)
+            ForEach(WallpaperAgeRating.allCases.map(Optional.some) + [nil], id: \.self) { rating in
+                Toggle(isOn: Binding(
+                    get: { ageRatings.chosen.contains(rating) },
+                    set: { isOn in
+                        if isOn { ageRatings.chosen.insert(rating) } else { ageRatings.chosen.remove(rating) }
+                    }
+                )) {
+                    HStack {
+                        Text(AgeRatingFilter.name(of: rating))
+                        Spacer(minLength: 24)
+                        Text("\(library.wallpapers.count { matches($0, filter) && $0.ageRating == rating })")
+                            .foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
+            }
+            Divider()
+            Button("Show Any Age Rating") { ageRatings = AgeRatingFilter() }
+                .buttonStyle(.link)
+                .disabled(!ageRatings.isActive)
+        }
+        .toggleStyle(.checkbox)
+        .padding(14)
+        .frame(width: 210)
     }
 
     private var kindFilters: some View {
